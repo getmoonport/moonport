@@ -197,6 +197,9 @@ extension SerialTests {
             let socSensorsGpuIdle = socModel(SocOptions(sensors: .gpuIdle))
             let socSensorsChipOnly = socModel(SocOptions(sensors: .chipOnly))
             let socSensorsUnavailable = socModel(SocOptions(sensors: .unavailable))
+            let socSensorsOtherOnly = socModel(SocOptions(sensors: .otherOnly))
+            let socSensorsNoData = socModel(SocOptions(sensors: .noData))
+            let socSensorsNotYet = socModel(SocOptions(sensors: .notYet))
             let socRuCritical = socModel(SocOptions(temp: .hot, thermal: .critical))
             let socWarmHigh = socModel(SocOptions(temp: .warm, thermal: .high))
             let socHotCritical = socModel(SocOptions(temp: .hot, thermal: .critical))
@@ -613,16 +616,19 @@ extension SerialTests {
                 run.snap("content-soc-gpu-list-unavailable", mode, width: 1094) { SoCCards(model: socListUnavailable) }
                 run.snap("content-soc-all-private-unavailable", mode, width: 1094) { SocPageBodyFixture(model: socPrivateUnavailable) }
                 run.snap("content-soc-wide-values", mode, width: 844) { SocPageBodyFixture(model: socWide) }
-                // TEMP-SENSORS-DETAIL: the Sensors card (all rows, 844 wide, a Mac without Battery and Charger,
-                // chip parts only = one full-width list, no sensors).
+                // SENSORS-CARD-DESIGN: the Sensors card in every state (1094 = 1150 window, 844 = 900).
                 run.snap("content-soc-sensors", mode, width: 1094) { SocSensorsCard(model: m) }
                 run.snap("content-soc-sensors-narrow", mode, width: 844) { SocSensorsCard(model: m) }
                 run.snap("content-soc-sensors-partial", mode, width: 1094) { SocSensorsCard(model: socSensorsPartial) }
                 run.snap("content-soc-sensors-gpu-idle", mode, width: 1094) { SocSensorsCard(model: socSensorsGpuIdle) }
                 run.snap("content-soc-sensors-chip-only", mode, width: 1094) { SocSensorsCard(model: socSensorsChipOnly) }
                 run.snap("content-soc-sensors-unavailable", mode, width: 1094) { SocSensorsCard(model: socSensorsUnavailable) }
+                run.snap("content-soc-sensors-other-only", mode, width: 1094) { SocSensorsCard(model: socSensorsOtherOnly) }
+                run.snap("content-soc-sensors-no-reading", mode, width: 1094) { SocSensorsCard(model: socSensorsNoData) }
+                run.snap("content-soc-sensors-notyet", mode, width: 1094) { SocSensorsCard(model: socSensorsNotYet) }
                 // Russian at the minimum window: the page bar (900 wide, the body padded by 28 on each side).
                 L10nStore.shared.language = .ru
+                run.snap("content-soc-sensors-ru-narrow", mode, width: 844) { SocSensorsCard(model: m) }
                 run.snap("content-soc-ru-narrow", mode, width: 900) {
                     VStack(spacing: 16) {
                         CPUPageBar(model: socRuCritical, narrow: true) {}
