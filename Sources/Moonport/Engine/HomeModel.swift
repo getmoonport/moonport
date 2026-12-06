@@ -471,6 +471,7 @@ enum HomeModel {
     /// tip). Otherwise the thermal state word with its rail step and the chip temperature on the right. Text takes the
     /// thermal tone, the right value the temperature tone when warm / hot, the row tint the more severe of the two.
     /// Thermal unknown and load normal: `.empty`.
+    /// The temperature tone is hot whenever the thermal state is fair or above (CPULoad.socLevel).
     @MainActor static func socRow(thermal: ThermalLevel?, socTempC: Int?, cpuHigh: Bool, highMinutes: Int?, cpuPct: Int?,
                        narrow: Bool) -> HomeSocRow {
         if cpuHigh {
@@ -644,7 +645,7 @@ extension HomeModel {
     private static let gib: Double = Double(1 << 30)
 
     /// The Now card cells (battery omitted when the Mac has none).
-    @MainActor static func nowCells(_ input: HomeInput, tasks: [HomeTask], memPressure: MemoryPressureLevel?, socTempC: Int?, gpuUtil: Int?,
+    @MainActor static func nowCells(_ input: HomeInput, tasks: [HomeTask], memPressure: MemoryPressureLevel?, socTempC: Int?, thermal: ThermalLevel?, gpuUtil: Int?,
                          cpu: CPUUsage?, cpuHigh: Bool = false, short: Bool, narrow: Bool) -> [HomeNowCell] {
         func task(_ k: AttentionKind) -> HomeTask? { tasks.first { $0.kind == k } }
         func loadingCell(_ kind: HomeNowKind, _ label: String, _ dest: Destination,
@@ -664,7 +665,7 @@ extension HomeModel {
             var chipTone: HomeTone? = nil, chipText: String? = nil, chipGauge: HomeChipGauge? = nil
             if let t = socTempC {
                 chipText = "\(t) °C"
-                switch CPULoad.socLevel(t) {   // the CPU page tile reads the same level
+                switch CPULoad.socLevel(t, thermal: thermal) {   // the SoC page chip reads the same level
                 case .hot: chipTone = .hot
                 case .warm: chipTone = .amber
                 case .normal: chipTone = .green

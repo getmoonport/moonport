@@ -168,9 +168,12 @@ private extension View {
 
 // MARK: - Temperature gauge (design 7.12)
 
-/// Three zones (green 30 to 85 °C, amber 85 to 95, hot 95 to 105: flex 55 / 10 / 10), gap 2, height 4. The zone
-/// holding the value is at full opacity, the rest at 28 %. The marker is a fixed 2 x 10 shape moved by position only.
-/// `width` is 30 in the page bar and 34 on Home.
+/// Two zones on the shared scale (`SocReadout.gaugeLowC` to `gaugeHighC`, 30 to 110 °C): normal up to
+/// `CPULoad.socWarmC` (100 °C), warm above it, gap 2, height 4. Hot is not a temperature range (it comes from
+/// macOS's thermal state), so zone 2 paints the segment holding the marker in the hot colour. The segment holding the
+/// marker is at full opacity, the other at 28 %. The marker is a fixed 2 x 10 shape moved by position only, placed
+/// on the drawn segments (`markerCenter`) so a reading never lands in the gap or in the wrong segment, and it always
+/// shows the real temperature. `width` is 30 in the page bar and 34 on Home.
 struct SocTemperatureGauge: View {
     let zone: Int
     let markerX: Double
@@ -178,18 +181,39 @@ struct SocTemperatureGauge: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private static let zoneColors: [Color] = [DS3.green, DS3.amber, DS3.hot]
-    private static let flex: [CGFloat] = [55, 10, 10]
+    private static let gap: CGFloat = 2
+    private static let zoneColors: [Color] = [DS3.green, DS3.amber]
+
+    /// Widths of the normal and warm segments for `width`, split at the shared scale's warm boundary.
+    static func segmentWidths(width: CGFloat) -> (normal: CGFloat, warm: CGFloat) {
+        let usable = max(0, width - gap)
+        let normal = usable * CGFloat(SocReadout.warmMarkerX)
+        return (normal, usable - normal)
+    }
+
+    /// 0 when `markerX` is below the warm boundary, else 1.
+    static func segment(markerX: Double) -> Int {
+        min(1, max(0, markerX)) >= SocReadout.warmMarkerX ? 1 : 0
+    }
+
+    /// Centre x of the marker: below the warm boundary the fraction maps linearly onto the normal segment, at or above
+    /// it onto the warm segment (after the gap). 0 → 0, the boundary → start of the warm segment, 1 → `width`.
+    static func markerCenter(markerX: Double, width: CGFloat) -> CGFloat {
+        let f = min(1, max(0, markerX)), w = SocReadout.warmMarkerX
+        let seg = segmentWidths(width: width)
+        if f < w { return CGFloat(f / w) * seg.normal }
+        return seg.normal + gap + CGFloat((f - w) / (1 - w)) * seg.warm
+    }
 
     var body: some View {
-        let usable = max(0, width - 4)
-        let total = Self.flex.reduce(0, +)
-        HStack(spacing: 2) {
-            ForEach(0..<3, id: \.self) { i in
+        let seg = Self.segmentWidths(width: width)
+        let lit = Self.segment(markerX: markerX)
+        HStack(spacing: Self.gap) {
+            ForEach(0..<2, id: \.self) { i in
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(Self.zoneColors[i])
-                    .opacity(i == zone ? 1 : 0.28)
-                    .frame(width: usable * Self.flex[i] / total, height: 4)
+                    .fill(i == lit && zone == 2 ? DS3.hot : Self.zoneColors[i])
+                    .opacity(i == lit ? 1 : 0.28)
+                    .frame(width: i == 0 ? seg.normal : seg.warm, height: 4)
             }
         }
         .frame(width: width, height: 4, alignment: .leading)
@@ -198,7 +222,7 @@ struct SocTemperatureGauge: View {
                 .fill(DS3.ink)
                 .frame(width: 2, height: 10)
                 .background(RoundedRectangle(cornerRadius: 2.5).fill(DS3.glassStrong).frame(width: 5, height: 13))
-                .offset(x: CGFloat(min(1, max(0, markerX))) * width - 1, y: -3)
+                .offset(x: Self.markerCenter(markerX: markerX, width: width) - 1, y: -3)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: markerX)
         }
         .accessibilityHidden(true)

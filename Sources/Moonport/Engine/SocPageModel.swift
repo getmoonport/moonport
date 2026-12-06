@@ -11,7 +11,7 @@ import CoreGraphics
 struct SocReadout: Equatable {
     struct Temperature: Equatable {
         let value: String          // "58 °C"
-        let zone: Int              // 0 normal, 1 warm, 2 hot
+        let zone: Int              // 0 normal, 1 warm, 2 hot (hot = thermal state fair or above, see CPULoad.socLevel)
         let markerX: Double        // 0...1 on the gauge track
         let word: String?          // "warm" / "hot", nil in the normal zone
     }
@@ -34,8 +34,16 @@ struct SocReadout: Equatable {
     let thermal: Thermal?
     let power: Power
 
-    /// Gauge track range of design 7.12: x = clamp((t − 30) / 75, 0, 1).
-    static func markerX(celsius: Int) -> Double { min(1, max(0, (Double(celsius) - 30) / 75)) }
+    /// The gauge scale, the ONE copy (CHIP-TEMP-THRESHOLDS): 30 to 110 °C, so the measured peak of 109.8 °C fits.
+    /// `SocTemperatureGauge` takes its zone boundary from `warmMarkerX` and its marker from `markerX`.
+    static let gaugeLowC = 30
+    static let gaugeHighC = 110
+    /// Position of a reading on the scale: x = clamp((t − 30) / 80, 0, 1).
+    static func markerX(celsius: Int) -> Double {
+        min(1, max(0, Double(celsius - gaugeLowC) / Double(gaugeHighC - gaugeLowC)))
+    }
+    /// The normal / warm boundary (`CPULoad.socWarmC`) on the scale: 0.875.
+    static var warmMarkerX: Double { markerX(celsius: CPULoad.socWarmC) }
 
     /// Shortening order (owner decision 2026-11-05): below 1000 pt the thermal segment shows the word only; below
     /// 1000 pt with the state tag visible the power segment also loses its "Mac" prefix (the sub line then drops
@@ -43,7 +51,7 @@ struct SocReadout: Equatable {
     @MainActor static func make(socTempC: Int?, thermal: ThermalLevel?, powerW: Double?, narrow: Bool, tagVisible: Bool) -> SocReadout {
         var temperature: Temperature? = nil
         if let t = socTempC {
-            let level = CPULoad.socLevel(t)
+            let level = CPULoad.socLevel(t, thermal: thermal)
             let zone = level == .hot ? 2 : (level == .warm ? 1 : 0)
             temperature = Temperature(value: "\(t) °C", zone: zone, markerX: markerX(celsius: t),
                                       word: zone == 2 ? L.cpuSocHot : (zone == 1 ? L.cpuSocWarm : nil))

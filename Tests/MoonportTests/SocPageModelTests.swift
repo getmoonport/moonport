@@ -1,5 +1,6 @@
 // Tests/MoonportTests/SocPageModelTests.swift
 // SOC-DETAILS 1.6: the pure view models of the SoC page: readout chip, split, load average, cores card, GPU list, chart.
+import CoreGraphics
 import Foundation
 import Testing
 @testable import Moonport
@@ -65,17 +66,39 @@ extension SerialTests {
 
         @Test func readoutTemperatureZonesAndMarker() {
             withEnglish {
-                @MainActor func temp(_ t: Int) -> SocReadout.Temperature? { SocReadout.make(socTempC: t, thermal: nil, powerW: nil, narrow: false, tagVisible: false).temperature }
-                #expect(temp(84)?.zone == 0)
-                #expect(temp(85)?.zone == 1 && temp(85)?.word == "warm")
-                #expect(temp(94)?.zone == 1)
-                #expect(temp(95)?.zone == 2 && temp(95)?.word == "hot")
+                @MainActor func temp(_ t: Int, _ th: ThermalLevel? = nil) -> SocReadout.Temperature? {
+                    SocReadout.make(socTempC: t, thermal: th, powerW: nil, narrow: false, tagVisible: false).temperature
+                }
+                #expect(temp(99)?.zone == 0 && temp(99)?.word == nil)
+                #expect(temp(100)?.zone == 1 && temp(100)?.word == "warm")
+                #expect(temp(115, .nominal)?.zone == 1, "temperature alone never gives hot")
+                #expect(temp(58, .fair)?.zone == 2 && temp(58, .fair)?.word == "hot")
+                #expect(temp(103, .critical)?.zone == 2)
+                #expect(temp(58, .fair)?.markerX == SocReadout.markerX(celsius: 58), "hot from the thermal state keeps the marker at the reading")
                 #expect(SocReadout.markerX(celsius: 30) == 0)
-                #expect(SocReadout.markerX(celsius: 105) == 1)
+                #expect(SocReadout.markerX(celsius: 110) == 1)
+                #expect(SocReadout.markerX(celsius: 109) < 1, "readings up to 110 °C are not clamped")
                 #expect(SocReadout.markerX(celsius: 20) == 0)        // clamped
                 #expect(SocReadout.markerX(celsius: 120) == 1)       // clamped
-                #expect(abs(SocReadout.markerX(celsius: 68) - 38.0 / 75) < 1e-9)
+                #expect(abs(SocReadout.markerX(celsius: 70) - 40.0 / 80) < 1e-9)
+                #expect(SocReadout.warmMarkerX == 0.875)
             }
+        }
+
+        /// CHIP-TEMP-THRESHOLDS: the gauge's segments and marker come from the one scale on `SocReadout`.
+        @MainActor @Test func gaugeGeometrySharesScale() {
+            let s30 = SocTemperatureGauge.segmentWidths(width: 30)
+            #expect(abs(s30.normal - 24.5) < 1e-9 && abs(s30.warm - 3.5) < 1e-9)
+            let s34 = SocTemperatureGauge.segmentWidths(width: 34)
+            #expect(abs(s34.normal - 28) < 1e-9 && abs(s34.warm - 4) < 1e-9)
+            func center(_ t: Int, _ w: CGFloat) -> CGFloat { SocTemperatureGauge.markerCenter(markerX: SocReadout.markerX(celsius: t), width: w) }
+            #expect(center(30, 30) == 0 && abs(center(110, 30) - 30) < 1e-9)
+            #expect(abs(center(65, 30) - 12.25) < 1e-9, "middle of the scale's normal part = middle of the normal segment")
+            #expect(center(99, 30) < s30.normal, "99 °C lands inside the normal segment")
+            #expect(abs(center(100, 30) - 26.5) < 1e-9, "100 °C = start of the warm segment, after the gap")
+            #expect(abs(center(105, 34) - 32) < 1e-9)
+            #expect(SocTemperatureGauge.segment(markerX: SocReadout.markerX(celsius: 99)) == 0)
+            #expect(SocTemperatureGauge.segment(markerX: SocReadout.markerX(celsius: 100)) == 1)
         }
 
         @Test func readoutThermalToneAndStep() {

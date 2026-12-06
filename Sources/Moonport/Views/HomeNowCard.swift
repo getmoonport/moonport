@@ -20,7 +20,7 @@ struct HomeNowCard: View {
         let narrow = tier.isNarrow
         let columns = hasBattery ? (narrow ? 2 : 4) : 3
         let tasks = HomeModel.tasks(input.assessment, report: input.report, disk: input.disk, battery: model.battery)
-        let cells = HomeModel.nowCells(input, tasks: tasks, memPressure: model.memPressure, socTempC: model.socTempC,
+        let cells = HomeModel.nowCells(input, tasks: tasks, memPressure: model.memPressure, socTempC: model.socTempC, thermal: model.thermal,
                                        gpuUtil: model.gpuUtil, cpu: model.cpu,
                                        cpuHigh: model.cpu.map { CPULoad.isHigh($0, since: model.cpuHighSince, now: input.now) } ?? false,
                                        short: short, narrow: narrow)

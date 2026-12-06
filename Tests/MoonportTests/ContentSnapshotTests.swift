@@ -201,7 +201,8 @@ extension SerialTests {
             let socSensorsNoData = socModel(SocOptions(sensors: .noData))
             let socSensorsNotYet = socModel(SocOptions(sensors: .notYet))
             let socRuCritical = socModel(SocOptions(temp: .hot, thermal: .critical))
-            let socWarmHigh = socModel(SocOptions(temp: .warm, thermal: .high))
+            let socWarm = socModel(SocOptions(temp: .warm))                    // 102 °C, nominal: warm
+            let socHotElevated = socModel(SocOptions(thermal: .elevated))     // 48 °C, fair: hot, marker in the normal segment
             let socHotCritical = socModel(SocOptions(temp: .hot, thermal: .critical))
             // SOC-DETAILS Stage 4: the Home SoC cell and the Sections SoC row. `socHome` sets temperature and thermal
             // state on the reference model (high load = the `-fixtureCPU high` model).
@@ -210,9 +211,9 @@ extension SerialTests {
             }
             let socRowCases: [(String, AppModel)] = [
                 ("normal · 58", socHome(58, .nominal)), ("elevated · 58", socHome(58, .fair)),
-                ("normal · 97", socHome(97, .nominal)), ("elevated · 88", socHome(88, .fair)),
-                ("high · 58", socHome(58, .serious)), ("high · 88", socHome(88, .serious)),
-                ("critical · 97", socHome(97, .critical)), ("high load", socHome(58, .nominal, high: true)),
+                ("normal · 103", socHome(103, .nominal)), ("elevated · 103", socHome(103, .fair)),
+                ("high · 58", socHome(58, .serious)), ("high · 103", socHome(103, .serious)),
+                ("critical · 104", socHome(104, .critical)), ("high load", socHome(58, .nominal, high: true)),
                 ("thermal unknown, load normal (empty)", socHome(58, nil))]
             @MainActor func socRowGrid(columns: Int, narrow: Bool) -> some View {
                 EqualColumnsLayout(columns: columns, spacing: 16) {
@@ -636,12 +637,13 @@ extension SerialTests {
                     }
                 }
                 L10nStore.shared.language = .en
-                // The readout chip: normal, warm + high, hot + critical, all unavailable, and 900 compact with a tag.
+                // The readout chip: normal, warm, hot + critical, hot from the thermal state at a normal reading, all unavailable, and 900 compact with a tag.
                 run.snap("content-soc-bars", mode, width: 1150) {
                     VStack(spacing: 12) {
                         CPUPageBar(model: m, narrow: false) {}
-                        CPUPageBar(model: socWarmHigh, narrow: false) {}
+                        CPUPageBar(model: socWarm, narrow: false) {}
                         CPUPageBar(model: socHotCritical, narrow: false) {}
+                        CPUPageBar(model: socHotElevated, narrow: false) {}
                         CPUPageBar(model: socBarUnavailable, narrow: false) {}
                         CPUPageBar(model: socHigh, narrow: true) {}.frame(width: 900)
                     }
@@ -1234,11 +1236,14 @@ extension SerialTests {
                             HomeNowCard(model: fixtureHome { $0.gpuUtil = nil },
                                         router: NavigationRouter(), tier: .mid, animatesEntrance: false)
                         }
-                        HarnessSection(label: "SoC chip: warm 88 °C") {
-                            HomeNowCard(model: socHome(88, .nominal), router: NavigationRouter(), tier: .mid, animatesEntrance: false)
+                        HarnessSection(label: "SoC chip: warm 103 °C") {
+                            HomeNowCard(model: socHome(103, .nominal), router: NavigationRouter(), tier: .mid, animatesEntrance: false)
                         }
-                        HarnessSection(label: "SoC chip: hot 97 °C") {
-                            HomeNowCard(model: socHome(97, .nominal), router: NavigationRouter(), tier: .mid, animatesEntrance: false)
+                        HarnessSection(label: "SoC chip: hot 104 °C, thermal high") {
+                            HomeNowCard(model: socHome(104, .serious), router: NavigationRouter(), tier: .mid, animatesEntrance: false)
+                        }
+                        HarnessSection(label: "SoC chip: hot 58 °C, thermal elevated") {
+                            HomeNowCard(model: socHome(58, .fair), router: NavigationRouter(), tier: .mid, animatesEntrance: false)
                         }
                         HarnessSection(label: "SoC: temperature unavailable (no chip)") {
                             HomeNowCard(model: socHome(nil, .nominal), router: NavigationRouter(), tier: .mid, animatesEntrance: false)

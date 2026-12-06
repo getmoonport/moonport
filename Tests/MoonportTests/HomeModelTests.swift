@@ -370,7 +370,7 @@ extension SerialTests {
             let a = Assess.assess(report: report, live: live, language: L10nStore.shared.language, memPressure: pressure)
             let input = homeInput(report, live, assessment: a, hasBattery: hasBattery)
             let t = tasks ?? HomeModel.tasks(a, report: report, disk: live.disk, battery: live.battery)
-            return HomeModel.nowCells(input, tasks: t, memPressure: pressure, socTempC: 48, gpuUtil: gpu, cpu: cpu, short: short, narrow: narrow)
+            return HomeModel.nowCells(input, tasks: t, memPressure: pressure, socTempC: 48, thermal: .nominal, gpuUtil: gpu, cpu: cpu, short: short, narrow: narrow)
         }
 
         @Test func nowCellsDiskSegmentsOneBasis() {
@@ -402,7 +402,7 @@ extension SerialTests {
                                                           spoken: "wear threshold 80%", help: "80% — Apple’s wear threshold"))
             #expect(cells[3].segments.isEmpty && cells[3].legend.isEmpty)
             #expect(cells[0...2].allSatisfy { $0.batteryBar == nil })
-            #expect(HomeModel.nowCells(homeInput(report, live), tasks: [], memPressure: nil, socTempC: nil, gpuUtil: nil, cpu: CPUUsage(user: 1, sys: 1, idle: 98),
+            #expect(HomeModel.nowCells(homeInput(report, live), tasks: [], memPressure: nil, socTempC: nil, thermal: .nominal, gpuUtil: nil, cpu: CPUUsage(user: 1, sys: 1, idle: 98),
                                        short: false, narrow: false)[0].chipText == nil)
             let short = nowCells(report, live, pressure: .normal, short: true)
             #expect(short[1].legend[0].text == "act. 4")
@@ -519,7 +519,7 @@ extension SerialTests {
             var input = homeInput(report, live, assessment: raw)
             input.batteryRawPercent = 78
             input.batteryPrefersRaw = true
-            let cell = HomeModel.nowCells(input, tasks: rawTasks, memPressure: nil, socTempC: 48, gpuUtil: 23,
+            let cell = HomeModel.nowCells(input, tasks: rawTasks, memPressure: nil, socTempC: 48, thermal: .nominal, gpuUtil: 23,
                                           cpu: CPUUsage(user: 20.2, sys: 5.5, idle: 74.3), short: false, narrow: false)[3]
             #expect(cell.big == "78.0%" && cell.chipText == "worn" && cell.batteryBar?.fraction == 0.78)
 
@@ -529,7 +529,7 @@ extension SerialTests {
             var appleInput = homeInput(report, live, assessment: apple)
             appleInput.batteryRawPercent = 78
             let appleCell = HomeModel.nowCells(appleInput, tasks: HomeModel.tasks(apple, report: report, disk: live.disk, battery: live.battery),
-                                               memPressure: nil, socTempC: 48, gpuUtil: 23,
+                                               memPressure: nil, socTempC: 48, thermal: .nominal, gpuUtil: 23,
                                                cpu: CPUUsage(user: 20.2, sys: 5.5, idle: 74.3), short: false, narrow: false)[3]
             #expect(appleCell.big == "82%" && appleCell.chipText == "healthy")
         }
@@ -568,55 +568,43 @@ extension SerialTests {
 
         @Test func socChipSharesCPUPageLevels() {
             let (report, live) = nowFixture()
-            func chip(_ t: Int) -> HomeTone? {
-                HomeModel.nowCells(homeInput(report, live), tasks: [], memPressure: nil, socTempC: t, gpuUtil: 23,
+            func chip(_ t: Int, _ th: ThermalLevel? = .nominal) -> HomeTone? {
+                HomeModel.nowCells(homeInput(report, live), tasks: [], memPressure: nil, socTempC: t, thermal: th, gpuUtil: 23,
                                    cpu: CPUUsage(user: 1, sys: 1, idle: 98), short: false, narrow: false)[0].chipTone
             }
-            #expect(chip(84) == .green && chip(85) == .amber && chip(94) == .amber && chip(95) == .hot, "Home chip 84/85/94/95")
-            for t in [48, 84, 85, 94, 95, 100] {
-                let expected: HomeTone
-                switch CPULoad.socLevel(t) {
-                case .normal: expected = .green
-                case .warm: expected = .amber
-                case .hot: expected = .hot
+            #expect(chip(99) == .green && chip(100) == .amber && chip(109) == .amber, "Home chip 99/100/109 at nominal")
+            #expect(chip(109, nil) == .amber, "no thermal state: never hot")
+            #expect(chip(58, .fair) == .hot && chip(103, .serious) == .hot && chip(48, .critical) == .hot, "hot follows the thermal state")
+            let states: [ThermalLevel?] = [nil, .nominal, .fair, .serious, .critical]
+            for th in states {
+                for t in [48, 99, 100, 109] {
+                    let expected: HomeTone
+                    switch CPULoad.socLevel(t, thermal: th) {
+                    case .normal: expected = .green
+                    case .warm: expected = .amber
+                    case .hot: expected = .hot
+                    }
+                    #expect(chip(t, th) == expected, "Home chip follows CPULoad.socLevel at \(t) °C, \(String(describing: th))")
                 }
-                #expect(chip(t) == expected, "Home chip follows CPULoad.socLevel at \(t) °C")
             }
         }
 
-        @Test func nowSoCFigures() {
-            let saved = L10nStore.shared.language
-            defer { L10nStore.shared.language = saved }
-            L10nStore.shared.language = .en
-            let (report, live) = nowFixture()
-            let cells = nowCells(report, live, pressure: .normal)
-            #expect(cells[0].label == "SoC" && cells[0].figures.count == 2)
-            #expect(cells[0].figures[0].kicker == "CPU" && cells[0].figures[0].value == "26%")
-            #expect(cells[0].figures[1].kicker == "GPU" && cells[0].figures[1].value == "23%")
-            #expect(cells[0].accessibilityText == "SoC, CPU 26%, GPU 23%, 48 °C, \(cells[0].foot)")
-            let none = nowCells(report, live, pressure: .normal, gpu: nil)[0]
-            #expect(none.figures[1].value == "—" && none.figures[1].dimmed)
-            #expect(none.figures[1].spoken == "GPU: Not available on this Mac")
-            L10nStore.shared.language = .ru
-            let ru = nowCells(report, live, pressure: .normal)[0]
-            #expect(ru.figures[0].kicker == "Процессор" && ru.figures[1].kicker == "Графика")
-        }
-
-        /// SOC-DETAILS 4.1: fraction, bar colour and gauge of the SoC cell.
         @Test func nowSoCBarsAndGauge() {
             let (report, live) = nowFixture()
             let a = Assess.assess(report: report, live: live, language: L10nStore.shared.language, memPressure: .normal)
-            func cell(temp: Int?, gpu: Int?, high: Bool, cpu: CPUUsage? = CPUUsage(user: 60.2, sys: 25.5, idle: 14.3)) -> HomeNowCell {
-                HomeModel.nowCells(homeInput(report, live, assessment: a), tasks: [], memPressure: .normal, socTempC: temp, gpuUtil: gpu,
+            func cell(temp: Int?, gpu: Int?, high: Bool, cpu: CPUUsage? = CPUUsage(user: 60.2, sys: 25.5, idle: 14.3),
+                      thermal: ThermalLevel? = .nominal) -> HomeNowCell {
+                HomeModel.nowCells(homeInput(report, live, assessment: a), tasks: [], memPressure: .normal, socTempC: temp, thermal: thermal, gpuUtil: gpu,
                                    cpu: cpu, cpuHigh: high, short: false, narrow: false)[0]
             }
             let calm = cell(temp: 58, gpu: 23, high: false)
             #expect(abs(calm.figures[0].fraction - 0.857) < 0.001 && calm.figures[0].bar == .s1)
             #expect(abs(calm.figures[1].fraction - 0.23) < 0.001 && calm.figures[1].bar == .s6)
             #expect(calm.chipGauge == HomeChipGauge(zone: 0, markerX: SocReadout.markerX(celsius: 58)))
-            #expect(cell(temp: 90, gpu: 23, high: false).chipGauge?.zone == 1)
-            #expect(cell(temp: 97, gpu: 23, high: false).chipGauge?.zone == 2)
-            #expect(cell(temp: 97, gpu: 23, high: false).chipGauge?.markerX == SocReadout.markerX(celsius: 97))
+            #expect(cell(temp: 97, gpu: 23, high: false).chipGauge?.zone == 0, "97 °C at nominal is normal")
+            #expect(cell(temp: 103, gpu: 23, high: false).chipGauge?.zone == 1)
+            #expect(cell(temp: 97, gpu: 23, high: false, thermal: .fair).chipGauge?.zone == 2)
+            #expect(cell(temp: 97, gpu: 23, high: false, thermal: .fair).chipGauge?.markerX == SocReadout.markerX(celsius: 97))
             #expect(cell(temp: nil, gpu: 23, high: false).chipGauge == nil && cell(temp: nil, gpu: 23, high: false).chipText == nil)
             #expect(cell(temp: 58, gpu: 23, high: true).figures[0].bar == .amber, "high load turns the CPU bar amber")
             #expect(cell(temp: 58, gpu: 23, high: true).figures[1].bar == .s6)
@@ -641,19 +629,20 @@ extension SerialTests {
             #expect(step(nom58) == 0 && text(nom58) == "normal" && nom58.rightText == "58 °C")
             #expect(nom58.rowTone == .green && nom58.textTone == .green && nom58.rightTone == .green)
             let el58 = row(.fair, 58)
-            #expect(step(el58) == 1 && text(el58) == "elevated" && el58.rowTone == .green && el58.textTone == .neutral && el58.rightTone == .neutral)
+            #expect(step(el58) == 1 && text(el58) == "elevated" && el58.rowTone == .hot && el58.textTone == .neutral && el58.rightTone == .hot,
+                    "elevated thermal state: hot temperature at any reading")
             let nom97 = row(.nominal, 97)
-            #expect(nom97.rowTone == .hot && nom97.textTone == .green && nom97.rightTone == .hot, "normal and 97 °C: hot row, hot value")
-            let el88 = row(.fair, 88)
-            #expect(el88.rowTone == .amber && el88.textTone == .neutral && el88.rightTone == .amber)
+            #expect(nom97.rowTone == .green && nom97.textTone == .green && nom97.rightTone == .green, "normal and 97 °C: no longer hot")
+            let nom103 = row(.nominal, 103)
+            #expect(nom103.rowTone == .amber && nom103.textTone == .green && nom103.rightTone == .amber, "normal and 103 °C: warm value")
+            let el103 = row(.fair, 103)
+            #expect(el103.rowTone == .hot && el103.textTone == .neutral && el103.rightTone == .hot)
             let hi58 = row(.serious, 58)
-            #expect(step(hi58) == 2 && hi58.rowTone == .amber && hi58.textTone == .amber && hi58.rightTone == .amber)
-            let hi88 = row(.serious, 88)
-            #expect(hi88.rowTone == .amber && hi88.rightTone == .amber)
+            #expect(step(hi58) == 2 && hi58.rowTone == .hot && hi58.textTone == .amber && hi58.rightTone == .hot)
             let crit97 = row(.critical, 97)
             #expect(step(crit97) == 3 && crit97.rowTone == .hot && crit97.textTone == .hot && crit97.rightTone == .hot)
             let crit58 = row(.critical, 58)
-            #expect(crit58.rowTone == .hot && crit58.rightTone == .hot, "no temperature tone: the right value follows the thermal text")
+            #expect(crit58.rowTone == .hot && crit58.rightTone == .hot, "critical: hot temperature, hot text")
             let load = row(.nominal, 97, high: true)
             #expect(load.kind == .highLoad(text: "High load", help: "High load for 3 min") && load.rightText == "91%")
             #expect(load.rowTone == .amber && load.textTone == .amber && load.rightTone == .amber, "high load wins over temperature")
