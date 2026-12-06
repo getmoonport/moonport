@@ -70,6 +70,7 @@ enum ReaderReason: Error, Equatable, Sendable {
     case implausible(what: String, value: String, accepted: String)
     case validationFailed(what: String, check: String)
     case prerequisiteFailed(reader: ReaderID)
+    case notRun(what: String, why: String)
     case timedOut(seconds: Int)
     case several([ReaderReason])
 
@@ -114,6 +115,7 @@ enum ReaderReason: Error, Equatable, Sendable {
         case .implausible(let what, let value, let accepted): return "\(what) = \(value), outside \(accepted)"
         case .validationFailed(let what, let check): return "\(what) failed check: \(check)"
         case .prerequisiteFailed(let reader): return "not run because \(reader.rawValue) failed"
+        case .notRun(let what, let why): return "\(what) not run: \(why)"
         case .timedOut(let seconds): return "no answer within \(seconds) s"
         case .several(let reasons): return reasons.map(\.text).joined(separator: " | ")
         }

@@ -122,6 +122,50 @@ private func emptyInput() -> ReportSummaryInput {
 
 extension SerialTests {
     @MainActor struct ReportWriterTests {
+        /// READER-STATUS-IPHONE: iPhone rows follow the Mac rows under their own sub-heading, in `iphoneOrder`.
+        @Test func renderReaderStatusIPhoneRows() {
+            let originalLang = L10nStore.shared.language
+            defer { L10nStore.shared.language = originalLang }
+            var r = FullReport()
+            r.system = SystemInfo(osName: "macOS", osVersion: "26.1", osBuild: "25B78", modelName: "MacBook Air",
+                                  modelId: "Mac15,12", chip: "Apple M3", cores: nil, memBytes: nil, uptimeSeconds: nil)
+            let time = "2025-12-06 05:46:40"
+            r.readerStatus = [
+                ReaderStatusLine(reader: .iphoneRelayBattery,
+                                 status: .failed(.callFailed(call: "AMDServiceConnectionReceiveMessage", code: -402653096)),
+                                 reading: time),
+                ReaderStatusLine(reader: .systemVersion, status: .ok),
+                ReaderStatusLine(reader: .iphoneSession, status: .ok, reading: "USB, " + time),
+                ReaderStatusLine(reader: .iphoneFramework, status: .ok),
+                ReaderStatusLine(reader: .iphoneLockdown, status: .ok, reading: time),
+                ReaderStatusLine(reader: .iphoneDiscovery, status: .ok, reading: "attached: USB 1, Wi-Fi 0"),
+            ]
+            func body(_ chip: String, _ model: String, _ ok: String, _ failed: String, _ header: String) -> [String] {
+                [chip + "Apple M3", model + "Mac15,12", "macOS: 26.1 (25B78)", pad("system.version", 24) + ok, header,
+                 pad("iphone.framework", 24) + ok, pad("iphone.discovery", 24) + ok + " (attached: USB 1, Wi-Fi 0)",
+                 pad("iphone.session", 24) + ok + " (USB, \(time))", pad("iphone.lockdown", 24) + ok + " (\(time))",
+                 pad("iphone.relay.battery", 24) + failed + ": AMDServiceConnectionReceiveMessage returned -402653096 (\(time))"]
+            }
+            L10nStore.shared.language = .en
+            #expect(rwSection(renderDetails(r, LiveSnapshot()), L.reportSectionReaderStatus)
+                    == body("Chip: ", "Model Identifier: ", "ok", "failed", "iPhone readers:"))
+            L10nStore.shared.language = .ru
+            let ru = ReportWriter.render({
+                var i = emptyInput()
+                i.details = ReportDetails(report: r, live: LiveSnapshot())
+                return i
+            }(), language: .ru)
+            #expect(rwSection(ru, L.reportSectionReaderStatus)
+                    == body("Чип: ", "Идентификатор модели: ", "работает", "сбой", "Источники данных iPhone:"))
+            L10nStore.shared.language = .en
+            var only = FullReport()
+            only.readerStatus = [ReaderStatusLine(reader: .iphoneFramework, status: .ok)]
+            let na = L.sharedUnavailable
+            #expect(rwSection(renderDetails(only, LiveSnapshot()), L.reportSectionReaderStatus)
+                    == [L.reportReaderChip(na), L.reportReaderModelId(na), L.reportReaderMacOS(na), na, "iPhone readers:",
+                        pad("iphone.framework", 24) + "ok"])
+        }
+
         /// READER-STATUS S1: the section renders in EN and RU, lines in macOrder, reasons identical in both languages.
         @Test func renderReaderStatus() {
             let originalLang = L10nStore.shared.language

@@ -58,6 +58,7 @@ protocol ReportStrings {
     func reportReaderChip(_ v: String) -> String
     func reportReaderModelId(_ v: String) -> String
     func reportReaderMacOS(_ v: String) -> String
+    var reportReaderIPhoneHeader: String { get }
     var reportReaderOK: String { get }
     var reportReaderNotApplicable: String { get }
     var reportReaderFailed: String { get }
@@ -170,6 +171,7 @@ extension StringsEN: ReportStrings {
     func reportReaderChip(_ v: String) -> String { "Chip: \(v)" }
     func reportReaderModelId(_ v: String) -> String { "Model Identifier: \(v)" }
     func reportReaderMacOS(_ v: String) -> String { "macOS: \(v)" }
+    var reportReaderIPhoneHeader: String { "iPhone readers:" }
     var reportReaderOK: String { "ok" }
     var reportReaderNotApplicable: String { "not applicable" }
     var reportReaderFailed: String { "failed" }
@@ -301,6 +303,7 @@ extension StringsRU: ReportStrings {
     func reportReaderChip(_ v: String) -> String { "Чип: \(v)" }
     func reportReaderModelId(_ v: String) -> String { "Идентификатор модели: \(v)" }
     func reportReaderMacOS(_ v: String) -> String { "macOS: \(v)" }
+    var reportReaderIPhoneHeader: String { "Источники данных iPhone:" }
     var reportReaderOK: String { "работает" }
     var reportReaderNotApplicable: String { "не применимо" }
     var reportReaderFailed: String { "сбой" }

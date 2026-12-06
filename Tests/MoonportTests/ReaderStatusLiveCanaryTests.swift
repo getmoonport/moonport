@@ -1,6 +1,7 @@
 // Tests/MoonportTests/ReaderStatusLiveCanaryTests.swift
-// READER-STATUS: opt-in live canary. Runs a real report-probe pass on this Mac, prints the whole status table and
-// checks it against independent readings.
+// READER-STATUS: opt-in live canary. Runs a real report-probe pass on this Mac, prints the whole
+// status table (Mac rows, then the iPhone rows as a not-started model reports them) and checks it
+// against independent readings.
 // Run: MACDASH_LIVE=1 swift test --filter liveCanaryReaderStatus. Reads only. Every line printed here starts with `liveCanary`.
 import Foundation
 import Testing
@@ -12,9 +13,12 @@ extension SerialTests {
     @MainActor struct ReaderStatusLiveCanaryTests {
         @Test(.enabled(if: liveEnabled))
         func liveCanaryReaderStatus() async throws {
-            let report = await ReportCollector().collect(skipSlow: true) { _ in }
+            let report = await ReportCollector(iphoneReaders: {
+                ReaderStatusIPhone.lines(framework: MobileDeviceTransport.shared.frameworkLoad, discovery: .modelNotStarted,
+                                         usb: 0, wifi: 0, attempt: nil)
+            }).collect(skipSlow: true) { _ in }
             print("liveCanary readerStatus chip=\(report.system?.chip ?? "nil") model=\(report.system?.modelId ?? "nil") build=\(report.system?.osBuild ?? "nil")")
-            let lines = ReaderStatusLine.ordered(report.readerStatus, by: ReaderID.macOrder)
+            let lines = ReaderStatusLine.ordered(report.readerStatus, by: ReaderID.macOrder + ReaderID.iphoneOrder)
             for l in lines {
                 let id = l.reader.rawValue.padding(toLength: 24, withPad: " ", startingAt: 0)
                 var text = "liveCanary readerStatus \(id) "
@@ -27,7 +31,7 @@ extension SerialTests {
                 print(text)
             }
 
-            #expect(lines.map(\.reader) == ReaderID.macOrder)
+            #expect(lines.map(\.reader) == ReaderID.macOrder + ReaderID.iphoneOrder)
             for l in lines {
                 if case .timedOut? = l.status.reason { Issue.record("\(l.reader.rawValue) timed out") }
             }
@@ -38,6 +42,7 @@ extension SerialTests {
                        .systemVersion, .systemHardwareProfile, .diskInternalInfo, .diskExternalList] {
                 #expect(try status(id) == .ok, "\(id.rawValue) is not ok on this Mac")
             }
+            #expect(try status(.iphoneFramework) == .ok, "MobileDevice did not load on this Mac")
 
             // Independent agreement with the live entry points.
             #expect((try status(.smcPower) == .ok) == (SMCReader.readSystemPowerW() != nil))

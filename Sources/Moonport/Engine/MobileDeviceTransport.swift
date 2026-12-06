@@ -40,8 +40,14 @@ enum IPhoneTransportEvent {
 enum IPhoneReadError: Error, Equatable {
     case unavailable
     case gone
-    case needsTrust
+    case needsTrust(step: String, code: Int32)
     case failed(step: String, code: Int32)
+
+    /// The UI shows Trust for any `.needsTrust`, whatever its step and code.
+    var isNeedsTrust: Bool {
+        if case .needsTrust(_, _) = self { return true }
+        return false
+    }
 }
 
 /// Identity read of a connected phone. `udid` is used by the model only to compute the
@@ -58,6 +64,8 @@ struct IPhoneSnapshot {
     /// False when the read skipped the battery on purpose (auto-read off); the Battery card then says so
     /// instead of «no data».
     var batteryRead: Bool = true
+    /// READER-STATUS-IPHONE: key names and relay outcomes of this read, for the report. No values.
+    var diagnostics = IPhoneReadDiagnostics()
 }
 
 final class MobileDeviceTransport: @unchecked Sendable {
@@ -126,44 +134,64 @@ final class MobileDeviceTransport: @unchecked Sendable {
         let afcRemovePath: AfcRemoveFn?
     }
 
-    private static func loadSyms() -> Syms? {
+    /// The MobileDevice binary; also named in the report's failure reasons (READER-STATUS-IPHONE).
+    static let frameworkPath = "/Library/Apple/System/Library/PrivateFrameworks/MobileDevice.framework/MobileDevice"
+
+    /// All-or-nothing (R16). The failure names what broke: `.libraryNotLoaded` with dlerror's text, or one
+    /// `.symbolMissing` per required symbol dlsym did not find (joined). `optionalMissing`: absent optional symbols.
+    private static func loadSyms() -> (syms: Result<Syms, ReaderReason>, optionalMissing: [String]) {
         // The handle is intentionally NEVER dlclose()d: the resolved pointers must stay
         // valid for the whole process lifetime.
-        guard let h = dlopen("/Library/Apple/System/Library/PrivateFrameworks/MobileDevice.framework/MobileDevice",
-                             RTLD_LAZY) else { return nil }
-        // dlsym takes the UNMANGLED name (no leading underscore).
-        guard let subscribe = dlsym(h, "AMDeviceNotificationSubscribe"),
-              let unsubscribe = dlsym(h, "AMDeviceNotificationUnsubscribe"),
-              let connect = dlsym(h, "AMDeviceConnect"),
-              let isPaired = dlsym(h, "AMDeviceIsPaired"),
-              let validatePairing = dlsym(h, "AMDeviceValidatePairing"),
-              let startSession = dlsym(h, "AMDeviceStartSession"),
-              let stopSession = dlsym(h, "AMDeviceStopSession"),
-              let disconnect = dlsym(h, "AMDeviceDisconnect"),
-              let getInterfaceType = dlsym(h, "AMDeviceGetInterfaceType"),
-              let copyValue = dlsym(h, "AMDeviceCopyValue"),
-              let secureStart = dlsym(h, "AMDeviceSecureStartService"),
-              let sendMsg = dlsym(h, "AMDServiceConnectionSendMessage"),
-              let recvMsg = dlsym(h, "AMDServiceConnectionReceiveMessage"),
-              let getSocket = dlsym(h, "AMDServiceConnectionGetSocket"),
-              let getSecureCtx = dlsym(h, "AMDServiceConnectionGetSecureIOContext"),
-              let invalidate = dlsym(h, "AMDServiceConnectionInvalidate"),
-              let afcConnOpen = dlsym(h, "AFCConnectionOpen"),
-              let afcSetSecureCtx = dlsym(h, "AFCConnectionSetSecureContext"),
-              let afcConnClose = dlsym(h, "AFCConnectionClose"),
-              let afcDirOpen = dlsym(h, "AFCDirectoryOpen"),
-              let afcFileInfoOpen = dlsym(h, "AFCFileInfoOpen"),
-              let afcDirRead = dlsym(h, "AFCDirectoryRead"),
-              let afcDirClose = dlsym(h, "AFCDirectoryClose"),
-              let afcKVRead = dlsym(h, "AFCKeyValueRead"),
-              let afcKVClose = dlsym(h, "AFCKeyValueClose"),
-              let afcFileRefOpen = dlsym(h, "AFCFileRefOpen"),
-              let afcFileRefRead = dlsym(h, "AFCFileRefRead"),
-              let afcFileRefClose = dlsym(h, "AFCFileRefClose")
-        else { return nil }   // partial resolution => the whole set fails closed
+        guard let h = dlopen(frameworkPath, RTLD_LAZY) else {
+            let message: UnsafeMutablePointer<CChar>? = dlerror()
+            return (.failure(.libraryNotLoaded(path: frameworkPath, dlerror: message.map { String(cString: $0) })), [])
+        }
+        var missing: [String] = []
+        // dlsym takes the UNMANGLED name (no leading underscore). Every name is tried, so all missing ones are listed.
+        func need(_ name: String) -> UnsafeMutableRawPointer? {
+            let p = dlsym(h, name)
+            if p == nil { missing.append(name) }
+            return p
+        }
+        let subscribe = need("AMDeviceNotificationSubscribe")
+        let unsubscribe = need("AMDeviceNotificationUnsubscribe")
+        let connect = need("AMDeviceConnect")
+        let isPaired = need("AMDeviceIsPaired")
+        let validatePairing = need("AMDeviceValidatePairing")
+        let startSession = need("AMDeviceStartSession")
+        let stopSession = need("AMDeviceStopSession")
+        let disconnect = need("AMDeviceDisconnect")
+        let getInterfaceType = need("AMDeviceGetInterfaceType")
+        let copyValue = need("AMDeviceCopyValue")
+        let secureStart = need("AMDeviceSecureStartService")
+        let sendMsg = need("AMDServiceConnectionSendMessage")
+        let recvMsg = need("AMDServiceConnectionReceiveMessage")
+        let getSocket = need("AMDServiceConnectionGetSocket")
+        let getSecureCtx = need("AMDServiceConnectionGetSecureIOContext")
+        let invalidate = need("AMDServiceConnectionInvalidate")
+        let afcConnOpen = need("AFCConnectionOpen")
+        let afcSetSecureCtx = need("AFCConnectionSetSecureContext")
+        let afcConnClose = need("AFCConnectionClose")
+        let afcDirOpen = need("AFCDirectoryOpen")
+        let afcFileInfoOpen = need("AFCFileInfoOpen")
+        let afcDirRead = need("AFCDirectoryRead")
+        let afcDirClose = need("AFCDirectoryClose")
+        let afcKVRead = need("AFCKeyValueRead")
+        let afcKVClose = need("AFCKeyValueClose")
+        let afcFileRefOpen = need("AFCFileRefOpen")
+        let afcFileRefRead = need("AFCFileRefRead")
+        let afcFileRefClose = need("AFCFileRefClose")
+        guard let subscribe, let unsubscribe, let connect, let isPaired, let validatePairing, let startSession,
+              let stopSession, let disconnect, let getInterfaceType, let copyValue, let secureStart, let sendMsg,
+              let recvMsg, let getSocket, let getSecureCtx, let invalidate, let afcConnOpen, let afcSetSecureCtx,
+              let afcConnClose, let afcDirOpen, let afcFileInfoOpen, let afcDirRead, let afcDirClose, let afcKVRead,
+              let afcKVClose, let afcFileRefOpen, let afcFileRefRead, let afcFileRefClose
+        else {   // partial resolution => the whole set fails closed
+            return (.failure(.joined(missing.map { .symbolMissing(library: frameworkPath, symbol: $0) })), [])
+        }
         let afcRemove = dlsym(h, "AFCRemovePath")
 
-        return Syms(
+        return (.success(Syms(
             subscribe: unsafeBitCast(subscribe, to: SubscribeFn.self),
             unsubscribe: unsafeBitCast(unsubscribe, to: UnsubscribeFn.self),
             connect: unsafeBitCast(connect, to: DevFn.self),
@@ -192,15 +220,20 @@ final class MobileDeviceTransport: @unchecked Sendable {
             afcFileRefOpen: unsafeBitCast(afcFileRefOpen, to: AfcFileOpenFn.self),
             afcFileRefRead: unsafeBitCast(afcFileRefRead, to: AfcFileReadFn.self),
             afcFileRefClose: unsafeBitCast(afcFileRefClose, to: AfcHandleCloseFn.self),
-            afcRemovePath: afcRemove.map { unsafeBitCast($0, to: AfcRemoveFn.self) })
+            afcRemovePath: afcRemove.map { unsafeBitCast($0, to: AfcRemoveFn.self) })),
+                afcRemove == nil ? ["AFCRemovePath"] : [])
     }
 
     // MARK: - State
 
-    // @unchecked Sendable (SWIFT6-MODE D9): `syms`, `runner`, `laneLock`, `gateLock` are immutable (`runner` is itself @unchecked Sendable, IPhoneJobQueue.swift:52); `thread` is guarded by `threadLock` (in `onThread`); `lanes` by `laneLock`; `gateOn` and `eventHandler` by `gateLock`; `started`, `notification`, `devices`, `links`, `parked`, `lost` are touched only inside `onThread`/`enqueue` bodies and the subscription callback, all of which run on the one transport thread (header "Threading (D2)"). Results reach the caller through `onMain`.
+    // @unchecked Sendable (SWIFT6-MODE D9): `syms`, `frameworkLoad`, `runner`, `laneLock`, `gateLock` are immutable (`runner` is itself @unchecked Sendable, IPhoneJobQueue.swift:52); `thread` is guarded by `threadLock` (in `onThread`); `lanes` by `laneLock`; `gateOn`, `eventHandler` and `lastSubscribeCode` by `gateLock`; `started`, `notification`, `devices`, `links`, `parked`, `lost` are touched only inside `onThread`/`enqueue` bodies and the subscription callback, all of which run on the one transport thread (header "Threading (D2)"). Results reach the caller through `onMain`.
     private let syms: Syms?
     /// false when the framework or any required symbol is missing (R16).
     var isAvailable: Bool { syms != nil }
+    /// READER-STATUS-IPHONE: `loadSyms`' outcome for the report: the absent optional symbols, or why loading failed.
+    let frameworkLoad: Result<[String], ReaderReason>
+    /// READER-STATUS-IPHONE: return code of the latest `AMDeviceNotificationSubscribe`; nil before the first.
+    var subscribeCode: Int32? { gateLock.withLock { lastSubscribeCode } }
 
     /// D7 live test only: the longest silence between completed steps on `h`'s lane since the last call, per phase.
     func takeWifiStepGaps(_ h: IPhoneHandle) -> (service: TimeInterval, lockdown: TimeInterval)? {
@@ -232,11 +265,15 @@ final class MobileDeviceTransport: @unchecked Sendable {
 
     private let gateLock = NSLock()
     private var gateOn = false
+    /// Guarded by gateLock. Written by subscribe (transport thread), read by the report (main).
+    private var lastSubscribeCode: Int32?
     /// «Connect over Wi-Fi» as the transport sees it; set at once by `setNetworkEnabled`, read per chunk by long jobs.
     private var networkEnabled: Bool { gateLock.withLock { gateOn } }
 
     private init() {
-        syms = Self.loadSyms()
+        let loaded = Self.loadSyms()
+        syms = try? loaded.syms.get()
+        frameworkLoad = loaded.syms.map { _ in loaded.optionalMissing }
     }
 
     /// Runs `body` on the transport thread; false when the framework is unavailable.
@@ -360,6 +397,7 @@ final class MobileDeviceTransport: @unchecked Sendable {
         let cb: NotifCb = { info, _ in MobileDeviceTransport.shared.handleNotification(info) }
         var notif: Ptr?
         let rc = s.subscribe(cb, 0, 0, nil, &notif)
+        gateLock.withLock { lastSubscribeCode = rc }
         return rc == 0 ? notif : nil
     }
 
@@ -477,7 +515,11 @@ final class MobileDeviceTransport: @unchecked Sendable {
             wd?.progress()
             guard valid == 0 else { return .failure(.failed(step: "validatePairing", code: valid)) }
         } else {
-            guard s.isPaired(dev) == 1, s.validatePairing(dev) == 0 else { return .failure(.needsTrust) }
+            // READER-STATUS-IPHONE: the step and code travel with needsTrust for the report; the UI still shows Trust.
+            let paired = s.isPaired(dev)
+            guard paired == 1 else { return .failure(.needsTrust(step: "isPaired", code: paired)) }
+            let valid = s.validatePairing(dev)
+            guard valid == 0 else { return .failure(.needsTrust(step: "validatePairing", code: valid)) }
         }
         let st = s.startSession(dev)
         wd?.progress()
@@ -506,15 +548,15 @@ final class MobileDeviceTransport: @unchecked Sendable {
 
     // MARK: - diagnostics_relay
 
-    /// Starts the relay service, runs `body` with a function that sends one request and
-    /// returns its reply (nil when the send or receive failed), then says Goodbye and
-    /// invalidates. nil when the service did not start. Inside a session, transport thread only.
+    /// Starts the relay service, runs `body` with a function that sends one request and returns its reply with
+    /// the outcome, then says Goodbye and invalidates. `.failure(.serviceRefused)` when the service did not start.
+    /// Inside a session, transport thread only.
     private func withRelay<T>(_ dev: Ptr, _ wd: IPhoneWifiWatchdog?,
-                              _ body: ((IPhoneRelayRequest) -> [String: Any]?) -> T) -> T? {
-        guard let s = syms else { return nil }
+                              _ body: ((IPhoneRelayRequest) -> IPhoneRelayReply) -> T) -> Result<T, IPhoneRelayOutcome> {
+        guard let s = syms else { return .failure(.serviceRefused(code: 0)) }
         var conn: Ptr?
-        guard s.secureStart(dev, "com.apple.mobile.diagnostics_relay" as CFString, nil, &conn) == 0,
-              let conn else { return nil }
+        let startCode = s.secureStart(dev, "com.apple.mobile.diagnostics_relay" as CFString, nil, &conn)
+        guard startCode == 0, let conn else { return .failure(.serviceRefused(code: startCode)) }
         wd?.progress()
         let fd = s.getSocket(conn)
         if fd >= 0 { wd?.watch(fd) }
@@ -524,16 +566,21 @@ final class MobileDeviceTransport: @unchecked Sendable {
             s.invalidate(conn)
         }
         var broken = false
-        return body { request in
-            guard !broken else { return nil }
-            guard s.sendMsg(conn, IPhoneData.relayMessage(request) as CFDictionary, 200) == 0 else { broken = true; return nil }
+        return .success(body { request in
+            guard !broken else { return IPhoneRelayReply(payload: nil, outcome: .skipped) }
+            let sent = s.sendMsg(conn, IPhoneData.relayMessage(request) as CFDictionary, 200)
+            guard sent == 0 else { broken = true; return IPhoneRelayReply(payload: nil, outcome: .sendFailed(code: sent)) }
             var out: Unmanaged<CFTypeRef>?
             var format = 0
-            guard s.recvMsg(conn, &out, &format) == 0 else { broken = true; return nil }
+            let received = s.recvMsg(conn, &out, &format)
+            guard received == 0 else {
+                broken = true
+                return IPhoneRelayReply(payload: nil, outcome: .receiveFailed(code: received))
+            }
             wd?.progress()
             // takeUnretainedValue is the verified ownership; it may leak one reply per read.
-            return out?.takeUnretainedValue() as? [String: Any]
-        }
+            return IPhoneRelayReply.parse(out?.takeUnretainedValue() as? [String: Any])
+        })
     }
 
     /// The battery registry payload: the `AppleSmartBattery` entry, completed from the `AppleSmartBatteryPack` and
@@ -541,14 +588,22 @@ final class MobileDeviceTransport: @unchecked Sendable {
     /// amperage and the charger data there — IPHONE-BATTERY-DETAILS). One relay connection, one to three requests
     /// in order, all of the existing `IORegistry` shape (R10). nil when the service did not start or the main
     /// reply had no payload; a failed per-class request only leaves its keys missing.
-    private func readBatteryPayload(_ dev: Ptr, _ wd: IPhoneWifiWatchdog?) -> [String: Any]? {
-        withRelay(dev, wd) { send -> [String: Any]? in
-            guard let main = IPhoneData.relayPayload(send(.ioRegistryName("AppleSmartBattery"))) else { return nil }
-            guard IPhoneData.batteryNeedsPerClassQueries(main) else { return main }
-            let pack = IPhoneData.relayPayload(send(.ioRegistryClass("AppleSmartBatteryPack")))
-            let charger = IPhoneData.relayPayload(send(.ioRegistryClass("AppleChargerData")))
-            return IPhoneData.mergeBatteryPayloads(main: main, pack: pack, charger: charger)
-        } ?? nil
+    /// `read` keeps every request's outcome for the report (READER-STATUS-IPHONE).
+    private func readBatteryPayload(_ dev: Ptr, _ wd: IPhoneWifiWatchdog?)
+        -> (payload: [String: Any]?, read: IPhoneBatteryRelayRead) {
+        let relayed = withRelay(dev, wd) { send -> (payload: [String: Any]?, read: IPhoneBatteryRelayRead) in
+            let first = send(.ioRegistryName("AppleSmartBattery"))
+            guard let main = first.payload else { return (nil, IPhoneBatteryRelayRead(main: first.outcome)) }
+            guard IPhoneData.batteryNeedsPerClassQueries(main) else { return (main, IPhoneBatteryRelayRead(main: .success)) }
+            let pack = send(.ioRegistryClass("AppleSmartBatteryPack"))
+            let charger = send(.ioRegistryClass("AppleChargerData"))
+            return (IPhoneData.mergeBatteryPayloads(main: main, pack: pack.payload, charger: charger.payload),
+                    IPhoneBatteryRelayRead(main: .success, pack: pack.outcome, charger: charger.outcome))
+        }
+        switch relayed {
+        case .success(let r): return r
+        case .failure(let refused): return (nil, IPhoneBatteryRelayRead(main: refused))
+        }
     }
 
     // MARK: - Crash-log AFC (read-only)
@@ -741,20 +796,28 @@ final class MobileDeviceTransport: @unchecked Sendable {
                 guard let udid = lockdownString(dev, "UniqueDeviceID", ctx.wd) else {
                     throw IPhoneReadError.failed(step: "UniqueDeviceID", code: 0)
                 }
+                var diagnostics = IPhoneReadDiagnostics()
                 var battery: BatteryDetail?
                 if includeBattery {
-                    battery = readBatteryPayload(dev, ctx.wd).map { BatteryInspector.parse(dict: $0) }
+                    let relayed = readBatteryPayload(dev, ctx.wd)
+                    battery = relayed.payload.map { BatteryInspector.parse(dict: $0) }
+                    diagnostics.battery = relayed.read
                 }
-                return IPhoneSnapshot(
-                    udid: udid,
-                    name: lockdownString(dev, "DeviceName", ctx.wd) ?? "iPhone",
-                    marketingName: lockdownString(dev, "MarketingName", ctx.wd),
-                    productType: lockdownString(dev, "ProductType", ctx.wd),
-                    osVersion: lockdownString(dev, "ProductVersion", ctx.wd),
-                    build: lockdownString(dev, "BuildVersion", ctx.wd),
-                    enclosureColor: lockdownString(dev, "DeviceEnclosureColor", ctx.wd),
-                    battery: battery,
-                    batteryRead: includeBattery)
+                // READER-STATUS-IPHONE: absent keys are recorded by name, never by value.
+                func key(_ name: String) -> String? {
+                    let v = lockdownString(dev, name, ctx.wd)
+                    if v == nil { diagnostics.absentKeys.append(name) }
+                    return v
+                }
+                let name = key("DeviceName") ?? "iPhone"
+                let marketingName = key("MarketingName")
+                let productType = key("ProductType")
+                let osVersion = key("ProductVersion")
+                let build = key("BuildVersion")
+                let enclosureColor = key("DeviceEnclosureColor")
+                return IPhoneSnapshot(udid: udid, name: name, marketingName: marketingName, productType: productType,
+                                      osVersion: osVersion, build: build, enclosureColor: enclosureColor,
+                                      battery: battery, batteryRead: includeBattery, diagnostics: diagnostics)
             }
             ctx.ticket.finish { completion(result) }
         }
@@ -766,7 +829,7 @@ final class MobileDeviceTransport: @unchecked Sendable {
                      completion: @escaping @MainActor (Result<BatteryDetail?, IPhoneReadError>) -> Void) {
         submit(h, .interactive, fail: { e, _ in completion(.failure(e)) }) { [self] ctx in
             let result = withSession(ctx) { dev -> BatteryDetail? in
-                readBatteryPayload(dev, ctx.wd).map { BatteryInspector.parse(dict: $0) }
+                readBatteryPayload(dev, ctx.wd).payload.map { BatteryInspector.parse(dict: $0) }
             }
             ctx.ticket.finish { completion(result) }
         }
@@ -785,17 +848,17 @@ final class MobileDeviceTransport: @unchecked Sendable {
                             "InternationalMobileEquipmentIdentity", "InternationalMobileEquipmentIdentity2"] {
                     if let v = copyValue(dev, domain: nil, key: key, ctx.wd) { lockdown[key] = v }
                 }
-                let payloads = withRelay(dev, ctx.wd) { send -> [[String: Any]?] in
-                    let battery = IPhoneData.relayPayload(send(.ioRegistryName("AppleSmartBattery")))
-                    let panel = IPhoneData.relayPayload(send(.ioRegistryClass("AppleCLCD2")))
-                    let product = IPhoneData.relayPayload(send(.ioRegistryName("product")))
+                let payloads = (try? withRelay(dev, ctx.wd) { send -> [[String: Any]?] in
+                    let battery = send(.ioRegistryName("AppleSmartBattery")).payload
+                    let panel = send(.ioRegistryClass("AppleCLCD2")).payload
+                    let product = send(.ioRegistryName("product")).payload
                     var camera: [String: Any]?
                     for cls in ["AppleH16CamIn", "AppleH17CamIn", "AppleH18CamIn", "AppleH13CamIn"] {
-                        camera = IPhoneData.relayPayload(send(.ioRegistryClass(cls)))
+                        camera = send(.ioRegistryClass(cls)).payload
                         if camera != nil { break }
                     }
                     return [battery, panel, product, camera]
-                } ?? [nil, nil, nil, nil]
+                }.get()) ?? [nil, nil, nil, nil]
                 return IPhoneData.identityFields(lockdown: lockdown, diskUsage: nil, battery: payloads[0],
                                                  panel: payloads[1], product: payloads[2], camera: payloads[3],
                                                  language: language)

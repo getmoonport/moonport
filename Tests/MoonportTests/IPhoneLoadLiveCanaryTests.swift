@@ -233,6 +233,80 @@ extension SerialTests {
             }
         }
 
+        /// READER-STATUS-IPHONE: MACDASH_LIVE=1 swift test --filter liveCanaryIPhoneLoadReaderStatus. Runs with or without
+        /// a phone and prints the five iPhone rows as the report shows them. Reads only; never prints the UDID or the name.
+        @Test(.enabled(if: ProcessInfo.processInfo.environment["MACDASH_LIVE"] == "1"))
+        @MainActor
+        func liveCanaryIPhoneLoadReaderStatus() async {
+            let transport = MobileDeviceTransport.shared
+            // Independent reading of the framework, outside the transport.
+            let lib = dlopen(MobileDeviceTransport.frameworkPath, RTLD_LAZY)
+            let connectFound = lib.flatMap { dlsym($0, "AMDeviceConnect") } != nil
+            let removeFound = lib.flatMap { dlsym($0, "AFCRemovePath") } != nil
+            print("liveCanary iphoneReader dlopen=\(lib != nil) AMDeviceConnect=\(connectFound) AFCRemovePath=\(removeFound)")
+            let box = Self.liveBox
+            transport.start { event in
+                if case .attached(let h, _) = event, box.handle == nil { box.handle = h }
+            }
+            _ = await Self.wait(5, until: { transport.subscribeCode != nil })
+            let phone: IPhoneHandle? = await Self.wait(10, until: { box.handle != nil }) ? box.handle : nil
+            var snap: IPhoneSnapshot?
+            var attempt: IPhoneSnapshotAttempt?
+            if let phone {
+                var read: Result<IPhoneSnapshot, IPhoneReadError>?
+                transport.readSnapshot(phone, includeBattery: true) { read = $0 }
+                _ = await Self.wait(30, until: { read != nil })
+                if let read {
+                    snap = try? read.get()
+                    attempt = IPhoneSnapshotAttempt(at: Date(), link: .usb, facts: IPhoneReaderFacts(snap),
+                                                    result: read.map(\.diagnostics))
+                }
+            }
+            let lines = ReaderStatusIPhone.lines(framework: transport.frameworkLoad,
+                                                 discovery: transport.subscribeCode.map { .subscribed(code: $0) } ?? .pending,
+                                                 usb: phone == nil ? 0 : 1, wifi: 0, attempt: attempt)
+            print("liveCanary iphoneReader subscribeCode=\(transport.subscribeCode.map { String($0) } ?? "nil") attached=\(phone != nil)")
+            func text(_ l: ReaderStatusLine) -> String {
+                var s = l.reader.rawValue.padding(toLength: 24, withPad: " ", startingAt: 0)
+                switch l.status {
+                case .ok: s += "ok"
+                case .notApplicable(let r): s += "notApplicable: \(r.text)"
+                case .failed(let r): s += "failed: \(r.text)"
+                }
+                return s + (l.reading.map { " (\($0))" } ?? "")
+            }
+            for l in lines { print("liveCanary iphoneReader " + text(l)) }
+            #expect(lines.map(\.reader) == ReaderID.iphoneOrder)
+            #expect((lines[0].status == .ok) == (lib != nil && connectFound), "framework row agrees with dlopen/dlsym")
+            #expect((lines[0].reading?.contains("AFCRemovePath") == true) == !removeFound, "optional symbol agrees with dlsym")
+            #expect(transport.subscribeCode == 0, "AMDeviceNotificationSubscribe returned 0")
+            #expect(lines[1].status == .ok)
+            guard phone != nil, let snap, case .success(let diag)? = attempt?.result else {
+                if phone == nil {
+                    print("liveCanary iphoneReader no iPhone attached")
+                    for l in lines[2...] { #expect(l.status == .notApplicable(.empty(what: "attached iPhone"))) }
+                } else {
+                    Issue.record("attach an unlocked, trusted iPhone over USB: \(text(lines[2]))")
+                }
+                return
+            }
+            #expect(lines[2].status == .ok)
+            #expect((lines[3].status == .ok) == diag.absentKeys.isEmpty)
+            for (key, value) in [("MarketingName", snap.marketingName), ("ProductType", snap.productType),
+                                 ("ProductVersion", snap.osVersion), ("BuildVersion", snap.build),
+                                 ("DeviceEnclosureColor", snap.enclosureColor)] {
+                #expect(diag.absentKeys.contains(key) == (value == nil), "\(key): absent-key record agrees with the snapshot")
+            }
+            #expect((lines[4].status == .ok) == (snap.battery != nil), "relay row agrees with the parsed battery")
+            for l in lines {
+                // Bools computed first: `#expect(!a.contains(b))` would print `b` (the UDID or name) on failure.
+                let udidLeaked = text(l).contains(snap.udid)
+                #expect(!udidLeaked, "no UDID in \(l.reader.rawValue)")
+                let nameLeaked = snap.name.count >= 8 && text(l).contains(snap.name)
+                #expect(!nameLeaked, "no device name in \(l.reader.rawValue)")
+            }
+        }
+
         /// IPHONE-LIVE-BATTERY: MACDASH_LIVE=1 swift test --filter liveCanaryIPhoneLiveBattery (a phone attached).
         /// Reads only; no stores, no identifiers.
         @Test(.enabled(if: ProcessInfo.processInfo.environment["MACDASH_LIVE"] == "1"))

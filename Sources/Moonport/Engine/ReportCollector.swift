@@ -97,7 +97,14 @@ final class ReportCollector: Sendable {
     /// apart. Captured once per collector — AppModel builds one per pass.
     let hiddenCrashReports: Set<String>
 
-    init(hiddenCrashReports: Set<String> = []) { self.hiddenCrashReports = hiddenCrashReports }
+    /// READER-STATUS-IPHONE: the iPhone reader rows, supplied by the app's live pass (`AppModel`); nil = no iPhone
+    /// rows (tests, single-section collectors). Must not open a device session.
+    let iphoneReaders: (@Sendable () async -> [ReaderStatusLine])?
+
+    init(hiddenCrashReports: Set<String> = [], iphoneReaders: (@Sendable () async -> [ReaderStatusLine])? = nil) {
+        self.hiddenCrashReports = hiddenCrashReports
+        self.iphoneReaders = iphoneReaders
+    }
 
     /// A section's result: which section, and how to fold it into the report.
     private struct Outcome: Sendable {
@@ -393,7 +400,8 @@ final class ReportCollector: Sendable {
 
     private func collectReaderStatus() async -> Outcome {
         let lines = await ReaderProbe.collect()
-        return Outcome(section: .readerStatus) { $0.readerStatus += lines }
+        let iphone = await iphoneReaders?() ?? []
+        return Outcome(section: .readerStatus) { $0.readerStatus += lines + iphone }
     }
 
     // MARK: - system
