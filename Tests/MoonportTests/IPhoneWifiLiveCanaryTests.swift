@@ -68,7 +68,7 @@ extension SerialTests {
             case nil: return "none"
             case .success?: return "ok"
             case .failure(.gone)?: return "gone"
-            case .failure(.needsTrust)?: return "needsTrust"
+            case .failure(.needsTrust(_, _))?: return "needsTrust"
             case .failure(.unavailable)?: return "unavailable"
             case .failure(.failed(let step, let code))?: return "failed:\(step):\(code)"
             }

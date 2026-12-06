@@ -71,6 +71,9 @@ final class IPhoneModel {
     /// Status of each pending handle (`.needsTrust` or `.readFailed`).
     var pendingStatus: [IPhoneHandle: DeviceStatus] = [:]
     var lastSnapshot: [String: IPhoneSnapshot] = [:]
+    /// READER-STATUS-IPHONE: the last snapshot read `apply` acted on, for the report's iPhone rows. Memory only, no
+    /// identifier. Not observed: no view reads it.
+    @ObservationIgnored private(set) var lastSnapshotAttempt: IPhoneSnapshotAttempt?
     /// IPHONE-IPSW (D1): firmware lookups and the one download, owned for the process lifetime so a download survives page changes.
     let ipsw: IPSWModel
     var transportAvailable = true
@@ -855,6 +858,12 @@ final class IPhoneModel {
     /// Internal for tests (IPHONE-WIFI).
     func apply(_ result: Result<IPhoneSnapshot, IPhoneReadError>, for h: IPhoneHandle, trigger: ReadTrigger) {
         guard attached.contains(h), !ignoredHandles.contains(h) else { return }
+        // READER-STATUS-IPHONE: recorded before any branch, so a read that ends as standby still counts as an attempt.
+        let knownKey = connected.first(where: { $0.value == h })?.key
+        lastSnapshotAttempt = IPhoneSnapshotAttempt(
+            at: Date(), link: links[h] ?? .usb,
+            facts: IPhoneReaderFacts((try? result.get()) ?? knownKey.flatMap { lastSnapshot[$0] }),
+            result: result.map(\.diagnostics))
         switch result {
         case .success(let snap):
             let key = IPhoneData.deviceKey(udid: snap.udid)
@@ -905,12 +914,30 @@ final class IPhoneModel {
         case .failure(let err):
             if let key = connected.first(where: { $0.value == h })?.key {
                 // An already-identified phone keeps its tile; show the failure on it.
-                status[key] = err == .needsTrust ? .needsTrust : .readFailed(L.iphoneStatusFailed)
+                status[key] = err.isNeedsTrust ? .needsTrust : .readFailed(L.iphoneStatusFailed)
             } else {
                 pendingHandles.insert(h)
-                pendingStatus[h] = err == .needsTrust ? .needsTrust : .readFailed(L.iphoneStatusFailed)
+                pendingStatus[h] = err.isNeedsTrust ? .needsTrust : .readFailed(L.iphoneStatusFailed)
             }
         }
+    }
+
+    /// READER-STATUS-IPHONE: the report's iPhone rows from state already in memory. Opens no device session.
+    func readerStatusLines(timeZone: TimeZone = .current) -> [ReaderStatusLine] {
+        let discovery: IPhoneDiscoveryState
+        if !started {
+            discovery = .modelNotStarted
+        } else if !Self.startsLiveTransport() {
+            discovery = .outsideAppBundle
+        } else if let code = transport.subscribeCode {
+            discovery = .subscribed(code: code)
+        } else {
+            discovery = .pending
+        }
+        let wifi = attached.filter { links[$0] == .wifi }.count
+        return ReaderStatusIPhone.lines(framework: transport.frameworkLoad, discovery: discovery,
+                                        usb: attached.count - wifi, wifi: wifi,
+                                        attempt: lastSnapshotAttempt, timeZone: timeZone)
     }
 
     // MARK: Sysdiagnose request (DEVICE-ARCHIVE-CLEANUP)

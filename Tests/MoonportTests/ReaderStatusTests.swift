@@ -39,6 +39,7 @@ struct ReaderStatusTests {
             (.validationFailed(what: "core topology", check: "perflevel core sum 9 == activeProcessorCount 10"),
              "core topology failed check: perflevel core sum 9 == activeProcessorCount 10"),
             (.prerequisiteFailed(reader: .smcConnection), "not run because smc.connection failed"),
+            (.notRun(what: "snapshot read", why: "device detached"), "snapshot read not run: device detached"),
             (.timedOut(seconds: 10), "no answer within 10 s"),
             (.several([.timedOut(seconds: 10), .nullResult(call: "X")]), "no answer within 10 s | X returned NULL"),
         ]
@@ -77,6 +78,12 @@ struct ReaderStatusTests {
         #expect(Set(ReaderID.macOrder).count == 27)
         #expect(ReaderID.macOrder.first?.rawValue == "system.version")
         #expect(ReaderID.macOrder.last?.rawValue == "disk.externalList")
+    }
+
+    @Test func iphoneOrderHas5UniqueIDsApartFromMac() {
+        #expect(ReaderID.iphoneOrder.map(\.rawValue)
+                == ["iphone.framework", "iphone.discovery", "iphone.session", "iphone.lockdown", "iphone.relay.battery"])
+        #expect(Set(ReaderID.iphoneOrder).isDisjoint(with: Set(ReaderID.macOrder)))
     }
 
     @Test func commandStatusRule() {

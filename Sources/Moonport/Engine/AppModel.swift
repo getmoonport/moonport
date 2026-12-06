@@ -288,7 +288,9 @@ final class AppModel {
         self.actions = actions
         self.time = time
         let livePassCollect: PassCollect = { hidden, cachedBrew, onSection in
-            await ReportCollector(hiddenCrashReports: hidden).collect(skipSlow: false, cachedBrew: cachedBrew, onSection: onSection)
+            await ReportCollector(hiddenCrashReports: hidden,
+                                  iphoneReaders: { await MainActor.run { IPhoneModel.shared.readerStatusLines() } })
+                .collect(skipSlow: false, cachedBrew: cachedBrew, onSection: onSection)
         }
         self.passCollect = passCollect ?? livePassCollect
         self.readClaudeStatus = readClaudeStatus ?? { log, rotated in await BackupLog.readStatus(logURL: log, rotatedURL: rotated) }

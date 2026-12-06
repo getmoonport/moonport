@@ -762,13 +762,9 @@ enum IPhoneData {
     }
 
     /// `Diagnostics.IORegistry` of a relay reply whose `Status` is `Success`; nil for a
-    /// missing reply, any other status, a missing payload or an empty one.
+    /// missing reply, any other status, a missing payload or an empty one (the outcome: `IPhoneRelayReply.parse`).
     static func relayPayload(_ reply: [String: Any]?) -> [String: Any]? {
-        guard let reply, reply["Status"] as? String == "Success",
-              let payload = (reply["Diagnostics"] as? [String: Any])?["IORegistry"] as? [String: Any],
-              !payload.isEmpty
-        else { return nil }
-        return payload
+        IPhoneRelayReply.parse(reply).payload
     }
 
     // MARK: - Per-class battery queries (IPHONE-BATTERY-DETAILS)

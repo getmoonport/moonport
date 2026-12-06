@@ -626,9 +626,17 @@ private struct ReportRenderer {
         let na = S.sharedUnavailable
         let os = system?.osVersion.map { v in v + (system?.osBuild.map { " (\($0))" } ?? "") }
         var out = [S.reportReaderChip(system?.chip ?? na), S.reportReaderModelId(system?.modelId ?? na), S.reportReaderMacOS(os ?? na)]
-        let ordered = ReaderStatusLine.ordered(lines, by: ReaderID.macOrder)
-        if ordered.isEmpty { return out + [na] }
-        for line in ordered { out.append(ReportWriter.padRight(line.reader.rawValue, 24) + readerStatusText(line)) }
+        let iphoneIDs = Set(ReaderID.iphoneOrder)
+        let mac = ReaderStatusLine.ordered(lines.filter { !iphoneIDs.contains($0.reader) }, by: ReaderID.macOrder)
+        let iphone = ReaderStatusLine.ordered(lines.filter { iphoneIDs.contains($0.reader) }, by: ReaderID.iphoneOrder)
+        if mac.isEmpty {
+            out.append(na)
+        } else {
+            for line in mac { out.append(ReportWriter.padRight(line.reader.rawValue, 24) + readerStatusText(line)) }
+        }
+        guard !iphone.isEmpty else { return out }
+        out.append(S.reportReaderIPhoneHeader)
+        for line in iphone { out.append(ReportWriter.padRight(line.reader.rawValue, 24) + readerStatusText(line)) }
         return out
     }
 
