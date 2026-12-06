@@ -34,13 +34,17 @@ enum CPUNoteTone: Equatable { case green, neutral, amber, hot }
 /// (TRIAGE-THRESHOLDS-REVIEW D4).
 enum CPULoad {
     static let highUsagePct: Double = 85
-    /// SoC temperature thresholds, user decision 2026-10-19 (HOME-LEFTOVERS, option B): Apple publishes no limit and
-    /// M-series chips sit at 90-100 °C under normal heavy load, so warm from 85 °C and hot from 95 °C. The ONLY SoC
-    /// temperature rule in the app — the CPU page tile and the Home CPU chip both call `socLevel`.
-    static let socWarmC = 85
-    static let socHotC = 95
-    static func socLevel(_ celsius: Int) -> SocTempLevel {
-        celsius >= socHotC ? .hot : (celsius >= socWarmC ? .warm : .normal)
+    /// SoC temperature rule, user decision 2026-12-06 (CHIP-TEMP-THRESHOLDS, replaces HOME-LEFTOVERS' 85 / 95 °C):
+    /// warm from 100 °C. Hot is not a temperature: it is macOS's own thermal state at fair or above (on the measured
+    /// M3 Air macOS went nominal -> fair at 102.7 °C and the chip peaked at 109.8 °C, so a temperature limit flagged
+    /// ordinary heavy work). A temperature alone never gives hot, and a missing thermal state never gives hot. The ONLY
+    /// SoC temperature rule in the app — the SoC page chip, the Home CPU chip and the Home SoC row all call `socLevel`.
+    static let socWarmC = 100
+    static func socLevel(_ celsius: Int, thermal: ThermalLevel?) -> SocTempLevel {
+        switch thermal {
+        case .fair?, .serious?, .critical?: return .hot
+        case .nominal?, nil: return celsius >= socWarmC ? .warm : .normal
+        }
     }
     /// A gap between two successful CPU samples longer than this restarts a high-load run (pause, sleep).
     static let maxSampleGap: TimeInterval = 30

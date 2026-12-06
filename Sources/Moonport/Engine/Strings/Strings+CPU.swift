@@ -185,7 +185,7 @@ extension StringsEN: CPUStrings {
     var socLoadAverageHelp: String { "Average number of tasks running or waiting. Compare it with the number of cores." }
     var socLoadAverageUnavailable: String { "Load average: Not available on this Mac" }
     var socGPUListEmpty: String { "No process is using the GPU." }
-    var socTemperatureHelp: String { "Chip temperature. Warm from 85 °C, hot from 95 °C." }
+    var socTemperatureHelp: String { "Chip temperature. Warm from 100 °C. Hot while the thermal state is elevated, high or critical." }
     var socTemperatureUnavailable: String { "Chip temperature: Not available on this Mac" }
     var socChartTitle: String { "CPU and GPU, last 2 minutes" }
 
@@ -285,7 +285,7 @@ extension StringsRU: CPUStrings {
     var socLoadAverageHelp: String { "Среднее число задач, которые выполняются или ждут. Сравните его с числом ядер." }
     var socLoadAverageUnavailable: String { "Средняя нагрузка: Недоступно на этом Mac" }
     var socGPUListEmpty: String { "Ни один процесс не использует GPU." }
-    var socTemperatureHelp: String { "Температура чипа. Тепло от 85 °C, горячо от 95 °C." }
+    var socTemperatureHelp: String { "Температура чипа. Тепло от 100 °C. Горячо, пока нагрев повышен, высокий или критический." }
     var socTemperatureUnavailable: String { "Температура чипа: Недоступно на этом Mac" }
     var socChartTitle: String { "CPU и GPU за последние 2 минуты" }
 

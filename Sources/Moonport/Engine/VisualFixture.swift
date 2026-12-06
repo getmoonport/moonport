@@ -468,7 +468,7 @@ extension VisualFixture {
         enum Freq: String { case reference, idle, unavailable, notYet = "notyet" }
         /// `-fixtureGPUList load | idle | longnames | empty | unavailable | notyet`
         enum GPUList: String { case reference, load, idle, longNames = "longnames", empty, unavailable, notYet = "notyet" }
-        /// `-fixtureTemp warm | hot | unavailable`
+        /// `-fixtureTemp warm | hot | unavailable` (warm 102 °C at nominal, hot 104 °C with thermal fair unless `-fixtureThermal` is given)
         enum Temp: String { case reference, warm, hot, unavailable }
         /// `-fixtureThermal elevated | high | critical | unknown`
         enum Thermal: String { case reference, elevated, high, critical, unknown }
@@ -518,16 +518,17 @@ extension VisualFixture {
     static func socTempC(_ o: SocFixtureOptions, reference: Int?) -> Int? {
         switch o.temp {
         case .reference: return reference
-        case .warm: return 88
-        case .hot: return 97
+        case .warm: return 102
+        case .hot: return 104
         case .unavailable: return nil
         }
     }
 
-    /// macOS thermal state of a variant; the reference is nominal, `.unknown` shows no thermal segment.
+    /// macOS thermal state of a variant; the reference is nominal, `.unknown` shows no thermal segment. Hot needs a
+    /// thermal state of fair or above (`CPULoad.socLevel`), so `-fixtureTemp hot` without `-fixtureThermal` means fair.
     static func thermal(_ o: SocFixtureOptions) -> ThermalLevel? {
         switch o.thermal {
-        case .reference: return .nominal
+        case .reference: return o.temp == .hot ? .fair : .nominal
         case .elevated: return .fair
         case .high: return .serious
         case .critical: return .critical

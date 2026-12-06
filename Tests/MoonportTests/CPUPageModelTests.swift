@@ -178,8 +178,13 @@ extension SerialTests {
         }
 
         @Test func socLevelBoundaries() {
-            #expect(CPULoad.socLevel(84) == .normal && CPULoad.socLevel(85) == .warm)
-            #expect(CPULoad.socLevel(94) == .warm && CPULoad.socLevel(95) == .hot)
+            #expect(CPULoad.socLevel(99, thermal: .nominal) == .normal && CPULoad.socLevel(100, thermal: .nominal) == .warm)
+            #expect(CPULoad.socLevel(120, thermal: .nominal) == .warm, "temperature alone never gives hot")
+            #expect(CPULoad.socLevel(120, thermal: nil) == .warm && CPULoad.socLevel(99, thermal: nil) == .normal,
+                    "a missing thermal state never gives hot")
+            for th in [ThermalLevel.fair, .serious, .critical] {
+                #expect(CPULoad.socLevel(40, thermal: th) == .hot && CPULoad.socLevel(105, thermal: th) == .hot, "hot from \(th)")
+            }
         }
 
         @Test func failedWithLastGood() {
