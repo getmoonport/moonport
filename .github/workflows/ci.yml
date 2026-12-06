@@ -63,39 +63,32 @@ jobs:
       - name: Select the pinned Xcode
         uses: ./.github/actions/select-xcode
 
-      - name: Build all targets, failing on any warning
-        # CI-SPEED: the only compile in this run. BUILD-WARNINGS: tools/check-warnings.sh builds
-        # Moonport and MoonportTests (debug) from an empty scratch directory with Swift
-        # warnings as errors and linker warnings fatal, and fails on any other warning line. The
-        # same command reproduces this step on a Mac: `tools/check-warnings.sh`.
+      - name: Build all targets in release, failing on any warning
+        # CI-TEST-SPEED: the only compile in this run, and it is a release build. CI runs no debug
+        # build: the two debug-only assert checks run only in local `swift test` runs.
+        # BUILD-WARNINGS: `tools/check-warnings.sh --release` builds Moonport and MoonportTests
+        # (release, -enable-testing) from an empty scratch directory with Swift warnings as
+        # errors and linker warnings fatal, and fails on any other warning line. The same command
+        # reproduces this step on a Mac: `tools/check-warnings.sh --release`.
         # The test step below reuses this build via --skip-build and never compiles.
-        run: tools/check-warnings.sh "$RUNNER_TEMP/build"
+        run: tools/check-warnings.sh --release "$RUNNER_TEMP/build"
 
-      - name: Run swift-testing suite (MoonportTests)
-        # The only test gate (CHECKS-SWIFT-TESTING). Needs the Testing module that ships with
-        # the Xcode selected in the first step.
+      - name: Run swift-testing suite in release (MoonportTests)
+        # The only test gate (CHECKS-SWIFT-TESTING). It runs in release only (CI-TEST-SPEED) and
+        # needs the Testing module that ships with the Xcode selected above.
+        # READER-STATUS: a Swift optimizer defect miscompiled the statically initialised global
+        # SMCReader.connection. The installed (release) app crashed while the debug suite
+        # passed, because debug builds do not run that optimization. The regression test
+        # sharedConnectionStartsWithoutAForeignFailure only guards it in a release build, and
+        # -enable-testing keeps `@testable import Moonport` working there.
+        # -c release and -Xswiftc -enable-testing match the build step, so --skip-build runs the
+        # release test bundle that step left in the same scratch path.
         # The count guard fails the step if swift-testing ran zero tests, so a toolchain
         # or manifest change that silently skips the suite cannot pass as green.
         run: |
           set -euo pipefail
-          log="${RUNNER_TEMP}/swift-test.log"
-          swift test --skip-build --scratch-path "$RUNNER_TEMP/build" 2>&1 | tee "$log"
-          n="$(grep -Eo 'Test run with [0-9]+ test' "$log" | grep -Eo '[0-9]+' | tail -1 || true)"
-          echo "swift-testing tests run: ${n:-none}"
-          [ "${n:-0}" -gt 0 ] || { echo "::error::swift test ran no swift-testing tests"; exit 1; }
-
-      - name: Run swift-testing suite in release (MoonportTests)
-        # READER-STATUS: a Swift optimizer defect miscompiled the statically initialised global
-        # SMCReader.connection. The installed (release) app crashed while the debug suite above
-        # passed, because debug builds do not run that optimization. The regression test
-        # sharedConnectionStartsWithoutAForeignFailure only guards it in a release build, and
-        # -enable-testing keeps `@testable import Moonport` working there.
-        # This step builds on its own in a separate scratch path: the debug build above cannot
-        # be reused. The count guard is the same as in the debug step.
-        run: |
-          set -euo pipefail
           log="${RUNNER_TEMP}/swift-test-release.log"
-          swift test -c release -Xswiftc -enable-testing --scratch-path "$RUNNER_TEMP/build-release" 2>&1 | tee "$log"
+          swift test -c release -Xswiftc -enable-testing --skip-build --scratch-path "$RUNNER_TEMP/build" 2>&1 | tee "$log"
           n="$(grep -Eo 'Test run with [0-9]+ test' "$log" | grep -Eo '[0-9]+' | tail -1 || true)"
           echo "swift-testing tests run (release): ${n:-none}"
           [ "${n:-0}" -gt 0 ] || { echo "::error::release swift test ran no swift-testing tests"; exit 1; }
