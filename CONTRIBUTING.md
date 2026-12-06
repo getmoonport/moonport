@@ -32,10 +32,11 @@ swift test
 This must stay green before you open a PR. It needs Xcode (the `Testing` module ships
 with it, not with bare Command Line Tools).
 
-The gate also runs `swift test -c release -Xswiftc -enable-testing`, because a Swift optimizer defect once miscompiled a statically initialised global (`SMCReader.connection`) in the release app while the debug suite passed. Run it locally before you hand a build over when CI has no runner.
+CI runs the suite in release only: `swift test -c release -Xswiftc -enable-testing`, because a Swift optimizer defect once miscompiled a statically initialised global (`SMCReader.connection`) in the release app while the debug suite passed. Run both that command and plain `swift test` locally before you hand a build over when CI has no runner. The debug run also covers the few `assert` checks that a release build compiles out.
 
-CI also fails on any build warning in the app or the tests. `tools/check-warnings.sh`
-runs the same check on your Mac: a clean debug build of both, with warnings as errors.
+CI also fails on any build warning in the app or the tests. `tools/check-warnings.sh --release`
+runs the same check on your Mac: a clean release build of both, with warnings as errors.
+Without `--release` it checks a clean debug build instead.
 
 Tests live in `Tests/MoonportTests/` and reach the app's code through
 `@testable import Moonport`, so anything `internal` is testable; `private` and

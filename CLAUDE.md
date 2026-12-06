@@ -5,7 +5,7 @@ A native macOS app (SwiftUI, Swift Package Manager, no third-party dependencies)
 ## Build and test
 - Build: `./build_app.sh`. Add `--install` to move the app into `~/Applications`. There is no Xcode project; the package builds from the command line.
 - Tests: `swift test`. It needs Xcode, because the `Testing` module ships with it. It must be green before a pull request.
-- CI fails on any build warning. `tools/check-warnings.sh` runs the same warnings-as-errors build locally.
+- CI fails on any build warning and runs the tests in release only (`swift test -c release -Xswiftc -enable-testing`). `tools/check-warnings.sh --release` runs the same warnings-as-errors build locally, and `tools/check-warnings.sh` alone checks the debug build.
 - The opt-in live probes listed in CONTRIBUTING.md (for example `MACDASH_LIVE=1 swift test --filter liveCanary`) touch the real system or the network. No other test does.
 
 ## Rules
