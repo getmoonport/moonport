@@ -1,5 +1,5 @@
 // Tests/MoonportTests/SocSensorsModelTests.swift
-// TEMP-SENSORS-DETAIL Stage 2: the Sensors card's display model (lists, names, value text) and its strings.
+// SENSORS-CARD-DESIGN Stage 1: the Sensors card's display model (cells, rows, fraction, hues) and its strings.
 // Serial: it switches the UI language.
 import Foundation
 import Testing
@@ -15,38 +15,119 @@ extension SerialTests {
     struct SocSensorsModelTests {
         init() { L10nStore.shared.language = .en }
 
-        @Test func fullReadingsGiveTwoLists() {
-            let lists = SocSensorsModel.lists(allReadings)
-            #expect(lists.count == 2)
-            #expect(lists[0].map(\.name) == ["Efficiency cores", "Performance cores", "GPU"])
-            #expect(lists[1].map(\.name) == ["Battery", "Wi-Fi and Bluetooth", "SSD", "Charger"])
-            #expect(lists[0].map(\.valueText) == ["47 °C", "58 °C", "46 °C"])
-            #expect(lists[1].map(\.valueText) == ["31 °C", "39 °C", "37 °C", "39 °C"])
+        @Test func chipRowIsPerformanceEfficiencyGPU() {
+            let rows = SocSensorsModel.cardRows(allReadings)
+            #expect(rows.chip.map(\.name) == ["Performance cores", "Efficiency cores", "GPU"])
+            #expect(rows.chip.map(\.figure) == ["58", "47", "46"])
+            #expect(rows.chip.allSatisfy { $0.hasValue })
+            #expect(rows.other.map(\.name) == ["Battery", "Wi-Fi and Bluetooth", "SSD", "Charger"])
+            #expect(rows.other.map(\.figure) == ["31", "39", "37", "39"])
+            #expect(rows.chipColumns == 3)
+            #expect(SocSensorsModel.otherColumns == 4)
         }
 
-        @Test func withoutBatteryAndCharger() {
-            let lists = SocSensorsModel.lists(allReadings.filter { $0.kind != .battery && $0.kind != .charger })
-            #expect(lists.count == 2)
-            #expect(lists[1].map(\.name) == ["Wi-Fi and Bluetooth", "SSD"])
+        @Test func orderDoesNotDependOnInputOrder() {
+            #expect(SocSensorsModel.cardRows(allReadings.reversed()) == SocSensorsModel.cardRows(allReadings))
         }
 
-        @Test func emptyListsAreDropped() {
-            #expect(SocSensorsModel.lists(allReadings.filter { SocSensorsModel.chipKinds.contains($0.kind) }).count == 1)
-            #expect(SocSensorsModel.lists(allReadings.filter { !SocSensorsModel.chipKinds.contains($0.kind) }).count == 1)
-            #expect(SocSensorsModel.lists([]).isEmpty)
+        @Test func missingSensorsLeaveColumnsUnchanged() {
+            let noBatteryCharger = SocSensorsModel.cardRows(allReadings.filter { $0.kind != .battery && $0.kind != .charger })
+            #expect(noBatteryCharger.other.map(\.name) == ["Wi-Fi and Bluetooth", "SSD"])
+            let noGPU = SocSensorsModel.cardRows(allReadings.filter { $0.kind != .gpu })
+            #expect(noGPU.chip.count == 2)
+            #expect(noGPU.chipColumns == 3)
         }
 
-        @Test func nilValuesShowIdleOrDash() {
+        @Test func oneRowStates() {
+            let chipOnly = SocSensorsModel.cardRows(allReadings.filter { SocSensorsModel.chipKinds.contains($0.kind) })
+            #expect(chipOnly.other.isEmpty)
+            #expect(chipOnly.chip.count == 3)
+            let otherOnly = SocSensorsModel.cardRows(allReadings.filter { !SocSensorsModel.chipKinds.contains($0.kind) })
+            #expect(otherOnly.chip.isEmpty)
+            #expect(otherOnly.other.count == 4)
+            let none = SocSensorsModel.cardRows([])
+            #expect(none.chip.isEmpty)
+            #expect(none.other.isEmpty)
+        }
+
+        @Test func noValueCells() {
             let readings = allReadings.map { $0.kind == .gpu || $0.kind == .battery ? SensorReading(kind: $0.kind, celsius: nil) : $0 }
-            let lists = SocSensorsModel.lists(readings)
-            #expect(lists[0].map(\.valueText) == ["47 °C", "58 °C", "Idle"])
-            #expect(lists[0][2].noValueHelp == L.socSensorIdleHelp)
-            #expect(lists[1].map(\.valueText) == ["—", "39 °C", "37 °C", "39 °C"])
-            #expect(lists[1][0].noValueHelp == L.socSensorNoReading)
-            #expect(lists[0][0].noValueHelp == nil)
+            let rows = SocSensorsModel.cardRows(readings)
+            let gpu = rows.chip[2]
+            #expect(gpu.figure == "Idle")
+            #expect(gpu.noValueHelp == L.socSensorIdleHelp)
+            #expect(!gpu.hasValue)
+            #expect(gpu.accessibilityText == "GPU, Idle")
+            let battery = rows.other[0]
+            #expect(battery.figure == "—")
+            #expect(battery.noValueHelp == L.socSensorNoReading)
+            #expect(battery.accessibilityText == "Battery, —")
+            #expect(rows.chip[0].noValueHelp == nil)
+            #expect(rows.chip[0].accessibilityText == "Performance cores, 58 °C")
             L10nStore.shared.language = .ru
             defer { L10nStore.shared.language = .en }
-            #expect(SocSensorsModel.row(SensorReading(kind: .gpu, celsius: nil)).valueText == "В покое")
+            #expect(SocSensorsModel.cell(SensorReading(kind: .gpu, celsius: nil)).figure == "В покое")
+        }
+
+        @Test func fractionOnTheSharedAxis() {
+            #expect(SocSensorsModel.fraction(47, scaleMax: 100) == 0.47)
+            #expect(SocSensorsModel.fraction(104, scaleMax: 100) == 1)
+            #expect(SocSensorsModel.fraction(5, scaleMax: 100) == 0.05)
+            #expect(SocSensorsModel.fraction(-5, scaleMax: 100) == 0)
+            #expect(SocSensorsModel.fraction(nil, scaleMax: 100) == nil)
+        }
+
+        @Test func coreHuesFollowTheCoresCard() {
+            #expect(SocSensorsModel.coreHueIndex(.pCores) == SocCoresCardModel.hue(forName: "Performance"))
+            #expect(SocSensorsModel.coreHueIndex(.pCores) == 0)
+            #expect(SocSensorsModel.coreHueIndex(.eCores) == 1)
+            #expect(SocSensorsModel.coreHueIndex(.gpu) == nil)
+            #expect(SocSensorsModel.coreHueIndex(.battery) == nil)
+        }
+
+        @Test func bodyHeightFollowsTheSensorSet() {
+            let chipOnly = allReadings.filter { SocSensorsModel.chipKinds.contains($0.kind) }
+            let otherOnly = allReadings.filter { !SocSensorsModel.chipKinds.contains($0.kind) }
+            #expect(SocSensorsCard.bodyHeight(for: .notYet) == 151)
+            #expect(SocSensorsCard.bodyHeight(for: .unavailable) == 151)
+            #expect(SocSensorsCard.bodyHeight(for: .rows(allReadings)) == 151)
+            #expect(SocSensorsCard.bodyHeight(for: .rows(chipOnly)) == 59)
+            #expect(SocSensorsCard.bodyHeight(for: .rows(otherOnly)) == 59)
+            #expect(SocSensorsCard.twoRowBodyHeight == 151)
+            #expect(SocSensorsCard.cellHeight == 59)
+        }
+
+        @Test func heightCommitsOncePerVisit() {
+            let chipOnly = allReadings.filter { SocSensorsModel.chipKinds.contains($0.kind) }
+            // Seeded at the full height while collecting; the first rows (one row) commit once and latch.
+            var step = SocSensorsCard.nextHeight(latched: false, isRows: true, target: SocSensorsCard.bodyHeight(for: .rows(chipOnly)), committed: 151)
+            #expect(step.height == 59 && step.latched)
+            // A later pass with the same one row changes nothing.
+            step = SocSensorsCard.nextHeight(latched: step.latched, isRows: true, target: 59, committed: step.height)
+            #expect(step.height == 59 && step.latched)
+            // notYet -> unavailable: no commit, no latch.
+            let u = SocSensorsCard.nextHeight(latched: false, isRows: false, target: 151, committed: 151)
+            #expect(u.height == 151 && !u.latched)
+            // (a) First reading two-row: latches at 151; a one-row reading later stays 151.
+            var a = SocSensorsCard.nextHeight(latched: false, isRows: true, target: 151, committed: 151)
+            #expect(a.height == 151 && a.latched)
+            a = SocSensorsCard.nextHeight(latched: a.latched, isRows: true, target: 59, committed: a.height)
+            #expect(a.height == 151 && a.latched)
+            // (b) One row (59), then two rows grow to 151, then one row stays 151.
+            var b = SocSensorsCard.nextHeight(latched: false, isRows: true, target: 59, committed: 151)
+            #expect(b.height == 59 && b.latched)
+            b = SocSensorsCard.nextHeight(latched: b.latched, isRows: true, target: 151, committed: b.height)
+            #expect(b.height == 151 && b.latched)
+            b = SocSensorsCard.nextHeight(latched: b.latched, isRows: true, target: 59, committed: b.height)
+            #expect(b.height == 151 && b.latched)
+            // (c) Latched at one row, then unavailable (full height, not rows): grows to 151.
+            var c = SocSensorsCard.nextHeight(latched: false, isRows: true, target: 59, committed: 151)
+            c = SocSensorsCard.nextHeight(latched: c.latched, isRows: false, target: 151, committed: c.height)
+            #expect(c.height == 151 && c.latched)
+        }
+
+        @Test func scaleMaxIsTheAxisEnd() {
+            #expect(SocSensorsCard.scaleMaxCelsius == 100)
         }
 
         @Test func stringsExistInBothLanguagesWithoutSemicolons() {

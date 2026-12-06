@@ -436,7 +436,8 @@ extension SerialTests {
             #expect(h.hoverViews >= 1, "SoC page: the chart's hover view is mounted")
             // The fixture has 4P + 4E: eight core bars on top of the heroes, split and GPU rows.
             #expect(h.barViews >= 8, "SoC page: the core bars are mounted (\(h.barViews) bar views)")
-            // Same page with the cores card absent: the difference is the cores card's bars (fails if they are not mounted).
+            // Same page with neither cores nor sensors (the second model leaves sensors at .notYet): the difference is the cores
+            // card's and the Sensors card's bars (fails if they are not mounted).
             let socBars = h.barViews
             let m2 = AppModel(dataDirectory: dir)
             m2.applyVisualFixture()
@@ -446,8 +447,19 @@ extension SerialTests {
             let h2 = SocHost(MacContentView(model: m2, router: r2, width: width, tier: tier, breakpoints: PageBreakpoints(width: 1150)))
             r2.navigate(to: Destination(.cpu))
             h2.settle()
-            #expect(socBars - h2.barViews >= 8, "SoC page: 8 core bars more than without the cores card (\(socBars) vs \(h2.barViews))")
+            #expect(socBars - h2.barViews >= 15, "SoC page: 8 core bars and 7 sensor bars more than without the cores card and sensors (\(socBars) vs \(h2.barViews))")
             h2.close()
+            // Cores kept, sensors left at .notYet: the difference is the seven sensor bars alone.
+            let m3 = AppModel(dataDirectory: dir)
+            m3.applyVisualFixture()
+            let f3 = m3.socLive
+            m3.socLive.applyFixture(SocLiveFixture(cores: f3.cores, gpuRows: f3.gpuRows, powerW: f3.powerW, gpuCoreCount: f3.gpuCoreCount))
+            let r3 = NavigationRouter()
+            let h3 = SocHost(MacContentView(model: m3, router: r3, width: width, tier: tier, breakpoints: PageBreakpoints(width: 1150)))
+            r3.navigate(to: Destination(.cpu))
+            h3.settle()
+            #expect(socBars - h3.barViews == 7, "SoC page: the 7 sensor bars are mounted (\(socBars) vs \(h3.barViews) without the sensors)")
+            h3.close()
             r.back()
             h.settle()
             #expect(h.hoverViews == 0, "Back at Home: the chart hover view is gone")

@@ -477,8 +477,8 @@ extension VisualFixture {
         /// `-fixtureChart partial | gap | gpumissing | collecting | unavailable`
         enum Chart: String { case reference, partial, gap, gpuMissing = "gpumissing", collecting, unavailable }
 
-        /// `-fixtureSensors gpuIdle | partial | chiponly | unavailable | notyet` (partial = a Mac without Battery and Charger)
-        enum Sensors: String { case reference, gpuIdle, partial, chipOnly = "chiponly", unavailable, notYet = "notyet" }
+        /// `-fixtureSensors gpuIdle | partial | chiponly | otheronly | nodata | unavailable | notyet` (partial = a Mac without Battery and Charger, nodata = SSD without a valid reading)
+        enum Sensors: String { case reference, gpuIdle, partial, chipOnly = "chiponly", otherOnly = "otheronly", noData = "nodata", unavailable, notYet = "notyet" }
 
         var cores: Cores = .reference
         var freq: Freq = .reference
@@ -596,6 +596,8 @@ extension VisualFixture {
         case .gpuIdle: f.sensors = .rows(sensors.map { $0.kind == .gpu ? SensorReading(kind: .gpu, celsius: nil) : $0 })
         case .partial: f.sensors = .rows(sensors.filter { $0.kind != .battery && $0.kind != .charger })
         case .chipOnly: f.sensors = .rows(sensors.filter { SocSensorsModel.chipKinds.contains($0.kind) })
+        case .otherOnly: f.sensors = .rows(sensors.filter { !SocSensorsModel.chipKinds.contains($0.kind) })
+        case .noData: f.sensors = .rows(sensors.map { $0.kind == .ssd ? SensorReading(kind: .ssd, celsius: nil) : $0 })
         case .unavailable: f.sensors = .unavailable
         case .notYet: f.sensors = .notYet
         }
