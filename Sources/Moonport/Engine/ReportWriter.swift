@@ -45,12 +45,21 @@ struct ReportDetails {
 /// report's own fixed-decimal helper, so the free one keeps this distinct name.
 private func reportFmtBytes(_ n: Int64, language: AppLanguage) -> String { fmtBytes(n as Int64?, language: language) }
 
+/// SHAREABLE-REPORT: which copy «Save…» writes.
+enum ReportSaveVariant: Equatable, Sendable {
+    case full, anonymized
+    var defaultFileName: String { self == .full ? "Moonport-report.txt" : "Moonport-report-anonymized.txt" }
+}
+
 enum ReportWriter {
 
     // MARK: - Public API
 
-    /// The short report, in `language`. Ends with exactly one "\n".
-    static func render(_ i: ReportSummaryInput, language: AppLanguage) -> String { ReportRenderer(language: language).render(i) }
+    /// The short report, in `language`. Ends with exactly one "\n". nil `anonymizeFor` = the full report; an identity =
+    /// the anonymized copy (SHAREABLE-REPORT).
+    static func render(_ i: ReportSummaryInput, language: AppLanguage, anonymizeFor identity: ReportIdentity? = nil) -> String {
+        ReportRenderer(language: language, identity: identity).render(i)
+    }
 
     /// Atomic overwrite (temp file + replace or Data.write(.atomic)). Creates parent dir.
     /// The report profiles the user (home paths, login items, process names, hardware
@@ -67,6 +76,13 @@ enum ReportWriter {
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         let data = Data(text.utf8)
         try data.write(to: url, options: [.atomic])
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    /// SHAREABLE-REPORT: a copy the user saves through the save panel. Atomic, file 0600 like mac_report.txt; never
+    /// creates or re-permissions the folder (the user chose it).
+    static func export(text: String, to url: URL) throws {
+        try Data(text.utf8).write(to: url, options: [.atomic])
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
@@ -113,10 +129,12 @@ enum ReportWriter {
 private struct ReportRenderer {
     let language: AppLanguage
     let S: AppStrings
+    let identity: ReportIdentity?
 
-    init(language: AppLanguage) {
+    init(language: AppLanguage, identity: ReportIdentity? = nil) {
         self.language = language
         S = language.strings
+        self.identity = identity
     }
 
     func render(_ i: ReportSummaryInput) -> String {
@@ -165,7 +183,19 @@ private struct ReportRenderer {
         if let d = i.details { appendDetails(&out, report: d.report, live: d.live) }
         let unparsed = i.parseFailures.sorted { $0.commandLine < $1.commandLine }
         if !unparsed.isEmpty { addSection(&out, S.reportSectionUnparsed, renderParseFailures(unparsed)) }
-        return out
+        guard let id = identity else { return out }
+        return ReportAnonymizer.anonymize(out, identity: id, keepIPv4Shaped: versionTokens(i))
+    }
+
+    /// IPv4-shaped tokens that are versions (OS, Homebrew, updates), kept by the anonymizer (D6).
+    private func versionTokens(_ i: ReportSummaryInput) -> Set<String> {
+        var strings: [String] = [i.system?.osVersion, i.system?.osBuild].compactMap { $0 }
+        if let r = i.details?.report {
+            if case .installed(let version)? = r.brewStatus, let v = version { strings.append(v) }
+            strings += r.brewOutdated ?? []
+            for u in r.updates ?? [] { strings.append(u.title); if let v = u.version { strings.append(v) } }
+        }
+        return Set(strings.flatMap(ReportAnonymizer.ipv4Shaped(in:)))
     }
 
     /// The full diagnostic sections (the pre-redesign report body), appended under the summary.
@@ -350,21 +380,23 @@ private struct ReportRenderer {
     // folder list must not read as complete (V2-FDA-DEGRADE honesty, same statement
     // the UI already makes); the same holds for a list cut short by the count's
     // deadline (SERVICE-DIRS-TIMEOUT): the not-measured line comes before the unreadable one.
+    private func shownPath(_ p: String) -> String { identity.map { ReportAnonymizer.homeRelative(p, home: $0.homePath) } ?? p }
+
     private func renderDirs(_ dirs: [DirSize]?, cap: Int?, unreadable: [String] = [], notMeasured: [String] = [], countedAt: Date? = nil) -> [String] {
         var lines: [String]
         if let d = dirs {
             lines = d.isEmpty ? [S.reportNone] : {
                 let limited = cap.map { Array(d.prefix($0)) } ?? d
-                return limited.map { ReportWriter.padLeft(ReportWriter.fmtBytes($0.bytes, language: language), 10) + "  " + $0.path }
+                return limited.map { ReportWriter.padLeft(ReportWriter.fmtBytes($0.bytes, language: language), 10) + "  " + shownPath($0.path) }
             }()
         } else {
             lines = [S.sharedUnavailable]
         }
         if !notMeasured.isEmpty {
-            lines.append(S.storageFoldersNotMeasured(notMeasured.joined(separator: ", ")))
+            lines.append(S.storageFoldersNotMeasured(notMeasured.map(shownPath).joined(separator: ", ")))
         }
         if !unreadable.isEmpty {
-            lines.append(S.storageFoldersNoFDA(unreadable.joined(separator: ", ")))
+            lines.append(S.storageFoldersNoFDA(unreadable.map(shownPath).joined(separator: ", ")))
         }
         if dirs != nil, let at = countedAt {
             lines.append(S.reportFoldersCountedAt(reportUpdatedTimeString(at)))
@@ -516,9 +548,9 @@ private struct ReportRenderer {
             return [S.reportTMNotConfigured]
         case .some(.some(let dest)):
             var lines: [String] = []
-            if let v = dest.name { lines.append("Name          : \(v)") }
+            if let v = dest.name { lines.append("Name          : \(identity == nil ? v : ReportAnonymizer.volumeToken)") }
             if let v = dest.kind { lines.append("Kind          : \(v)") }
-            if let v = dest.mountPoint { lines.append("Mount Point   : \(v)") }
+            if let v = dest.mountPoint { lines.append("Mount Point   : \(identity == nil ? v : ReportAnonymizer.maskedMountPoint(v))") }
             if let v = dest.quotaBytes { lines.append("Quota         : \(ReportWriter.fmtBytes(v, language: language))") }
             if let v = dest.lastBackup { lines.append(S.reportTMLastBackup(v)) }
             else if let v = dest.lastBackupUnavailableReason { lines.append(S.reportTMLastBackup(v.text(S))) }

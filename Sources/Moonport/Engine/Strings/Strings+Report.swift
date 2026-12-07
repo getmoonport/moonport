@@ -15,6 +15,22 @@ protocol ReportStrings {
     func reportNotUpdatedShowing(_ time: String) -> String
     var reportFailedTimedOut: String { get }
     var reportFailedNoReading: String { get }
+    var reportSave: String { get }
+    var reportSaveA11y: String { get }
+    var reportSaveNeedsFreshReport: String { get }
+    var reportSaveChoiceTitle: String { get }
+    var reportSaveAnonymizedHeading: String { get }
+    var reportSaveAnonymizedBody: String { get }
+    var reportSaveFullHeading: String { get }
+    var reportSaveFullBody: String { get }
+    var reportSaveAnonymizedButton: String { get }
+    var reportSaveFullButton: String { get }
+    var reportSaveAnonymizedA11y: String { get }
+    var reportSaveFullA11y: String { get }
+    var reportSaveCancelA11y: String { get }
+    var reportSavePanelTitle: String { get }
+    var reportSavePrompt: String { get }
+    func reportSaveFailed(_ error: String) -> String
 
     // MARK: Report text
     func reportTitle(_ model: String) -> String
@@ -129,6 +145,22 @@ extension StringsEN: ReportStrings {
     func reportNotUpdatedShowing(_ time: String) -> String { "not updated · showing the \(time) report" }
     var reportFailedTimedOut: String { "Couldn’t generate the report: system_profiler didn’t respond within 30 s." }
     var reportFailedNoReading: String { "Couldn’t generate the report: system_profiler returned no data." }
+    var reportSave: String { "Save…" }
+    var reportSaveA11y: String { "Save a copy of the report" }
+    var reportSaveNeedsFreshReport: String { "Saving needs a fresh report. Click “Refresh report” first." }
+    var reportSaveChoiceTitle: String { "Save the report as" }
+    var reportSaveAnonymizedHeading: String { "Anonymized" }
+    var reportSaveAnonymizedBody: String { "For sending to someone else. Replaced with placeholders: your user name, full name and computer name, home folder paths, disk and Time Machine volume names, serial numbers (the last 4 characters stay), device IDs, IMEI (the model code stays), Wi-Fi network names, IP and MAC addresses, email addresses. Program names stay visible." }
+    var reportSaveFullHeading: String { "Full" }
+    var reportSaveFullBody: String { "The same text as on screen. It contains your user name and disk names." }
+    var reportSaveAnonymizedButton: String { "Anonymized…" }
+    var reportSaveFullButton: String { "Full…" }
+    var reportSaveAnonymizedA11y: String { "Save the anonymized report" }
+    var reportSaveFullA11y: String { "Save the full report" }
+    var reportSaveCancelA11y: String { "Cancel saving" }
+    var reportSavePanelTitle: String { "Save report" }
+    var reportSavePrompt: String { "Save" }
+    func reportSaveFailed(_ error: String) -> String { "Couldn’t save the file: \(error)" }
 
     // MARK: Report text
     func reportTitle(_ model: String) -> String { "Moonport report — \(model)" }
@@ -261,6 +293,22 @@ extension StringsRU: ReportStrings {
     func reportNotUpdatedShowing(_ time: String) -> String { "не обновлён · показан отчёт от \(time)" }
     var reportFailedTimedOut: String { "Не удалось создать отчёт: system_profiler не ответил за 30 с." }
     var reportFailedNoReading: String { "Не удалось создать отчёт: system_profiler не вернул данных." }
+    var reportSave: String { "Сохранить…" }
+    var reportSaveA11y: String { "Сохранить копию отчёта" }
+    var reportSaveNeedsFreshReport: String { "Для сохранения нужен свежий отчёт. Сначала нажмите «Обновить отчёт»." }
+    var reportSaveChoiceTitle: String { "Сохранить отчёт как" }
+    var reportSaveAnonymizedHeading: String { "Обезличенный" }
+    var reportSaveAnonymizedBody: String { "Для отправки другим людям. Заменяются метками: имя пользователя, полное имя и имя компьютера, пути домашней папки, имена дисков и тома Time Machine, серийные номера (последние 4 символа остаются), идентификаторы устройств, IMEI (код модели остаётся), имена сетей Wi-Fi, IP- и MAC-адреса, адреса электронной почты. Названия программ остаются видны." }
+    var reportSaveFullHeading: String { "Полный" }
+    var reportSaveFullBody: String { "Тот же текст, что на экране. В нём есть имя пользователя и имена дисков." }
+    var reportSaveAnonymizedButton: String { "Обезличенный…" }
+    var reportSaveFullButton: String { "Полный…" }
+    var reportSaveAnonymizedA11y: String { "Сохранить обезличенный отчёт" }
+    var reportSaveFullA11y: String { "Сохранить полный отчёт" }
+    var reportSaveCancelA11y: String { "Отменить сохранение" }
+    var reportSavePanelTitle: String { "Сохранить отчёт" }
+    var reportSavePrompt: String { "Сохранить" }
+    func reportSaveFailed(_ error: String) -> String { "Не удалось сохранить файл: \(error)" }
 
     // MARK: Report text
     func reportTitle(_ model: String) -> String { "Отчёт Moonport — \(model)" }

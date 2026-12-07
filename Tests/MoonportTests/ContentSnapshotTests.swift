@@ -1200,13 +1200,29 @@ extension SerialTests {
                         }
                         HarnessSection(label: "Report sheet: failed, previous report kept") {
                             ReportSheetContent(state: ReportSheetState(phase: .failed(.timedOut), text: text,
-                                                                       updatedAt: ref.addingTimeInterval(-78 * 60), now: ref),
+                                                                       updatedAt: ref.addingTimeInterval(-78 * 60), now: ref,
+                                                                       canSave: false),
                                                reportURL: m.reportURL, onRetry: {}, onDone: {})
                         }
                         HarnessSection(label: "Report sheet: failed, no report yet") {
                             ReportSheetContent(state: ReportSheetState(phase: .failed(.noReading), text: nil, updatedAt: nil, now: ref),
                                                reportURL: m.reportURL, onRetry: {}, onDone: {})
                         }
+                    }
+                }
+                run.snap("content-report-save-choice", mode, width: 600) {
+                    ReportSaveChoiceSheet(onCancel: {}, onFull: {}, onAnonymized: {}).background(DS3.overlay)
+                }
+                do {
+                    L10nStore.shared.language = .ru
+                    defer { L10nStore.shared.language = .en }
+                    run.snap("content-report-sheet-ru", mode, width: 740) {
+                        ReportSheetContent(state: ReportSheetState(phase: .ready, text: m.reportText,
+                                                                   updatedAt: VisualFixture.referenceDate, now: VisualFixture.referenceDate),
+                                           reportURL: m.reportURL, onRetry: {}, onDone: {})
+                    }
+                    run.snap("content-report-save-choice-ru", mode, width: 600) {
+                        ReportSaveChoiceSheet(onCancel: {}, onFull: {}, onAnonymized: {}).background(DS3.overlay)
                     }
                 }
                 run.snap("content-home-now", mode, width: 1300) {

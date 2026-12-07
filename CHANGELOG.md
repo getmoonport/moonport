@@ -24,6 +24,7 @@ All notable changes to this project are documented in this file.
 - [feat] Battery tiles on the iPhone page show the charge, cycle and temperature tones.
 - [feat] iPhone firmware, engine only (nothing is visible in the app yet): on a click, Apple's catalogue gives the iOS build Apple restores the phone's model to; a separate, labelled click asks ipsw.me which builds are still signed (it sends the model identifier only). Apple's build can be downloaded to `~/Downloads` over https from Apple's firmware servers only, after size and free-space checks, verified against every checksum both sources publish, without ever replacing an existing file. The network is used only on these clicks; the hosts and what they receive are listed in the README.
 - [feat] iPhone battery history: a 1M / 3M / 6M / 1Y / All switch filters the chart and the table. A range ends on the newest point; ranges longer than the data are greyed out; the page opens on All.
+- [feat] Report: «Save…» writes a copy of the report to a file you choose. «Anonymized» (the default) replaces your user name, computer name, home folder paths, disk names, serial numbers, network addresses and email addresses with placeholders, and keeps program names. «Full» saves the text as shown.
 
 ### Changed
 

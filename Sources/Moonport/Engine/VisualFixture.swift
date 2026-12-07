@@ -231,6 +231,7 @@ enum VisualFixture {
         var assessment: Assessment
         var history: HistoryState
         var reportText: String
+        var reportInput: ReportSummaryInput
         var claudeBackup: ClaudeBackupStatus
         var claudeAttempt: ClaudeBackupAttempt
         var claudeSize: ClaudeBackupSize
@@ -372,7 +373,7 @@ enum VisualFixture {
         history.last_run = entries.last?.date
 
         let fixtureTasks = HomeModel.tasks(assessment, report: report, disk: disk, battery: battery)
-        let reportText = ReportWriter.render(ReportSummaryInput(
+        let reportInput = ReportSummaryInput(
             generatedAt: referenceDate, system: report.system,
             status: HomeModel.status(scan: .ok(at: referenceDate), tasks: fixtureTasks), tasks: fixtureTasks,
             cpu: cpu, load: load, ncpu: 8, socTempC: socTempC,
@@ -380,15 +381,15 @@ enum VisualFixture {
             hasBattery: true, battery: BatteryInfo.merged(live: battery, report: report.battery),
             security: report.security, claudeBackup: claudeBackup, claudeAttempt: claudeAttempt, snapshotCount: report.snapshots?.count,
             now: referenceDate, parseFailures: [],
-            details: ReportDetails(report: report, live: live)),
-            language: L10nStore.shared.language)
+            details: ReportDetails(report: report, live: live))
+        let reportText = ReportWriter.render(reportInput, language: L10nStore.shared.language)
 
         return Dataset(
             load: load, cpu: cpu, mem: mem, swap: swap, disk: disk, battery: battery,
             socTempC: socTempC, gpuUtil: gpuUtil, topCPU: topCPU, topMem: topMem, cpuHistory: cpuHistory,
             gpuHistory: gpuHistory, socLive: referenceSocLive(),
             report: report, assessment: assessment,
-            history: history, reportText: reportText, claudeBackup: claudeBackup,
+            history: history, reportText: reportText, reportInput: reportInput, claudeBackup: claudeBackup,
             claudeAttempt: claudeAttempt, claudeSize: claudeSize, claudeJob: claudeJob
         )
     }

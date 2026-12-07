@@ -124,10 +124,28 @@ final class AppModel {
 
     /// Renders, writes `mac_report.txt` and publishes the text. `reportUpdatedAt` is the caller's business.
     private func commitReportText(_ input: ReportSummaryInput) {
-        let text = ReportWriter.render(input, language: L10nStore.shared.language)
+        let language = L10nStore.shared.language
+        let text = ReportWriter.render(input, language: language)
         do { try ReportWriter.write(text: text, to: reportURL) }
         catch { lastError = L.errorReportWriteFailed(error.localizedDescription) }
         reportText = text
+        lastReportRender = (input, language)
+    }
+
+    /// SHAREABLE-REPORT: writes the full text the sheet shows, or the anonymized render of the same report, to `url`
+    /// (chosen in the save panel). nil = written; otherwise the error text for the sheet's caption.
+    func saveReportCopy(_ variant: ReportSaveVariant, to url: URL) -> String? {
+        let text: String?
+        switch variant {
+        case .full: text = reportText
+        case .anonymized:
+            text = lastReportRender.map {
+                ReportWriter.render($0.input, language: $0.language, anonymizeFor: ReportIdentityReader.current())
+            }
+        }
+        guard let text else { return L.reportSaveNeedsFreshReport }
+        do { try ReportWriter.export(text: text, to: url); return nil }
+        catch { return error.localizedDescription }
     }
 
     var cpuHistory: [(Date, Double)]  // last 61 points of user+sys (SOC-DETAILS D5: the chart's 2 minutes at the 2 s setting)
@@ -184,6 +202,10 @@ final class AppModel {
     private(set) var externalDestination: Destination? = nil
     private(set) var externalDestinationSerial = 0
     var reportText: String?           // rendered text report (for the Report sheet)
+    /// SHAREABLE-REPORT: input and language of the last committed report, so «Save…» can render the anonymized copy of
+    /// exactly that report. Not observed: it is set together with `reportText`, which the sheet observes. nil until the
+    /// first commit of this session (a report cached from the previous launch has no input).
+    @ObservationIgnored var lastReportRender: (input: ReportSummaryInput, language: AppLanguage)? = nil
 
     /// Timestamp of the report currently shown in the Report sheet: the on-disk file's
     /// mtime when a cached report was loaded at launch, or the completion time of the
