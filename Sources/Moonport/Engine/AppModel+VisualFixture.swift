@@ -29,6 +29,7 @@ extension AppModel {
         assessment = d.assessment
         history.applyFixture(d.history)
         reportText = d.reportText
+        lastReportRender = (d.reportInput, L10nStore.shared.language)
         claudeBackup = d.claudeBackup
         claudeRun.applyFixture(job: d.claudeJob, attempt: d.claudeAttempt, diskConnected: true, action: .idle, size: d.claudeSize)
         fixtureNow = VisualFixture.referenceDate

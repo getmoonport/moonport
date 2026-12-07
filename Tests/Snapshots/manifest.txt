@@ -191,8 +191,8 @@ content-history-table-light	2026-10-28	27.2	Xcode 27.1	49a058b-dirty
 content-history-narrow-light	2026-10-28	27.2	Xcode 27.1	49a058b-dirty
 content-history-states-light	2026-11-12	27.2	Xcode 27.2	6f00056
 content-history-bars-light	2026-10-28	27.2	Xcode 27.1	49a058b-dirty
-content-report-sheet-dark	2026-11-12	27.2	Xcode 27.2	6f00056
-content-report-sheet-light	2026-11-12	27.2	Xcode 27.2	6f00056
+content-report-sheet-dark	2026-12-07	27.2.1	Xcode 27.2	ae2905f-dirty
+content-report-sheet-light	2026-12-07	27.2.1	Xcode 27.2	ae2905f-dirty
 content-settings-general-dark	2026-11-05	27.2	Xcode 27.2	0965167-dirty
 content-settings-general-relaunch-dark	2026-11-05	27.2	Xcode 27.2	0965167-dirty
 content-settings-backup-missing-dark	2026-11-05	27.2	Xcode 27.2	0965167-dirty
@@ -389,3 +389,9 @@ content-soc-sensors-other-only-light	2026-12-06	27.2.1	Xcode 27.2	bde14ef
 content-soc-sensors-no-reading-light	2026-12-06	27.2.1	Xcode 27.2	bde14ef
 content-soc-sensors-notyet-light	2026-12-06	27.2.1	Xcode 27.2	bde14ef
 content-soc-sensors-ru-narrow-light	2026-12-06	27.2.1	Xcode 27.2	bde14ef
+content-report-save-choice-dark	2026-12-07	27.2.1	Xcode 27.2	ae2905f-dirty
+content-report-sheet-ru-dark	2026-12-07	27.2.1	Xcode 27.2	ae2905f-dirty
+content-report-save-choice-ru-dark	2026-12-07	27.2.1	Xcode 27.2	ae2905f-dirty
+content-report-save-choice-light	2026-12-07	27.2.1	Xcode 27.2	ae2905f-dirty
+content-report-sheet-ru-light	2026-12-07	27.2.1	Xcode 27.2	ae2905f-dirty
+content-report-save-choice-ru-light	2026-12-07	27.2.1	Xcode 27.2	ae2905f-dirty

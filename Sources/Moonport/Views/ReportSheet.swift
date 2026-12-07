@@ -13,6 +13,7 @@ struct ReportSheetState: Equatable {
     var text: String?        // nil = no report yet (placeholder)
     var updatedAt: Date?     // time of `text`; nil when text is nil
     var now: Date            // for reportUpdatedTimeString
+    var canSave: Bool = true // SHAREABLE-REPORT: false until a report is committed in this session
 
     @MainActor static func make(_ model: AppModel) -> ReportSheetState {
         let phase: Phase
@@ -20,7 +21,7 @@ struct ReportSheetState: Equatable {
         else if case .failed(let f, _) = HomeModel.scan(model.blockState(.scan)) { phase = .failed(f) }
         else { phase = .ready }
         return ReportSheetState(phase: phase, text: model.reportText, updatedAt: model.reportUpdatedAt,
-                                now: model.now())
+                                now: model.now(), canSave: model.lastReportRender != nil)
     }
 }
 
@@ -30,7 +31,8 @@ struct ReportSheetState: Equatable {
     let onDone: () -> Void
     var body: some View {
         ReportSheetContent(state: .make(model), reportURL: model.reportURL,
-                           onRetry: { model.refreshReport(trigger: .button) }, onDone: onDone)
+                           onRetry: { model.refreshReport(trigger: .button) }, onDone: onDone,
+                           onSave: { model.saveReportCopy($0, to: $1) })
     }
 }
 
@@ -39,6 +41,10 @@ struct ReportSheetState: Equatable {
     let reportURL: URL
     let onRetry: () -> Void
     let onDone: () -> Void
+    var onSave: (ReportSaveVariant, URL) -> String? = { _, _ in nil }
+    @State private var choosing = false
+    @State private var pendingVariant: ReportSaveVariant?
+    @State private var saveError: String?
     @State private var copied = false
     @State private var copiedTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -47,6 +53,7 @@ struct ReportSheetState: Equatable {
 
     /// Caption text and colour for the ready / failed phases; nil = no caption line.
     private var caption: (text: String, color: Color)? {
+        if let e = saveError { return (L.reportSaveFailed(e), DS3.hotInk) }
         if case .failed = state.phase {
             let t = state.updatedAt.map { L.reportNotUpdatedShowing(reportUpdatedTimeString($0, now: state.now)) }
                 ?? L.reportNotUpdated
@@ -61,9 +68,20 @@ struct ReportSheetState: Equatable {
             header
             if case .failed(let f) = state.phase { banner(f) }
             bodyBox
+            footer
         }
         .padding(22)
         .frame(width: 680)
+        .onDisappear { copiedTask?.cancel() }
+        // A save error describes the report it failed to save; a new report replaces it.
+        .onChange(of: state.updatedAt) { saveError = nil }
+        // A sheet like IPhoneImportCard's choice (a system dialog cannot have Cancel on Escape and the action on Return).
+        // The save panel runs from onDismiss, after the choice sheet has gone; Escape leaves pendingVariant nil = Cancel.
+        .sheet(isPresented: $choosing, onDismiss: runPendingSave) {
+            ReportSaveChoiceSheet(onCancel: { choosing = false },
+                                  onFull: { pendingVariant = .full; choosing = false },
+                                  onAnonymized: { pendingVariant = .anonymized; choosing = false })
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("report-sheet")
     }
@@ -88,12 +106,25 @@ struct ReportSheetState: Equatable {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(minHeight: 32)
+    }
 
+    private var footer: some View {
+        HStack(spacing: 8) {
+            Spacer()
             Button(L.reportShowInFinder) { AdviceActionRunner.reveal(reportURL.path) }
                 .buttonStyle(DS3ButtonStyle(kind: .secondary, height: 32, hPad: 14, disabledOpacity: 0.5))
                 .disabled(generating || state.text == nil)
                 .accessibilityLabel(L.reportShowInFinder)
                 .accessibilityIdentifier("report-show-in-finder")
+
+            Button(L.reportSave) { saveError = nil; choosing = true }
+                .buttonStyle(DS3ButtonStyle(kind: .secondary, height: 32, hPad: 14, disabledOpacity: 0.5))
+                .disabled(generating || state.text == nil || !state.canSave)
+                .help(state.canSave ? L.reportSaveA11y : L.reportSaveNeedsFreshReport)
+                .accessibilityLabel(L.reportSaveA11y)
+                .accessibilityIdentifier("report-save")
 
             Button { copy() } label: {
                 Text(copied ? L.reportCopied : L.reportCopy)
@@ -113,7 +144,6 @@ struct ReportSheetState: Equatable {
                 .accessibilityIdentifier("report-done")
         }
         .frame(minHeight: 32)
-        .onDisappear { copiedTask?.cancel() }
     }
 
     private var generatingCaption: some View {
@@ -178,6 +208,68 @@ struct ReportSheetState: Equatable {
         copiedTask = Task {
             try? await Task.sleep(for: .seconds(1.5))
             if !Task.isCancelled { copied = false }
+        }
+    }
+
+    private func runPendingSave() {
+        guard let v = pendingVariant else { return }
+        pendingVariant = nil
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = v.defaultFileName
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.title = L.reportSavePanelTitle
+        panel.prompt = L.reportSavePrompt
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        saveError = onSave(v, url)
+    }
+}
+
+/// SHAREABLE-REPORT: anonymized / full choice before the save panel (internal so the harness can render it).
+struct ReportSaveChoiceSheet: View {
+    let onCancel: () -> Void
+    let onFull: () -> Void
+    let onAnonymized: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(L.reportSaveChoiceTitle)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(DS3.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                option(L.reportSaveAnonymizedHeading, L.reportSaveAnonymizedBody)
+                option(L.reportSaveFullHeading, L.reportSaveFullBody)
+            }
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button(L.commonCancel, action: onCancel)
+                    .buttonStyle(DS3ButtonStyle(kind: .secondary, height: 34, hPad: 15, topRim: 0))
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel(L.reportSaveCancelA11y)
+                Button(L.reportSaveFullButton, action: onFull)
+                    .buttonStyle(DS3ButtonStyle(kind: .secondary, height: 34, hPad: 15, topRim: 0))
+                    .accessibilityLabel(L.reportSaveFullA11y)
+                Button(L.reportSaveAnonymizedButton, action: onAnonymized)
+                    .buttonStyle(DS3ButtonStyle(kind: .primary, height: 34, hPad: 15, topRim: 0.5))
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityLabel(L.reportSaveAnonymizedA11y)
+            }
+        }
+        .padding(22)
+        .frame(width: 540)
+        .accessibilityIdentifier("report-save-choice")
+    }
+
+    private func option(_ heading: String, _ body: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(heading)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(DS3.ink)
+            Text(body)
+                .font(.system(size: 13.5))
+                .foregroundStyle(DS3.inkSoft)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
