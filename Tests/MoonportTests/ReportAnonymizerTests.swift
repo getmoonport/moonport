@@ -87,7 +87,7 @@ import Testing
     @Test func helpers() {
         #expect(ReportAnonymizer.homeRelative("/Users/fixture/a", home: "/Users/fixture") == "~/a", "under home")
         #expect(ReportAnonymizer.homeRelative("/Users/fixture", home: "/Users/fixture") == "~", "home itself")
-        #expect(ReportAnonymizer.homeRelative("/Users/fixtures/a", home: "/Users/fixture") == "/Users/fixtures/a", "sibling")
+        #expect(ReportAnonymizer.homeRelative("/Users/user/a", home: "/Users/u") == "/Users/user/a", "sibling")
         #expect(ReportAnonymizer.homeRelative("/a", home: "/") == "/a", "home / skipped")
         #expect(ReportAnonymizer.homeRelative("/a", home: "") == "/a", "empty home skipped")
         #expect(ReportAnonymizer.maskedMountPoint("/") == "/", "root")
