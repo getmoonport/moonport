@@ -169,6 +169,153 @@ private struct DSOptionalAXGroupLabel: ViewModifier {
     }
 }
 
+/// State of the kinetic lens (S3): the travel in flight, the drag, the lift. Value type kept in one `@State`.
+struct KineticLensState {
+    /// Travel in flight: `from` -> `to` over `KineticLensMotion.travel` from `start`; nil = at rest or dragging.
+    var from: CGRect = .zero
+    var to: CGRect = .zero
+    var start: Date?
+    var pulse = false
+    var generation = 0
+    var dragging = false
+    var dragFraction: CGFloat = 0
+    var originFraction: CGFloat = 0
+    var lifted = false
+    var lastChange: Date?
+    /// The first move of this gesture was vertical: nothing moves until it ends.
+    var rejected = false
+    /// The control's own committed index, set on every write it makes and re-synced from `selection` on external
+    /// changes. nil until the first write or change: then the binding is read (nothing has been written yet).
+    var committed: Int?
+    /// Index the travel in flight heads to (nil at rest): an external selection change retargets only when it differs.
+    var toIndex: Int?
+    /// The committed index when the current drag began (an index, never the binding's value: B1.1).
+    var committedAtDragStart: Int?
+
+    /// The index every kinetic read uses: never the binding getter, which may return a render-time value after a write.
+    /// `selected` (the getter's index) is read only before the control has written or been told anything.
+    func committedIndex(selected: Int) -> Int { committed ?? selected }
+
+    /// A click on option `index`: records it as committed and returns the travel target; nil for the committed option
+    /// (a reselect).
+    mutating func click(index: Int, selected: Int) -> Int? {
+        guard let target = KineticLensMotion.clickTarget(index: index, committed: committedIndex(selected: selected)) else {
+            return nil
+        }
+        committed = target
+        return target
+    }
+
+    /// The lens box on screen at `date` (row-local): the drag box, the travel in flight, or the rest box of the committed
+    /// option.
+    func box(at date: Date, selected: Int, widths: [CGFloat], gap: CGFloat, height: CGFloat) -> CGRect {
+        if dragging {
+            return KineticLensMotion.dragBox(fraction: dragFraction, widths: widths, gap: gap, height: height)
+        }
+        if let start {
+            return KineticLensMotion.box(from: from, to: to, elapsed: date.timeIntervalSince(start), pulse: pulse)
+        }
+        return KineticLensMotion.restBox(index: committedIndex(selected: selected), widths: widths, gap: gap,
+                                         height: height)
+    }
+
+    /// A click on option `index`: the travel starts from the box on screen BEFORE the click commits (from rest, that is
+    /// the old option's rest box; read after `click` it would already be the target). Returns the target, nil for a
+    /// reselect. With `animates` false the lens only settles (`start` nil).
+    mutating func clickTravel(index: Int, selected: Int, at now: Date, widths: [CGFloat], gap: CGFloat,
+                              height: CGFloat, animates: Bool) -> Int? {
+        let origin = box(at: now, selected: selected, widths: widths, gap: gap, height: height)
+        guard let target = click(index: index, selected: selected) else { return nil }
+        if animates {
+            travel(from: origin, toIndex: target, pulse: true, at: now, widths: widths, gap: gap, height: height)
+        } else {
+            start = nil
+        }
+        return target
+    }
+
+    /// A drag release: the enabled segment nearest to the thrown centre. Returns the segment to travel to and whether it
+    /// differs from the committed one (the selection must then be written); nil when no segment is enabled.
+    mutating func release(centre: CGFloat, velocity: CGFloat, centres: [CGFloat], enabled: [Int], selected: Int)
+        -> (target: Int, changed: Bool)? {
+        guard let picked = KineticLensMotion.releaseTarget(centre: centre, velocity: velocity, centres: centres,
+                                                           enabled: enabled) else { return nil }
+        let changed = picked != committedIndex(selected: selected)
+        committed = picked
+        return (picked, changed)
+    }
+
+    /// A drag release: ends the drag and starts the travel from the dragged box to the picked segment (`animates` false
+    /// only settles). The destination is the picked index, never the binding's value, which may be stale right after a
+    /// write. Returns the index the selection must be written to, nil when the committed option stays.
+    mutating func endDrag(box: CGRect, velocity: CGFloat, centres: [CGFloat], enabled: [Int], selected: Int, at now: Date,
+                          widths: [CGFloat], gap: CGFloat, height: CGFloat, animates: Bool) -> Int? {
+        var target = committedIndex(selected: selected)
+        var write: Int?
+        if let r = release(centre: box.midX, velocity: velocity, centres: centres, enabled: enabled, selected: selected) {
+            target = r.target
+            if r.changed { write = r.target }
+        }
+        dragging = false
+        lifted = false
+        lastChange = nil
+        committedAtDragStart = nil
+        if animates {
+            travel(from: box, toIndex: target, pulse: false, at: now, widths: widths, gap: gap, height: height)
+        } else {
+            start = nil
+        }
+        return write
+    }
+
+    /// A drag that did not finish (focus lost, gesture reset): back to the option committed when it began, settling
+    /// from the dragged box. `gestureActive`: the gesture is still running, so the rest of it is ignored (its next
+    /// change must not start a new drag and commit on release). Returns the index to settle on and whether the
+    /// selection must be written back.
+    mutating func cancelDrag(selected: Int, optionCount: Int, gestureActive: Bool) -> (target: Int, restore: Bool) {
+        var target = committedIndex(selected: selected)
+        var restore = false
+        if let c = committedAtDragStart, c >= 0, c < optionCount {
+            restore = c != target
+            target = c
+            committed = c
+        }
+        dragging = false
+        lifted = false
+        lastChange = nil
+        rejected = gestureActive
+        committedAtDragStart = nil
+        return (target, restore)
+    }
+
+    /// The index an arrow key moves from: the focused segment (Tab may have focused one that is not selected), else the
+    /// committed one.
+    func keyOrigin(focused: Int?, selected: Int, enabled: [Int]) -> Int {
+        if let focused, enabled.contains(focused) { return focused }
+        return committedIndex(selected: selected)
+    }
+
+    /// The selection changed from outside while the lens travels (a shared setting): records it and returns the index to
+    /// retarget the running travel to, nil when the travel already heads there or nothing travels.
+    mutating func externalSelection(_ index: Int?) -> Int? {
+        committed = index
+        guard let index, !dragging, start != nil, toIndex != index else { return nil }
+        return index
+    }
+
+    /// Starts a spring travel from `from` to the rest box of option `toIndex`. The target is always an explicit index:
+    /// the caller's `selection` binding may still return the old value right after a write (B1.1).
+    mutating func travel(from: CGRect, toIndex: Int, pulse: Bool, at now: Date, widths: [CGFloat], gap: CGFloat,
+                         height: CGFloat) {
+        self.from = from
+        to = KineticLensMotion.restBox(index: toIndex, widths: widths, gap: gap, height: height)
+        self.toIndex = toIndex
+        start = now
+        self.pulse = pulse
+        generation += 1
+    }
+}
+
 struct DSSlidingSegmented<T: Hashable>: View {
     let options: [T]
     @Binding var selection: T
@@ -216,12 +363,18 @@ struct DSSlidingSegmented<T: Hashable>: View {
     @State private var rowHeight: CGFloat = 0
     /// Called when the already-selected segment is clicked again (selection does not change).
     private let onReselect: ((T) -> Void)?
+    /// Opt-in kinetic lens (S3): spring travel with a pulse, drag and throw, arrow/Home/End keys. Off = the classic
+    /// stretch-and-spring thumb, unchanged.
+    private let kinetic: Bool
+    @State private var lens = KineticLensState()
+    @FocusState private var focusedIndex: Int?
+    @GestureState private var dragActive = false
 
     init(options: [T], selection: Binding<T>, size: DSSegmentedSize = .card,
          groupLabel: String? = nil,
          identifier: @escaping (T) -> String? = { _ in nil },
          disabled: @escaping (T) -> Bool = { _ in false }, disabledHelp: String? = nil,
-         onReselect: ((T) -> Void)? = nil, label: @escaping (T) -> String) {
+         onReselect: ((T) -> Void)? = nil, kinetic: Bool = false, label: @escaping (T) -> String) {
         self.options = options
         self._selection = selection
         self.size = size
@@ -230,6 +383,7 @@ struct DSSlidingSegmented<T: Hashable>: View {
         self.disabled = disabled
         self.disabledHelp = disabledHelp
         self.onReselect = onReselect
+        self.kinetic = kinetic
         self.label = label
     }
 
@@ -246,38 +400,46 @@ struct DSSlidingSegmented<T: Hashable>: View {
         return precedingWidths + size.gap * CGFloat(selectedIndex)
     }
 
+    private func segmentButton(_ index: Int, _ option: T) -> some View {
+        Button {
+            select(option)
+        } label: {
+            Text(label(option))
+                .font(size.font)
+                .foregroundStyle(option == selection ? DS3.ink : DS3.muted)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.horizontal, size.hPad)
+                .padding(.vertical, size.vPad)
+                .contentShape(Rectangle())
+                // macOS shows no help tag on a disabled button, so the tooltip sits on the label
+                // view, which stays hit-testable (History.dc.html:82 `title` on a wrapper).
+                .help(disabled(option) ? (disabledHelp ?? "") : "")
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled(option))
+        .opacity(disabled(option) ? 0.45 : 1)
+        .accessibilityLabel(label(option))
+        .accessibilityAddTraits(option == selection ? .isSelected : [])
+        .modifier(DSOptionalAXIdentifier(id: identifier(option)))
+        .animation(
+            reduceMotion ? .easeInOut(duration: DSMotion.reduceMotionFallback) : .easeInOut(duration: 0.18),
+            value: selection
+        )
+        .onGeometryChange(for: CGSize.self, of: { $0.size }) { newSize in
+            widths[index] = newSize.width
+            rowHeight = newSize.height
+        }
+    }
+
     var body: some View {
+        if kinetic { kineticBody } else { classicBody }
+    }
+
+    private var classicBody: some View {
         HStack(spacing: size.gap) {
             ForEach(Array(options.enumerated()), id: \.element) { index, option in
-                Button {
-                    select(option)
-                } label: {
-                    Text(label(option))
-                        .font(size.font)
-                        .foregroundStyle(option == selection ? DS3.ink : DS3.muted)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.horizontal, size.hPad)
-                        .padding(.vertical, size.vPad)
-                        .contentShape(Rectangle())
-                        // macOS shows no help tag on a disabled button, so the tooltip sits on the label
-                        // view, which stays hit-testable (History.dc.html:82 `title` on a wrapper).
-                        .help(disabled(option) ? (disabledHelp ?? "") : "")
-                }
-                .buttonStyle(.plain)
-                .disabled(disabled(option))
-                .opacity(disabled(option) ? 0.45 : 1)
-                .accessibilityLabel(label(option))
-                .accessibilityAddTraits(option == selection ? .isSelected : [])
-                .modifier(DSOptionalAXIdentifier(id: identifier(option)))
-                .animation(
-                    reduceMotion ? .easeInOut(duration: DSMotion.reduceMotionFallback) : .easeInOut(duration: 0.18),
-                    value: selection
-                )
-                .onGeometryChange(for: CGSize.self, of: { $0.size }) { newSize in
-                    widths[index] = newSize.width
-                    rowHeight = newSize.height
-                }
+                segmentButton(index, option)
             }
         }
         .padding(containerPadding)
@@ -315,6 +477,7 @@ struct DSSlidingSegmented<T: Hashable>: View {
 
     private func select(_ option: T) {
         guard !disabled(option) else { return }
+        if kinetic { selectKinetic(option); return }
         guard option != selection else {
             onReselect?(option)
             return
@@ -338,6 +501,193 @@ struct DSSlidingSegmented<T: Hashable>: View {
             withAnimation(.easeOut(duration: 0.19)) {
                 stretch = 1.0
             }
+        }
+    }
+}
+
+// MARK: - Kinetic lens (MEMORY-PAGE-DESIGN S3)
+
+extension DSSlidingSegmented {
+    /// Reduce Motion or a frozen snapshot: the lens snaps and does not lift.
+    private var snaps: Bool { reduceMotion || DS3Motion.isFrozen }
+
+    private var widthArray: [CGFloat] { options.indices.map { widths[$0] ?? 0 } }
+
+    private var enabledIndices: [Int] { options.indices.filter { !disabled(options[$0]) } }
+
+    /// The lens box on screen at `date` (row-local).
+    private func lensBox(at date: Date) -> CGRect {
+        lens.box(at: date, selected: selectedIndex, widths: widthArray, gap: size.gap, height: rowHeight)
+    }
+
+    /// The index every kinetic read uses: never the binding getter, which may return a render-time value after a write.
+    private var committedIndex: Int { lens.committedIndex(selected: selectedIndex) }
+
+    /// Starts a spring travel from `from` to the rest box of option `index`. The target is explicit and `selection` is
+    /// never read back after a write: a binding whose getter returns a value captured at render would give the old option.
+    private func travel(from: CGRect, to index: Int, pulse: Bool, at now: Date) {
+        guard !snaps else { lens.start = nil; return }
+        lens.travel(from: from, toIndex: index, pulse: pulse, at: now, widths: widthArray, gap: size.gap,
+                    height: rowHeight)
+    }
+
+    /// Click or key on another option: commits once and animates the lens from where it is on screen. The same option, or
+    /// the one already travelling to, is not a change (`onReselect` only).
+    fileprivate func selectKinetic(_ option: T) {
+        guard let index = options.firstIndex(of: option),
+              lens.clickTravel(index: index, selected: selectedIndex, at: Date(), widths: widthArray, gap: size.gap,
+                               height: rowHeight, animates: !snaps) != nil else {
+            onReselect?(option)
+            return
+        }
+        selection = option
+    }
+
+    fileprivate var kineticBody: some View {
+        HStack(spacing: size.gap) {
+            ForEach(Array(options.enumerated()), id: \.element) { index, option in
+                segmentButton(index, option)
+                    .focused($focusedIndex, equals: index)
+            }
+        }
+        .coordinateSpace(.named("ds-kinetic"))
+        .padding(containerPadding)
+        .background(alignment: .topLeading) {
+            ZStack(alignment: .topLeading) {
+                track
+                kineticThumb
+            }
+        }
+        .highPriorityGesture(
+            DragGesture(minimumDistance: KineticLensMotion.activation, coordinateSpace: .named("ds-kinetic"))
+                .updating($dragActive) { _, state, _ in state = true }
+                .onChanged { dragChanged($0) }
+                .onEnded { dragEnded($0) }
+        )
+        .onKeyPress(keys: [.leftArrow, .rightArrow, .home, .end]) { press in keyMove(press.key) }
+        .onChange(of: dragActive) { _, active in
+            guard !active else { return }
+            if lens.dragging { cancelDrag() } else { lens.rejected = false }
+        }
+        .onChange(of: widths) { _, _ in retarget() }
+        .onChange(of: selection) { _, new in
+            // Mid-travel, an outside write retargets the lens from where it is (its own writes already head there).
+            if let index = lens.externalSelection(options.firstIndex(of: new)) {
+                let now = Date()
+                travel(from: lensBox(at: now), to: index, pulse: false, at: now)
+            }
+        }
+        // Reduce Motion switched on mid-travel: the lens settles at once instead of finishing the spring.
+        .onChange(of: snaps) { _, now in if now { lens.start = nil } }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in cancelDrag() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            cancelDrag()
+        }
+        .task(id: lens.generation) {
+            guard lens.start != nil else { return }
+            let generation = lens.generation
+            try? await Task.sleep(for: .seconds(KineticLensMotion.travel))
+            if !Task.isCancelled, lens.generation == generation { lens.start = nil }
+        }
+        .modifier(DSOptionalAXGroupLabel(label: groupLabel))
+    }
+
+    /// Drawn in a timeline that runs only while a travel is in flight; at rest and while dragging it is paused and the
+    /// box comes from state.
+    private var kineticThumb: some View {
+        TimelineView(.animation(minimumInterval: nil, paused: lens.start == nil)) { ctx in
+            let box = lensBox(at: ctx.date)
+            let lifted = lens.lifted
+            thumb
+                .overlay(Capsule(style: .circular).fill(DS3.chip).opacity(lifted ? 0.16 : 0))
+                .shadow(color: .black.opacity(lifted ? 0.35 : 0), radius: 12, y: 10)
+                .animation(.easeOut(duration: snaps ? 0.12 : 0.25), value: lifted)
+                .scaleEffect(x: lifted && !snaps ? KineticLensMotion.lift.width : 1,
+                             y: lifted && !snaps ? KineticLensMotion.lift.height : 1)
+                .animation(snaps ? nil : CubicBezierCurve.lift.animation(0.4), value: lifted)
+                .frame(width: max(0, box.width), height: max(0, box.height))
+                .offset(x: containerPadding + box.minX, y: containerPadding + box.minY)
+        }
+    }
+
+    // MARK: Drag
+
+    private func dragChanged(_ v: DragGesture.Value) {
+        if lens.rejected { return }
+        let dx = v.translation.width, dy = v.translation.height
+        let centres = KineticLensMotion.centres(widths: widthArray, gap: size.gap)
+        guard let first = centres.first, let last = centres.last, last > first else { return }
+        if !lens.dragging {
+            // A vertical-dominant first move is not ours: nothing moves for this gesture.
+            if abs(dy) > abs(dx) {
+                lens.rejected = true
+                return
+            }
+            let presented = lensBox(at: Date())
+            lens.originFraction = min(max((presented.midX - first) / (last - first), 0), 1)
+            lens.dragging = true
+            lens.start = nil
+            lens.lifted = true
+            lens.committedAtDragStart = committedIndex
+        }
+        lens.dragFraction = min(max(lens.originFraction + dx / (last - first), 0), 1)
+        lens.lastChange = Date()
+    }
+
+    private func dragEnded(_ v: DragGesture.Value) {
+        defer { lens.rejected = false }
+        guard lens.dragging else { return }
+        let now = Date()
+        let box = lensBox(at: now)
+        let stale = lens.lastChange.map { now.timeIntervalSince($0) > KineticLensMotion.staleVelocity } ?? true
+        let velocity: CGFloat = stale ? 0 : v.velocity.width
+        // The throw lands on the nearest enabled segment.
+        let centres = KineticLensMotion.centres(widths: widthArray, gap: size.gap)
+        if let write = lens.endDrag(box: box, velocity: velocity, centres: centres, enabled: enabledIndices,
+                                    selected: selectedIndex, at: now, widths: widthArray, gap: size.gap,
+                                    height: rowHeight, animates: !snaps) {
+            selection = options[write]
+        }
+    }
+
+    /// The gesture ended without `onEnded` (reset), or the window or app lost focus mid-drag: restore the selection
+    /// and settle from the dragged box.
+    private func cancelDrag() {
+        guard lens.dragging else { return }
+        let box = lensBox(at: Date())
+        let r = lens.cancelDrag(selected: selectedIndex, optionCount: options.count, gestureActive: dragActive)
+        if r.restore { selection = options[r.target] }
+        travel(from: box, to: r.target, pulse: false, at: Date())
+    }
+
+    // MARK: Keys, width changes
+
+    private func keyMove(_ key: KeyEquivalent) -> KeyPress.Result {
+        let enabled = enabledIndices
+        guard !enabled.isEmpty else { return .ignored }
+        let current = lens.keyOrigin(focused: focusedIndex, selected: selectedIndex, enabled: enabled)
+        let motionKey: KineticLensMotion.Key
+        switch key {
+        case .leftArrow: motionKey = .left
+        case .rightArrow: motionKey = .right
+        case .home: motionKey = .home
+        default: motionKey = .end
+        }
+        guard let target = KineticLensMotion.keyTarget(motionKey, committed: current, enabled: enabled) else {
+            return .handled
+        }
+        if target != committedIndex { select(options[target]) }
+        focusedIndex = target
+        return .handled
+    }
+
+    /// Label widths changed (a language switch, the first measurement): at rest the lens follows them, mid-travel it
+    /// retargets from where it is, mid-drag the fraction remaps by itself.
+    private func retarget() {
+        guard !lens.dragging else { return }
+        let now = Date()
+        if let start = lens.start, now.timeIntervalSince(start) < KineticLensMotion.travel {
+            travel(from: lensBox(at: now), to: committedIndex, pulse: false, at: now)
         }
     }
 }

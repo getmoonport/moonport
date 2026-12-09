@@ -243,6 +243,22 @@ extension SerialTests {
             let memUnknown = fixtureHome { $0.applyFixturePressure(nil) }
             let memFail = fixtureHome { $0.applyFixtureMemory(memFailedBlock) }
             let memLoading = fixtureHome { $0.applyFixtureMemory(BlockState(.memory, createdAt: homeRef)) }
+            // MEMORY-PAGE-DESIGN S2: one tweak per Memory overview and ranking state.
+            let memInvalid = fixtureHome { $0.mem = VisualFixture.MemoryCanvas.composition(.mismatch) }
+            let memEdge = fixtureHome { $0.mem = VisualFixture.MemoryCanvas.composition(.zeroAndHalf) }
+            let memTiny = fixtureHome {
+                var s = VisualFixture.MemoryCanvas.composition(.normal)
+                let tiny = Int64(0.02 * Double(1 << 30))
+                s.free += s.speculative - tiny
+                s.speculative = tiny
+                $0.mem = s
+            }
+            let memSwapMissing = fixtureHome { $0.swap = nil }
+            let memSwapZero = fixtureHome { $0.swap = SwapInfo(total: 0, used: 100 << 20, free: 0) }
+            let rankPending = fixtureHome { $0.topMem = []; $0.processesSampled = false }
+            let rankEmpty = fixtureHome { $0.topMem = []; $0.processesSampled = true }
+            let rankPartial = fixtureHome { $0.topMem = VisualFixture.MemoryCanvas.partial }
+            let rankShort = fixtureHome { $0.topMem = VisualFixture.MemoryCanvas.short }
             // REDESIGN-STORAGE: Storage page states. The fixture disk is 256 GB, 30 % free (ok); each state changes one thing.
             let stBlockOK: BlockState = {
                 var s = BlockState(.folders, createdAt: homeRef.addingTimeInterval(-14))
@@ -648,43 +664,94 @@ extension SerialTests {
                         CPUPageBar(model: socHigh, narrow: true) {}.frame(width: 900)
                     }
                 }
-                run.snap("content-memory-usage-live", mode, width: 1094) {
-                    MemoryUsageCard(model: m, narrow: false)
-                }
-                run.snap("content-memory-usage-medium", mode, width: 1094) {
-                    MemoryUsageCard(model: memMedium, narrow: false)
-                }
-                run.snap("content-memory-usage-high", mode, width: 1094) {
-                    MemoryUsageCard(model: memHigh, narrow: false)
-                }
-                run.snap("content-memory-usage-narrow", mode, width: 904) {
-                    MemoryUsageCard(model: m, narrow: true)
-                }
-                run.snap("content-memory-usage-failed", mode, width: 1094) {
-                    MemoryUsageCard(model: memFail, narrow: false)
-                }
-                run.snap("content-memory-usage-loading", mode, width: 1094) {
-                    MemoryUsageCard(model: memLoading, narrow: false)
-                }
-                run.snap("content-memory-comp-chart", mode, width: 1094) {
-                    MemoryCompositionCard(model: m, narrow: false)
-                }
-                run.snap("content-memory-comp-table", mode, width: 1094) {
-                    MemoryCompositionCard(model: m, narrow: false, initialView: .table)
-                }
-                run.snap("content-memory-comp-narrow", mode, width: 904) {
-                    MemoryCompositionCard(model: m, narrow: true)
-                }
-                run.snap("content-memory-comp-failed", mode, width: 1094) {
-                    VStack(spacing: 12) {
-                        MemoryCompositionCard(model: memFail, narrow: false)
-                        MemoryCompositionCard(model: memFail, narrow: false, initialView: .table)
+                // MEMORY-PAGE-DESIGN S2: Memory overview (1094 = 1150 window - 2 x 28 padding, 844 = 900, 944 = 1000, 1224 = 1280).
+                for w in [844, 944, 1094, 1224] as [CGFloat] {
+                    run.snap("content-memory-overview-ring-\(Int(w))", mode, width: w) {
+                        MemoryOverviewCard(model: m, graphModeOverride: .ring)
+                    }
+                    run.snap("content-memory-overview-spectrum-\(Int(w))", mode, width: w) {
+                        MemoryOverviewCard(model: m, graphModeOverride: .spectrum)
                     }
                 }
-                run.snap("content-memory-procs", mode, width: 1094) {
-                    ProcessListCard(model: m, memoryPage: true)
+                run.snap("content-memory-overview-medium", mode, width: 1094) {
+                    MemoryOverviewCard(model: memMedium, graphModeOverride: .ring)
                 }
-                run.snap("content-memory-bars", mode, width: 1150) {
+                run.snap("content-memory-overview-high", mode, width: 1094) {
+                    MemoryOverviewCard(model: memHigh, graphModeOverride: .ring)
+                }
+                run.snap("content-memory-overview-unknown", mode, width: 1094) {
+                    MemoryOverviewCard(model: memUnknown, graphModeOverride: .ring)
+                }
+                run.snap("content-memory-overview-loading", mode, width: 1094) {
+                    MemoryOverviewCard(model: memLoading, graphModeOverride: .ring)
+                }
+                run.snap("content-memory-overview-failed", mode, width: 1094) {
+                    MemoryOverviewCard(model: memFail, graphModeOverride: .ring)
+                }
+                run.snap("content-memory-overview-swap", mode, width: 1094) {
+                    VStack(spacing: 16) {
+                        MemoryOverviewCard(model: memSwapMissing, graphModeOverride: .ring)
+                        MemoryOverviewCard(model: memSwapZero, graphModeOverride: .ring)
+                    }
+                }
+                run.snap("content-memory-overview-invalid-ring", mode, width: 1094) {
+                    MemoryOverviewCard(model: memInvalid, graphModeOverride: .ring)
+                }
+                run.snap("content-memory-overview-invalid-spectrum", mode, width: 1094) {
+                    MemoryOverviewCard(model: memInvalid, graphModeOverride: .spectrum)
+                }
+                run.snap("content-memory-overview-edge-ring", mode, width: 1094) {
+                    MemoryOverviewCard(model: memEdge, graphModeOverride: .ring)
+                }
+                run.snap("content-memory-overview-edge-spectrum", mode, width: 1094) {
+                    MemoryOverviewCard(model: memEdge, graphModeOverride: .spectrum)
+                }
+                run.snap("content-memory-overview-contrast-ring", mode, width: 1094) {
+                    MemoryOverviewCard(model: m, graphModeOverride: .ring).environment(\.ds3ContrastOverride, .increased)
+                }
+                run.snap("content-memory-overview-contrast-spectrum", mode, width: 1094) {
+                    MemoryOverviewCard(model: m, graphModeOverride: .spectrum).environment(\.ds3ContrastOverride, .increased)
+                }
+                run.snap("content-memory-overview-pinned-ring", mode, width: 1094) {
+                    MemoryOverviewCard(model: m, graphModeOverride: .ring,
+                                       inspectionOverride: MemoryInspection(pin: .wired))
+                }
+                run.snap("content-memory-overview-pinned-spectrum", mode, width: 1094) {
+                    MemoryOverviewCard(model: m, graphModeOverride: .spectrum,
+                                       inspectionOverride: MemoryInspection(pin: .wired))
+                }
+                run.snap("content-memory-overview-contrast-tiny", mode, width: 1094) {
+                    MemoryOverviewCard(model: memTiny, graphModeOverride: .ring).environment(\.ds3ContrastOverride, .increased)
+                }
+                // Memory ranking.
+                for w in [844, 1094, 1224] as [CGFloat] {
+                    run.snap("content-memory-ranking-\(Int(w))", mode, width: w) { MemoryRankingCard(model: m) }
+                }
+                run.snap("content-memory-ranking-loading", mode, width: 1094) { MemoryRankingCard(model: rankPending) }
+                run.snap("content-memory-ranking-empty", mode, width: 1094) { MemoryRankingCard(model: rankEmpty) }
+                run.snap("content-memory-ranking-partial", mode, width: 1094) { MemoryRankingCard(model: rankPartial) }
+                run.snap("content-memory-ranking-short", mode, width: 1094) { MemoryRankingCard(model: rankShort) }
+                run.snap("content-memory-ranking-contrast", mode, width: 1094) {
+                    MemoryRankingCard(model: m).environment(\.ds3ContrastOverride, .increased)
+                }
+                // Russian: the floor and the default width.
+                L10nStore.shared.language = .ru
+                run.snap("content-memory-overview-ru-ring-844", mode, width: 844) {
+                    MemoryOverviewCard(model: m, graphModeOverride: .ring)
+                }
+                run.snap("content-memory-overview-ru-spectrum-844", mode, width: 844) {
+                    MemoryOverviewCard(model: m, graphModeOverride: .spectrum)
+                }
+                run.snap("content-memory-overview-ru-ring-1094", mode, width: 1094) {
+                    MemoryOverviewCard(model: m, graphModeOverride: .ring)
+                }
+                run.snap("content-memory-overview-ru-failed-844", mode, width: 844) {
+                    MemoryOverviewCard(model: memFail, graphModeOverride: .ring)
+                }
+                run.snap("content-memory-ranking-ru-844", mode, width: 844) { MemoryRankingCard(model: m) }
+                L10nStore.shared.language = .en
+                // Page bar: six states and the status tag forms (expanded button, compact button, span, Increase Contrast).
+                run.snap("content-memory-header", mode, width: 1150) {
                     VStack(spacing: 12) {
                         MemoryPageBar(model: m) {}
                         MemoryPageBar(model: memMedium) {}
@@ -692,6 +759,29 @@ extension SerialTests {
                         MemoryPageBar(model: memUnknown) {}
                         MemoryPageBar(model: memFail) {}
                         MemoryPageBar(model: memLoading) {}
+                        HStack(spacing: 16) {
+                            DS3StatusTag(tone: .green, text: "Pressure: low", action: {})
+                            DS3StatusTag(tone: .amber, text: "Pressure: medium", form: .compact, action: {})
+                            DS3StatusTag(tone: .hot, text: "Pressure: high")
+                            DS3StatusTag(tone: .neutral, text: "Pressure: unknown")
+                            DS3StatusTag(tone: .green, text: "Pressure: low", form: .compact, action: {})
+                                .environment(\.ds3ContrastOverride, .increased)
+                            DS3StatusTag(tone: .hot, text: "Pressure: high", action: {})
+                                .environment(\.ds3ContrastOverride, .increased)
+                        }
+                        .padding(.horizontal, 28)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                // Page composite at the floor: bar + Overview + Ranking, cards padded 28.
+                run.snap("content-memory-page-900", mode, width: 900) {
+                    VStack(spacing: 16) {
+                        MemoryPageBar(model: m, onBack: {}, onPressure: {})
+                        VStack(spacing: 16) {
+                            MemoryOverviewCard(model: m, graphModeOverride: .ring)
+                            MemoryRankingCard(model: m)
+                        }
+                        .padding(.horizontal, 28)
                     }
                 }
                 run.snap("content-processes-cpu-open", mode, width: 589) {

@@ -38,6 +38,7 @@ extension AppModel {
         isCollectingReport = false
         // REDESIGN-HOME: Home's CPU tile «Processes» and the scan state («checked at 10:30»).
         processCount = 412
+        processesSampled = true
         applyFixturePressure(.normal)
         applyFixtureThermal(.nominal)
         applyFixtureScan({

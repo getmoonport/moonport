@@ -397,7 +397,7 @@ struct MacContentView: View {
                     .transition(.identity)   // pages have no fade of their own (as before)
                     .zIndex(1)               // a removing Home stays under the incoming page
             } else if router.destination.page == .memory {
-                MemoryPage(model: model, router: router, narrow: breakpoints.narrow)
+                MemoryPage(model: model, router: router)
                     .id(router.destination.page)
                     .transition(.identity)
                     .zIndex(1)

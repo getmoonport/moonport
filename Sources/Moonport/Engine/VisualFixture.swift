@@ -246,13 +246,7 @@ enum VisualFixture {
         let socTempC = 48
         let gpuUtil = 23
 
-        let mem = MemSnapshot(
-            total: 16 * GiB, pageSize: 16384,
-            free: Int64(1.2 * Double(GiB)), active: Int64(6.0 * Double(GiB)),
-            inactive: Int64(4.5 * Double(GiB)), speculative: Int64(0.3 * Double(GiB)),
-            wired: Int64(2.5 * Double(GiB)), compressor: Int64(1.0 * Double(GiB)),
-            purgeable: Int64(0.2 * Double(GiB)), fileBacked: Int64(3.0 * Double(GiB))
-        )
+        let mem = MemoryCanvas.composition(.normal)
 
         let swapTotal: Int64 = 2 * GiB
         let swapUsed: Int64 = 512 * (1 << 20)

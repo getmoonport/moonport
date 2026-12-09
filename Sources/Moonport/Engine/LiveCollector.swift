@@ -214,6 +214,15 @@ extension LiveCollector {
                          idle: UInt64(info.cpu_ticks.2), nice: UInt64(info.cpu_ticks.3)))
     }
 
+    /// `vm_statistics64.free_count` already contains the speculative pages: xnu `osfmk/kern/host.c`
+    /// `vm_stats()` sets `stat->free_count = vm_page_free_count + speculative_count;` (same since
+    /// xnu-4903), and `vm_stat` prints free as `free_count - speculative_count`. The collector stores
+    /// the disjoint pair (free without speculative, speculative) so no reader double-counts.
+    static func disjointFreeCounters(_ vm: vm_statistics64_data_t) -> (free: natural_t, speculative: natural_t) {
+        let spec = vm.speculative_count
+        return (vm.free_count > spec ? vm.free_count - spec : 0, spec)
+    }
+
     /// T1 row 17. The silent 4096 page-size fallback stays silent.
     static func readMemoryResult() -> Result<MemSnapshot, ReaderReason> {
         var total: UInt64 = 0
@@ -239,13 +248,14 @@ extension LiveCollector {
         }
         guard kr == KERN_SUCCESS else { return .failure(.kernReturn(call: "host_statistics64(HOST_VM_INFO64)", code: kr)) }
         func bytes(_ pages: natural_t) -> Int64 { Int64(pages) * ps }
+        let counters = disjointFreeCounters(vm)
         return .success(MemSnapshot(
             total: Int64(total),
             pageSize: ps,
-            free: bytes(vm.free_count),
+            free: bytes(counters.free),
             active: bytes(vm.active_count),
             inactive: bytes(vm.inactive_count),
-            speculative: bytes(vm.speculative_count),
+            speculative: bytes(counters.speculative),
             wired: bytes(vm.wire_count),
             compressor: bytes(vm.compressor_page_count),
             purgeable: bytes(vm.purgeable_count),

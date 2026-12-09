@@ -52,6 +52,8 @@ final class AppModel {
     var topMem: [ProcEntry] = []
     /// REDESIGN-HOME: rows of the last full ps snapshot (Home CPU tile «Processes»); nil before the first slow sample.
     var processCount: Int? = nil
+    /// MEMORY-PAGE-DESIGN: true once a processes sample has completed (slow tick or manual refresh).
+    var processesSampled = false
     /// REDESIGN-CPU: start of the current run of CPU samples >= CPULoad.highUsagePct; nil when the latest sample is below it.
     private(set) var cpuHighSince: Date? = nil
     @ObservationIgnored private var lastCPUSampleAt: Date? = nil
@@ -662,6 +664,7 @@ final class AppModel {
                 if self.topCPU != procs.topCPU { self.topCPU = procs.topCPU }
                 if self.topMem != procs.topMem { self.topMem = procs.topMem }
                 if procs.processCount > 0, self.processCount != procs.processCount { self.processCount = procs.processCount }
+                if !self.processesSampled { self.processesSampled = true }
                 if self.topApps != procs.topApps { self.topApps = procs.topApps }
                 if self.procParseFailures != procs.parseFailures { self.procParseFailures = procs.parseFailures }
                 if self.wakeHolders != wake.holders { self.wakeHolders = wake.holders }
@@ -996,6 +999,7 @@ final class AppModel {
             if self.topCPU != procs.topCPU { self.topCPU = procs.topCPU }
             if self.topMem != procs.topMem { self.topMem = procs.topMem }
             if procs.processCount > 0, self.processCount != procs.processCount { self.processCount = procs.processCount }
+            if !self.processesSampled { self.processesSampled = true }
             if self.topApps != procs.topApps { self.topApps = procs.topApps }
             if self.procParseFailures != procs.parseFailures { self.procParseFailures = procs.parseFailures }
         }

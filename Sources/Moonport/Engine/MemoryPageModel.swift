@@ -21,8 +21,6 @@ enum MemoryPagePhase: Equatable { case loading, live, failed(BlockFailure, lastG
 enum MemoryTagKind: Equatable { case low, medium, high, unknown, loading, failed }
 /// Hero tint: accent (low / unknown pressure), amber, hot; neutral = no reading (muted panel, inkSoft label).
 enum MemoryHeroTone: Equatable { case accent, amber, hot, neutral }
-/// Composition card view; `Hashable` for `DSSlidingSegmented`.
-enum MemoryCompView: Hashable, Sendable { case chart, table }
 enum MemorySegmentKey: String, CaseIterable, Sendable { case active, wired, other, inactive, speculative, free }
 
 struct MemoryTileModel: Equatable { var label: String; var value: String; var note: String?; var amber: Bool; var dimmed: Bool }
@@ -35,6 +33,20 @@ struct MemorySegmentModel: Equatable {
     var share: String         // "38%" / "38 %", "" without a reading
     var barFraction: Double   // bytes / total (Stack bar), 0 without a reading
     var listFraction: Double  // bytes / largest segment (Table share bar), 0 without a reading
+}
+
+/// The texts the page bar and the Overview card read: the status tag, the bar's subtitle, the card captions and the
+/// failure note. Cheap to build: no amounts are formatted (`MemoryPageModel.make` adds the legacy hero, tiles and
+/// segments the page no longer shows).
+struct MemoryPageHeader: Equatable {
+    var phase: MemoryPagePhase
+    var tag: MemoryTagKind
+    var tagText: String
+    var sub: String
+    var subIsFailure: Bool          // true only in .failed
+    var usageCaption: String
+    var compCaption: String
+    var failureNote: String?        // non-nil only in .failed
 }
 
 struct MemoryPageModel: Equatable {
@@ -61,16 +73,15 @@ struct MemoryPageModel: Equatable {
     var showsWait: Bool             // phase == .loading
 
     @MainActor static func make(_ i: Input) -> MemoryPageModel {
-        let sp = PerfSignposts.begin(PerfSignposts.memoryMake)
-        defer { sp.end() }
-        let mem = i.mem.flatMap { $0.total > 0 ? $0 : nil }
-        let phase: MemoryPagePhase
-        switch i.block {
-        case .failed(let f, let g): phase = .failed(f, lastGoodAt: g)
-        case .loading: phase = .loading
-        case .ok: phase = mem != nil ? .live : .loading
-        }
-        let total = fmtBytes(i.installedBytes ?? mem?.total)   // "—" when neither is known
+        make(i, projection: MemoryOverviewProjection.make(mem: i.mem, swap: i.swap, pressure: i.pressure,
+                                                          installedBytes: i.installedBytes, block: i.block))
+    }
+
+    /// The header texts of `i`. `proj` must be the projection of `i` (the card passes the one it already built).
+    @MainActor static func header(_ i: Input, projection proj: MemoryOverviewProjection) -> MemoryPageHeader {
+        let phase = proj.phase
+        let memTotal: Int64? = i.mem.flatMap { $0.total > 0 ? $0.total : nil }
+        let total = fmtBytes(i.installedBytes ?? memTotal)   // "—" when neither is known
         let tone = MemoryLoad.pressureTone(i.pressure)
 
         var tag: MemoryTagKind, tagText: String, sub: String
@@ -99,6 +110,27 @@ struct MemoryPageModel: Equatable {
             }
             failureNote = (f == .timedOut ? L.memFailTimedOut : L.memFailNoReading) + " " + L.readRetriesAutomatically
         }
+        var isFailed = false
+        if case .failed = phase { isFailed = true }
+        return MemoryPageHeader(phase: phase, tag: tag, tagText: tagText, sub: sub, subIsFailure: isFailed,
+                                usageCaption: usageCaption, compCaption: compCaption, failureNote: failureNote)
+    }
+
+    @MainActor static func header(_ i: Input) -> MemoryPageHeader {
+        header(i, projection: MemoryOverviewProjection.make(mem: i.mem, swap: i.swap, pressure: i.pressure,
+                                                            installedBytes: i.installedBytes, block: i.block))
+    }
+
+    /// Phase and amounts come from the exact projection (checked arithmetic, no trap on any synthetic sample), so
+    /// the page bar, the Overview card and this model agree on the phase (a sample with total <= 0 is `.live`).
+    /// `proj` must be the projection of `i`.
+    @MainActor static func make(_ i: Input, projection proj: MemoryOverviewProjection) -> MemoryPageModel {
+        let sp = PerfSignposts.begin(PerfSignposts.memoryMake)
+        defer { sp.end() }
+        let phase = proj.phase
+        let memTotal: Int64? = i.mem.flatMap { $0.total > 0 ? $0.total : nil }
+        let tone = MemoryLoad.pressureTone(i.pressure)
+        let h = header(i, projection: proj)
 
         let labels = [L.commonCompressed, L.memPurgeable, L.memSwap, L.memFileCache]
         let otherLabel = i.narrow ? L.memOtherShort : L.memoryLegendOther
@@ -112,66 +144,57 @@ struct MemoryPageModel: Equatable {
         var segments = MemorySegmentKey.allCases.map {
             MemorySegmentModel(key: $0, label: segLabels[$0] ?? "", bytes: 0, value: "—", share: "", barFraction: 0, listFraction: 0)
         }
-        if phase == .live, let mem {
-            let t = Double(mem.total)
-            let used = mem.usedBytes
-            heroValue = fmtBytes(used)
-            heroFraction = min(max(Double(used) / t, 0), 1)
-            heroNote = L.memHeroNote(fmtBytes(mem.total), L.homePercent("\(Int((Double(used) / t * 100).rounded()))"))
+        if phase == .live, let r = proj.readings, let memTotal {
+            heroValue = fmtBytes(r.used.bytes)
+            heroFraction = r.used.fraction.map { min(max($0, 0), 1) } ?? 0
+            heroNote = L.memHeroNote(fmtBytes(memTotal), MemoryOverviewProjection.percentText(r.used.fraction))
             switch tone {
             case .medium?: heroTone = .amber
             case .high?: heroTone = .hot
             case .low?, nil: heroTone = .accent
             }
             let swapTile: MemoryTileModel
-            if let s = i.swap {
-                if s.total > 0 {
-                    let pct = Int((Double(s.used) / Double(s.total) * 100).rounded())
-                    swapTile = MemoryTileModel(label: L.memSwap, value: fmtBytes(s.used),
-                                               note: L.memSwapOf(L.homePercent("\(pct)"), fmtBytes(s.total)),
-                                               amber: false, dimmed: false)
-                } else {
-                    swapTile = MemoryTileModel(label: L.memSwap, value: fmtBytes(s.used), note: nil, amber: false, dimmed: false)
+            if i.swap != nil {
+                let note = r.swap.fraction.map {
+                    L.memSwapOf(MemoryOverviewProjection.percentText($0), fmtBytes(r.swap.capacity))
                 }
+                swapTile = MemoryTileModel(label: L.memSwap, value: fmtBytes(r.swap.used), note: note,
+                                           amber: false, dimmed: false)
             } else {
                 swapTile = MemoryTileModel(label: L.memSwap, value: "—", note: nil, amber: false, dimmed: true)
             }
             tiles = [
-                MemoryTileModel(label: L.commonCompressed, value: fmtBytes(mem.compressor), note: nil, amber: false, dimmed: false),
-                MemoryTileModel(label: L.memPurgeable, value: fmtBytes(mem.purgeable), note: nil, amber: false, dimmed: false),
+                MemoryTileModel(label: L.commonCompressed, value: fmtBytes(r.compressed.bytes), note: nil, amber: false, dimmed: false),
+                MemoryTileModel(label: L.memPurgeable, value: fmtBytes(r.purgeable.bytes), note: nil, amber: false, dimmed: false),
                 swapTile,
-                MemoryTileModel(label: L.memFileCache, value: fmtBytes(mem.fileBacked), note: nil, amber: false, dimmed: false),
+                MemoryTileModel(label: L.memFileCache, value: fmtBytes(r.fileCache.bytes), note: nil, amber: false, dimmed: false),
             ]
-            let bytes: [MemorySegmentKey: Int64] = [
-                .active: mem.active, .wired: mem.wired, .other: mem.otherBytes,
-                .inactive: mem.inactive, .speculative: mem.speculative, .free: mem.free,
-            ]
+            var bytes: [MemorySegmentKey: Int64] = [:]
+            var fractions: [MemorySegmentKey: Double?] = [:]
+            for part in r.parts {
+                bytes[part.key] = part.reading.bytes ?? 0
+                fractions[part.key] = part.reading.fraction
+            }
             let largest = Double(max(bytes.values.max() ?? 1, 1))
             segments = MemorySegmentKey.allCases.map { k in
-                let b = max(bytes[k] ?? 0, 0)
+                let b = bytes[k] ?? 0
+                let f = fractions[k] ?? nil
                 return MemorySegmentModel(key: k, label: segLabels[k] ?? "", bytes: b, value: fmtBytes(b),
-                                          share: L.homePercent("\(Int((Double(b) / t * 100).rounded()))"),
-                                          barFraction: Double(b) / t, listFraction: Double(b) / largest)
+                                          share: MemoryOverviewProjection.percentText(f),
+                                          barFraction: f ?? 0, listFraction: Double(b) / largest)
             }
         }
 
-        var isFailed = false
-        if case .failed = phase { isFailed = true }
-        return MemoryPageModel(phase: phase, tag: tag, tagText: tagText, sub: sub, subIsFailure: isFailed,
-                               usageCaption: usageCaption, compCaption: compCaption, failureNote: failureNote,
+        return MemoryPageModel(phase: phase, tag: h.tag, tagText: h.tagText, sub: h.sub, subIsFailure: h.subIsFailure,
+                               usageCaption: h.usageCaption, compCaption: h.compCaption, failureNote: h.failureNote,
                                heroValue: heroValue, heroFraction: heroFraction, heroNote: heroNote, heroTone: heroTone,
                                tiles: tiles, segments: segments, showsWait: phase == .loading)
     }
 
-    // MARK: Processes card (memory-page variant of ProcessListCard)
+    // MARK: Processes card caption
 
     /// "top 8 · 412 processes"; without a count just "top 8".
     @MainActor static func procsCaption(processCount: Int?) -> String {
         L.memProcsTop(LiveCollector.topProcessCount) + (processCount.map { " · " + L.procsCount($0) } ?? "")
-    }
-
-    /// Row secondary text on the Memory page: "7.5% CPU" / "7,5 % CPU"; "—" when the CPU share is unknown.
-    @MainActor static func procSecondary(_ row: ProcEntry) -> String {
-        row.cpu.map { L.memProcCPU(L.homePercent(fmtFixed($0, decimals: 1))) } ?? "—"
     }
 }

@@ -47,7 +47,7 @@ private func pageAlone(_ p: Page, _ m: AppModel, _ r: NavigationRouter) -> some 
     switch p {
     case .home: HomeView(model: m, router: r, width: width, tier: tier)
     case .cpu: CPUPage(model: m, router: r)
-    case .memory: MemoryPage(model: m, router: r, narrow: breakpoints.narrow)
+    case .memory: MemoryPage(model: m, router: r)
     case .storage: StoragePage(model: m, router: r, breakpoints: breakpoints)
     case .battery: BatteryPage(model: m, router: r, narrow: breakpoints.narrow)
     case .security: SecurityPage(model: m, router: r, narrow: breakpoints.narrow)

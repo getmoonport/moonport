@@ -273,59 +273,21 @@ struct DS3Tag: View {
     }
 
     var body: some View {
-        capsule(
-            HStack(spacing: 7) {
-                dot
-                Text(text)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(ink)
-                    .lineLimit(1)
-            }
-            .padding(.vertical, vPad)
-            .padding(.horizontal, hPad)
-        )
-    }
-
-    private var ink: Color {
-        switch tone {
-        case .accent: return DS3.accentInk
-        case .neutral: return DS3.inkSoft
-        case .amber: return DS3.amberInk
-        case .hot: return DS3.hotInk
-        case .green: return DS3.greenInk
+        HStack(spacing: 7) {
+            dot
+            Text(text)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(tone.ink)
+                .lineLimit(1)
         }
-    }
-
-    private var dotColour: Color {
-        switch tone {
-        case .accent: return DS3.accent
-        case .neutral: return DS3.muted
-        case .amber: return DS3.amber
-        case .hot: return DS3.hot
-        case .green: return DS3.green
-        }
-    }
-
-    @ViewBuilder private func capsule<C: View>(_ content: C) -> some View {
-        switch tone {
-        case .accent:
-            content.ds3TintPanel(DS3.accent, from: 0.26, to: 0.11, ring: 0.45, cornerRadius: 999, top: .white.opacity(0.45))
-        case .neutral:
-            content
-                .background(Capsule().fill(DS3.chip))
-                .ds3InsetRims(Capsule(), top: DS3.rimMid, ring: DS3.lineStrong)
-        case .amber:
-            content.ds3TintPanel(DS3.amber, from: 0.26, to: 0.11, ring: 0.45, cornerRadius: 999, top: .white.opacity(0.40))
-        case .hot:
-            content.ds3TintPanel(DS3.hot, from: 0.26, to: 0.11, ring: 0.45, cornerRadius: 999, top: .white.opacity(0.40))
-        case .green:
-            content.ds3TintPanel(DS3.green, from: 0.26, to: 0.11, ring: 0.45, cornerRadius: 999, top: .white.opacity(0.40))
-        }
+        .padding(.vertical, vPad)
+        .padding(.horizontal, hPad)
+        .ds3TagSurface(tone)
     }
 
     private var dot: some View {
         Circle()
-            .fill(dotColour)
+            .fill(tone.dot)
             .frame(width: 7, height: 7)
             .background {
                 if pulse && !reduceMotion && !DS3Motion.isFrozen {
@@ -343,6 +305,290 @@ struct DS3Tag: View {
                     }
                 }
             }
+    }
+}
+
+extension DS3Tag.Tone {
+    var ink: Color {
+        switch self {
+        case .accent: return DS3.accentInk
+        case .neutral: return DS3.inkSoft
+        case .amber: return DS3.amberInk
+        case .hot: return DS3.hotInk
+        case .green: return DS3.greenInk
+        }
+    }
+
+    var dot: Color {
+        switch self {
+        case .accent: return DS3.accent
+        case .neutral: return DS3.muted
+        case .amber: return DS3.amber
+        case .hot: return DS3.hot
+        case .green: return DS3.green
+        }
+    }
+}
+
+extension View {
+    /// The `DS3Tag` capsule surface. `tint` replaces the tone's own fill colour for the tinted tones (`DS3StatusTag`).
+    @ViewBuilder func ds3TagSurface(_ tone: DS3Tag.Tone, tint: Color? = nil) -> some View {
+        switch tone {
+        case .accent:
+            ds3TintPanel(tint ?? DS3.accent, from: 0.26, to: 0.11, ring: 0.45, cornerRadius: 999, top: .white.opacity(0.45))
+        case .neutral:
+            background(Capsule().fill(DS3.chip))
+                .ds3InsetRims(Capsule(), top: DS3.rimMid, ring: DS3.lineStrong)
+        case .amber:
+            ds3TintPanel(tint ?? DS3.amber, from: 0.26, to: 0.11, ring: 0.45, cornerRadius: 999, top: .white.opacity(0.40))
+        case .hot:
+            ds3TintPanel(tint ?? DS3.hot, from: 0.26, to: 0.11, ring: 0.45, cornerRadius: 999, top: .white.opacity(0.40))
+        case .green:
+            ds3TintPanel(tint ?? DS3.green, from: 0.26, to: 0.11, ring: 0.45, cornerRadius: 999, top: .white.opacity(0.40))
+        }
+    }
+}
+
+// MARK: - Status tag
+
+/// Reveals its one subview from the leading edge: width `open × ideal width`, ideal height. Animatable, so a SwiftUI
+/// animation of `open` grows the label while its content keeps its natural size (clipped by the caller).
+struct DS3RevealLayout: Layout {
+    var open: CGFloat
+
+    var animatableData: CGFloat {
+        get { open }
+        set { open = newValue }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let s = subviews.first else { return .zero }
+        let ideal = s.sizeThatFits(.unspecified)
+        return CGSize(width: ideal.width * min(max(open, 0), 1), height: ideal.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let s = subviews.first else { return }
+        let ideal = s.sizeThatFits(.unspecified)
+        s.place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading, proposal: ProposedViewSize(ideal))
+    }
+}
+
+/// Opt-in status capsule (MEMORY-PAGE-DESIGN): dot + text that shrinks to the dot alone, as a button or a plain span.
+/// Green, amber and hot take the v34 status colours; `DS3Tag` elsewhere keeps its tones. The text shows when the page
+/// asks for it (`form`), on hover, on keyboard focus and with Increase Contrast; the change animates (S3 table).
+struct DS3StatusTag: View {
+    enum Form { case expanded, compact }
+
+    let tone: DS3Tag.Tone
+    let text: String
+    var form: Form = .expanded
+    var action: (() -> Void)? = nil
+    /// False while the page is not visible (`model.isPaused`): a tone change then snaps instead of fading.
+    var animated = true
+
+    @Environment(\.colorSchemeContrast) private var systemContrast
+    @Environment(\.ds3ContrastOverride) private var contrastOverride
+    @State private var hovering = false
+    @FocusState private var focused: Bool
+
+    private var increased: Bool { (contrastOverride ?? systemContrast) == .increased }
+
+    /// A span (no action) is always expanded: a compact dot has no text to read and no hit area of its own.
+    private var expanded: Bool { action == nil || increased || form == .expanded || hovering || focused }
+
+    private var tag: some View {
+        DS3StatusTagBody(tone: tone, text: text, expanded: expanded, increased: increased, animated: animated)
+    }
+
+    /// Keyboard focus ring: the capsule outline, 2 pt outside the tag, in both forms. An overlay takes no hits.
+    private var focusRing: some View {
+        Capsule()
+            .strokeBorder(Color(nsColor: .keyboardFocusIndicatorColor), lineWidth: 3)
+            .padding(-2)
+            .opacity(focused ? 1 : 0)
+            .allowsHitTesting(false)
+    }
+
+    /// One subtree whether or not there is an action (`action` nil <-> non-nil must not re-create the tag body, or the
+    /// 0.12 s tone feedback is lost): without an action the button is disabled and gets no pointer events (no press, no
+    /// no-op activation, no default accessibility action), is unfocusable and not announced as a button.
+    var body: some View {
+        let interactive = action != nil
+        Button(action: action ?? {}) {
+            tag
+                .overlay { focusRing }
+                .frame(minWidth: interactive ? 31 : nil, minHeight: interactive ? 31 : nil)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(DS3StatusTagButtonStyle())
+        .allowsHitTesting(interactive)
+        .disabled(!interactive)   // no default accessibility action either: nothing to activate
+        // `.activate`: a mouse click never gives focus (the default `.automatic` takes it on click on macOS, and
+        // `focused` would hold the tag expanded with a rectangular system ring). Tab under Full Keyboard Access
+        // still focuses it. The system ring is replaced by `focusRing`, which follows the capsule.
+        .focusable(interactive, interactions: .activate)
+        .focusEffectDisabled()
+        .focused($focused)
+        .onHover { hovering = $0 }
+        .accessibilityRemoveTraits(interactive ? [] : .isButton)
+        .accessibilityLabel(text)
+        .help(text)
+    }
+}
+
+/// The label as it is. `.plain` dims a disabled button's label, and the tag without an action is disabled (so it
+/// offers no accessibility action) but must look exactly like the one with an action.
+private struct DS3StatusTagButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label }
+}
+
+/// One view tree for both forms: the label's width, the spacing and the label's opacity and shift are animated
+/// `@State` values, so nothing is re-created when the form changes. Starts in the state `expanded` says.
+private struct DS3StatusTagBody: View {
+    let tone: DS3Tag.Tone
+    let text: String
+    let expanded: Bool
+    let increased: Bool
+    let animated: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var reveal: CGFloat
+    @State private var spacing: CGFloat
+    @State private var labelOpacity: CGFloat
+    @State private var labelShift: CGFloat
+    /// Tone before the last change, and a counter that triggers its 0.12 s fade-out over the new surface.
+    @State private var previousTone: DS3Tag.Tone
+    @State private var toneChanges = 0
+    /// Counts form changes: a Reduce Motion collapse snaps its geometry after the fade, unless a newer change came first.
+    @State private var moveSerial = 0
+
+    init(tone: DS3Tag.Tone, text: String, expanded: Bool, increased: Bool, animated: Bool) {
+        self.tone = tone
+        self.text = text
+        self.expanded = expanded
+        self.increased = increased
+        self.animated = animated
+        _reveal = State(initialValue: expanded ? 1 : 0)
+        _spacing = State(initialValue: expanded ? 1 : 0)
+        _labelOpacity = State(initialValue: expanded ? 1 : 0)
+        _labelShift = State(initialValue: expanded ? 0 : 6)
+        _previousTone = State(initialValue: tone)
+    }
+
+    private func colour(_ t: DS3Tag.Tone) -> Color {
+        let p = MemoryPalette(increased: false)
+        switch t {
+        case .green: return p.pressure(.low)
+        case .amber: return p.pressure(.medium)
+        case .hot: return p.pressure(.high)
+        case .accent, .neutral: return t.dot
+        }
+    }
+
+    private var ink: Color {
+        switch tone {
+        case .green, .amber, .hot: return colour(tone)
+        case .accent, .neutral: return tone.ink
+        }
+    }
+
+    private var dot: some View {
+        Circle().fill(colour(tone)).frame(width: 7, height: 7)
+            .animation(animated ? .easeOut(duration: 0.12) : nil, value: tone)
+    }
+
+    private var label: some View {
+        HStack(spacing: 7 * spacing) {
+            dot
+            DS3RevealLayout(open: reveal) {
+                Text(text)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(increased ? DS3.ink : ink)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .clipped()
+            .opacity(labelOpacity)
+            .offset(x: labelShift)
+            .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 8 + 3 * spacing)
+        .frame(height: 23)
+    }
+
+    var body: some View {
+        // The label sits outside every branch (contrast, tone): a branch swap would re-create the dot that owns the
+        // 0.12 s colour animation. The branches live in the background only.
+        label
+            .background { surfaceFill }
+            .overlay {
+                if increased { Capsule().strokeBorder(MemoryPalette(increased: true).lineStrong, lineWidth: 1) }
+            }
+            // One observer outside the contrast branches: a branch swap (Increase Contrast toggled while compact)
+            // must not drop the observer that is about to fire for the `expanded` change it causes.
+            .onChange(of: expanded) { _, now in move(now) }
+            .onChange(of: tone) { old, _ in
+                previousTone = old
+                if animated { toneChanges += 1 }
+            }
+    }
+
+    @ViewBuilder private var surfaceFill: some View {
+        if increased {
+            Capsule().fill(Color(light: .white, dark: Color(hex: 0x1A1A1E)))
+        } else {
+            ZStack {
+                Color.clear.ds3TagSurface(tone, tint: colour(tone))
+                // The previous tone's panel fades out over the new one (the dot and pips change colour the same way).
+                Color.clear.ds3TagSurface(previousTone, tint: colour(previousTone))
+                    .keyframeAnimator(initialValue: 0.0, trigger: toneChanges) { content, value in
+                        content.opacity(value)
+                    } keyframes: { _ in
+                        LinearKeyframe(1, duration: 0)
+                        CubicKeyframe(0, duration: 0.12)
+                    }
+            }
+        }
+    }
+
+    /// The S3 table's tag rows. Reduce Motion snaps the geometry and keeps a 0.12 s fade of the label.
+    private func move(_ now: Bool) {
+        moveSerial += 1
+        if reduceMotion || DS3Motion.isFrozen {
+            let snapGeometry = {
+                withAnimation(nil) {
+                    reveal = now ? 1 : 0
+                    spacing = now ? 1 : 0
+                    labelShift = now ? 0 : 6
+                }
+            }
+            withAnimation(DS3Motion.isFrozen ? nil : .easeOut(duration: 0.12)) { labelOpacity = now ? 1 : 0 }
+            if now || DS3Motion.isFrozen {
+                snapGeometry()
+            } else {
+                // Collapsing: the label fades first, then the width goes (a clipped width would hide the fade at once).
+                let serial = moveSerial
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    if serial == moveSerial { snapGeometry() }
+                }
+            }
+        } else if now {
+            withAnimation(CubicBezierCurve.tick.animation(0.38)) { reveal = 1 }
+            withAnimation(.easeOut(duration: 0.19)) { spacing = 1 }
+            withAnimation(.easeOut(duration: 0.24).delay(0.15)) {
+                labelOpacity = 1
+                labelShift = 0
+            }
+        } else {
+            withAnimation(CubicBezierCurve.tick.animation(0.38)) { reveal = 0 }
+            withAnimation(.easeOut(duration: 0.19)) {
+                spacing = 0
+                labelShift = 6
+            }
+            withAnimation(.easeOut(duration: 0.12)) { labelOpacity = 0 }
+        }
     }
 }
 

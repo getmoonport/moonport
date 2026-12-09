@@ -215,7 +215,7 @@ struct SettingsView: View {
     }
 
     // Harness-only init param so offscreen renders can show any section without
-    // clicks (same precedent as MemoryCompositionCard.initialView).
+    // clicks (same precedent as MemoryOverviewCard.graphModeOverride).
     @MainActor init(model: AppModel, startSection: SettingsSection = .general, iphone: IPhoneModel? = nil,
          launchLanguage: AppLanguage? = nil, oldApp: LegacyApp.Found? = nil) {
         self.init(model: model, state: SettingsWindowState(section: startSection), iphone: iphone, launchLanguage: launchLanguage,
