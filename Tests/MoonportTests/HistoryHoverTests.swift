@@ -4,6 +4,19 @@ import Testing
 
 // HISTORY-HOVER-COST: pure helpers of the Core Animation hover overlay.
 struct HistoryHoverTests {
+    @Test func relayoutReportsAgainstTheLastDeliveredMonth() {
+        #expect(HistoryHoverMath.relayoutReports(final: 2, lastDelivered: nil))
+        #expect(HistoryHoverMath.relayoutReports(final: nil, lastDelivered: 2))
+        #expect(!HistoryHoverMath.relayoutReports(final: 2, lastDelivered: 2))
+        #expect(!HistoryHoverMath.relayoutReports(final: nil, lastDelivered: nil))
+    }
+
+    @Test func pinEqualToTheShownMonthChangesNothing() {
+        #expect(!HistoryHoverMath.pinChangesView(pin: 1, shown: 1))
+        #expect(HistoryHoverMath.pinChangesView(pin: 1, shown: 2))
+        #expect(HistoryHoverMath.pinChangesView(pin: 0, shown: nil))
+    }
+
     @Test func nearestIndexEmpty() {
         #expect(HistoryHoverMath.nearestIndex(xs: [], x: 5) == nil)
     }

@@ -20,6 +20,9 @@ struct DS3ButtonStyle: ButtonStyle {
     var dangerOnHover = false
     /// Moonport Welcome "Move to Trash": `hotInk` label always, hover fill hot 12 %.
     var dangerInk = false
+    /// BATTERY-PAGE-DESIGN: a press scale other than `DS3Motion.pressScale`; also switches the press animation to
+    /// a 0.15 s `tick` curve.
+    var pressScale: CGFloat? = nil
 
     func makeBody(configuration: Configuration) -> some View {
         DS3ButtonBody(configuration: configuration, style: self)
@@ -31,12 +34,21 @@ private struct DS3ButtonBody: View {
     let style: DS3ButtonStyle
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.batteryMotion) private var batteryMotion
+    @Environment(\.batteryScoped) private var batteryScoped
     @State private var hover = false
+
+    /// A custom `pressScale` (Battery page) and every button inside the Battery page follow the page's motion scope:
+    /// no press animation or hover fade when frozen or paused.
+    private var pressAllowed: Bool { !reduceMotion && ((style.pressScale == nil && !batteryScoped) || batteryMotion) }
+    /// The hover colour transition; none while the Battery page's motion is off.
+    private func hoverFade(_ duration: Double) -> Animation? { batteryScoped && !batteryMotion ? nil : .easeOut(duration: duration) }
 
     var body: some View {
         base
-            .scaleEffect(configuration.isPressed && !reduceMotion ? DS3Motion.pressScale : 1)
-            .animation(reduceMotion ? nil : DS3Motion.press, value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed && pressAllowed ? (style.pressScale ?? DS3Motion.pressScale) : 1)
+            .animation(pressAllowed ? (style.pressScale == nil ? DS3Motion.press : CubicBezierCurve.tick.animation(0.15)) : nil,
+                       value: configuration.isPressed)
             .opacity(isEnabled ? 1 : style.disabledOpacity)
     }
 
@@ -55,13 +67,13 @@ private struct DS3ButtonBody: View {
                     .ds3InsetRims(Capsule(), top: style.topRim > 0 ? DS3.rimMid : nil, ring: DS3.lineStrong)
                     .contentShape(Capsule())
                     .onHover { hover = $0 }
-                    .animation(.easeOut(duration: reduceMotion ? 0.12 : 0.14), value: hover)
+                    .animation(hoverFade(reduceMotion ? 0.12 : 0.14), value: hover)
             } else if style.dangerOnHover {
                 // Colour only, 0.12 s under Reduce Motion (`reduce-motion`).
                 let hot = hover
                 secondary(ink: hot ? DS3.hotInk : DS3.ink, ring: hot ? DS3.hot.opacity(0.45) : DS3.lineStrong)
                     .onHover { hover = $0 }
-                    .animation(.easeOut(duration: reduceMotion ? 0.12 : 0.14), value: hover)
+                    .animation(hoverFade(reduceMotion ? 0.12 : 0.14), value: hover)
             } else {
                 secondary(ink: DS3.ink, ring: DS3.lineStrong)
             }
@@ -85,7 +97,7 @@ private struct DS3ButtonBody: View {
                 .background(Capsule().fill(hover ? DS3.chip : Color.clear))
                 .contentShape(Capsule())
                 .onHover { hover = $0 }
-                .animation(.easeOut(duration: 0.12), value: hover)
+                .animation(hoverFade(0.12), value: hover)
         }
     }
 
@@ -180,6 +192,8 @@ struct DS3CircleButtonStyle: ButtonStyle {
     var ring: Color = DS3.line
     var topRim: Color? = nil
     var fill: Color = DS3.chip
+    /// BATTERY-PAGE-DESIGN: same meaning as `DS3ButtonStyle.pressScale`.
+    var pressScale: CGFloat? = nil
 
     func makeBody(configuration: Configuration) -> some View {
         DS3CircleButtonBody(configuration: configuration, style: self)
@@ -191,6 +205,10 @@ private struct DS3CircleButtonBody: View {
     let style: DS3CircleButtonStyle
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.batteryMotion) private var batteryMotion
+    @Environment(\.batteryScoped) private var batteryScoped
+
+    private var pressAllowed: Bool { !reduceMotion && ((style.pressScale == nil && !batteryScoped) || batteryMotion) }
 
     var body: some View {
         configuration.label
@@ -198,8 +216,9 @@ private struct DS3CircleButtonBody: View {
             .background(Circle().fill(style.fill))
             .ds3InsetRims(Circle(), top: style.topRim, ring: style.ring)
             .contentShape(Circle())
-            .scaleEffect(configuration.isPressed && !reduceMotion ? DS3Motion.pressScale : 1)
-            .animation(reduceMotion ? nil : DS3Motion.press, value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed && pressAllowed ? (style.pressScale ?? DS3Motion.pressScale) : 1)
+            .animation(pressAllowed ? (style.pressScale == nil ? DS3Motion.press : CubicBezierCurve.tick.animation(0.15)) : nil,
+                       value: configuration.isPressed)
             .opacity(isEnabled ? 1 : style.disabledOpacity)
     }
 }
@@ -375,7 +394,8 @@ struct DS3RevealLayout: Layout {
 }
 
 /// Opt-in status capsule (MEMORY-PAGE-DESIGN): dot + text that shrinks to the dot alone, as a button or a plain span.
-/// Green, amber and hot take the v34 status colours; `DS3Tag` elsewhere keeps its tones. The text shows when the page
+/// Green, amber and hot take the v34 status colours (dot, tinted surface); their text uses the package's light-theme ink
+/// variants in the light theme (BATTERY-PAGE-DESIGN D25). `DS3Tag` elsewhere keeps its tones. The text shows when the page
 /// asks for it (`form`), on hover, on keyboard focus and with Increase Contrast; the change animates (S3 table).
 struct DS3StatusTag: View {
     enum Form { case expanded, compact }
@@ -386,6 +406,8 @@ struct DS3StatusTag: View {
     var action: (() -> Void)? = nil
     /// False while the page is not visible (`model.isPaused`): a tone change then snaps instead of fading.
     var animated = true
+    /// VoiceOver label when it differs from the visible text (a capsule that also says where it goes); `.help` stays `text`.
+    var a11yLabel: String? = nil
 
     @Environment(\.colorSchemeContrast) private var systemContrast
     @Environment(\.ds3ContrastOverride) private var contrastOverride
@@ -432,7 +454,7 @@ struct DS3StatusTag: View {
         .focused($focused)
         .onHover { hovering = $0 }
         .accessibilityRemoveTraits(interactive ? [] : .isButton)
-        .accessibilityLabel(text)
+        .accessibilityLabel(a11yLabel ?? text)
         .help(text)
     }
 }
@@ -453,6 +475,7 @@ private struct DS3StatusTagBody: View {
     let animated: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @State private var reveal: CGFloat
     @State private var spacing: CGFloat
     @State private var labelOpacity: CGFloat
@@ -486,15 +509,24 @@ private struct DS3StatusTagBody: View {
         }
     }
 
+    /// D25: light-theme text of the tinted tones is the package's ink variant; dark keeps the status fill (hot is #FFA097).
     private var ink: Color {
         switch tone {
-        case .green, .amber, .hot: return colour(tone)
+        case .green: return Color(light: Color(hex: 0x117331), dark: Color(hex: 0x30D158))
+        case .amber: return Color(light: Color(hex: 0x794600), dark: Color(hex: 0xFFD541))
+        case .hot: return Color(light: Color(hex: 0x92111B), dark: Color(hex: 0xFFA097))
         case .accent, .neutral: return tone.ink
         }
     }
 
     private var dot: some View {
         Circle().fill(colour(tone)).frame(width: 7, height: 7)
+            .overlay {
+                // D25: the light green dot gets a thin darker edge so it holds on the pale green surface.
+                if tone == .green && colorScheme == .light && !increased {
+                    Circle().strokeBorder(Color(hex: 0x117331), lineWidth: 0.75)
+                }
+            }
             .animation(animated ? .easeOut(duration: 0.12) : nil, value: tone)
     }
 
@@ -539,9 +571,9 @@ private struct DS3StatusTagBody: View {
             Capsule().fill(Color(light: .white, dark: Color(hex: 0x1A1A1E)))
         } else {
             ZStack {
-                Color.clear.ds3TagSurface(tone, tint: colour(tone))
+                tagSurface(tone)
                 // The previous tone's panel fades out over the new one (the dot and pips change colour the same way).
-                Color.clear.ds3TagSurface(previousTone, tint: colour(previousTone))
+                tagSurface(previousTone)
                     .keyframeAnimator(initialValue: 0.0, trigger: toneChanges) { content, value in
                         content.opacity(value)
                     } keyframes: { _ in
@@ -549,6 +581,25 @@ private struct DS3StatusTagBody: View {
                         CubicKeyframe(0, duration: 0.12)
                     }
             }
+        }
+    }
+
+    /// The tone's capsule surface. D25: the light green surface is a green 12 % to 6 % tint over `DS3.chip` with the
+    /// neutral rims and a 0.6 pt green ring; every other tone and the dark theme use `ds3TagSurface`.
+    @ViewBuilder private func tagSurface(_ t: DS3Tag.Tone) -> some View {
+        if t == .green && colorScheme == .light {
+            let green = colour(.green)
+            Color.clear
+                .background {
+                    ZStack {
+                        Capsule().fill(DS3.chip)
+                        Capsule().fill(LinearGradient(colors: [green.opacity(0.12), green.opacity(0.06)],
+                                                      startPoint: .top, endPoint: .bottom))
+                    }
+                }
+                .ds3InsetRims(Capsule(), top: DS3.rimMid, ring: green.opacity(0.45), ringWidth: 0.6)
+        } else {
+            Color.clear.ds3TagSurface(t, tint: colour(t))
         }
     }
 

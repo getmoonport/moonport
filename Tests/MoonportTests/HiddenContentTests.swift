@@ -49,7 +49,7 @@ private func pageAlone(_ p: Page, _ m: AppModel, _ r: NavigationRouter) -> some 
     case .cpu: CPUPage(model: m, router: r)
     case .memory: MemoryPage(model: m, router: r)
     case .storage: StoragePage(model: m, router: r, breakpoints: breakpoints)
-    case .battery: BatteryPage(model: m, router: r, narrow: breakpoints.narrow)
+    case .battery: BatteryPage(model: m, router: r, width: width)
     case .security: SecurityPage(model: m, router: r, narrow: breakpoints.narrow)
     case .backups: BackupsPage(model: m, router: r, narrow: breakpoints.narrow)
     case .system: SystemPage(model: m, router: r)

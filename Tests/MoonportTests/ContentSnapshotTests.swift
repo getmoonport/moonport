@@ -362,9 +362,9 @@ extension SerialTests {
                     $0.applyFixtureBattery(d, block: block ?? batOKBlock)
                 }
             }
-            let batWorn = battery()                                              // charging, 76 % → amber note
-            let batSerial17 = battery { $0.serial = "SYNQ4213A7Q1MXQWM" }   // 17 chars, the longest seen; synthetic
-            let batNormal = battery { $0.maxCapacityMAh = 4491; $0.currentCapacityMAh = 3683; $0.healthPercent = 88 }
+            lazy var batWorn = battery()                                              // charging, 76 % → amber note
+            lazy var batSerial17 = battery { $0.serial = "SYNQ4213A7Q1MXQWM" }   // 17 chars, the longest seen; synthetic
+            lazy var batNormal = battery { $0.maxCapacityMAh = 4491; $0.currentCapacityMAh = 3683; $0.healthPercent = 88 }
             // BATTERY-HEALTH-UNIFY fix wave 1: Mac raw switch on, one decimal, worn at 79.6 % while Apple's figure says 82 %.
             // An isolated settings instance: this state must not write AppSettings.shared.
             let (batRawDefaults, batRawSuite) = makeIsolatedDefaults()
@@ -374,34 +374,79 @@ extension SerialTests {
             defer { removeIsolatedDefaults(batRawDefaults, batRawSuite); try? FileManager.default.removeItem(at: batRawDir) }
             let batRawSettings = AppSettings(defaults: batRawDefaults)
             batRawSettings.batteryShowsRawMac = true
-            let batRaw = AppModel(dataDirectory: batRawDir, settings: batRawSettings)
-            batRaw.applyVisualFixture()
-            batRaw.report.battery?.maxCapacity = 82
-            batRaw.report.battery?.condition = "Normal"
-            batRaw.applyFixtureBattery({
-                var d = VisualFixture.batteryDetail
-                d.maxCapacityMAh = 4061   // 4061 / 5103 = 79.58 → shown 79.6 %, worn
-                d.currentCapacityMAh = 3683
-                return d
-            }(), block: batOKBlock)
-            let batOnBattery = battery {
+            lazy var batRaw: AppModel = {
+                let m = AppModel(dataDirectory: batRawDir, settings: batRawSettings)
+                m.applyVisualFixture()
+                m.report.battery?.maxCapacity = 82
+                m.report.battery?.condition = "Normal"
+                m.applyFixtureBattery({
+                    var d = VisualFixture.batteryDetail
+                    d.maxCapacityMAh = 4061   // 4061 / 5103 = 79.58 → shown 79.6 %, worn
+                    d.currentCapacityMAh = 3683
+                    return d
+                }(), block: batOKBlock)
+                return m
+            }()
+            lazy var batOnBattery = battery {
                 $0.externalConnected = false; $0.isCharging = false; $0.adapter = nil; $0.charger = nil
                 $0.percent = 64; $0.amperageMA = -604; $0.powerW = -7.9; $0.timeToFullMin = nil; $0.timeToEmptyMin = 380
             }
-            let batService = battery({ $0.maxCapacityMAh = 3623; $0.currentCapacityMAh = 2319; $0.healthPercent = 71
+            lazy var batService = battery({ $0.maxCapacityMAh = 3623; $0.currentCapacityMAh = 2319; $0.healthPercent = 71
                                        $0.cycleCount = 1012; $0.externalConnected = false; $0.isCharging = false
                                        $0.adapter = nil; $0.charger = nil; $0.percent = 64; $0.amperageMA = -604
                                        $0.powerW = -7.9; $0.timeToFullMin = nil; $0.timeToEmptyMin = 230
                                        $0.lifetime?.totalOperatingTimeH = 11920 },
                                      condition: "Service Recommended")
-            let batReading = fixtureHome { $0.applyFixtureBattery(nil, block: BlockState(.battery, createdAt: homeRef)) }
-            let batFailedSaved = battery(block: batFailedBlock)
-            let batFailedEmpty = fixtureHome { $0.applyFixtureBattery(nil, block: {
+            lazy var batReading = fixtureHome { $0.applyFixtureBattery(nil, block: BlockState(.battery, createdAt: homeRef)) }
+            lazy var batFailedSaved = battery(block: batFailedBlock)
+            lazy var batFailedEmpty = fixtureHome { $0.applyFixtureBattery(nil, block: {
                 var s = BlockState(.battery, createdAt: homeRef.addingTimeInterval(-6))
                 s.begin(at: homeRef.addingTimeInterval(-5), showsLoading: true)
                 s.fail(.noReading)
                 return s
             }()) }
+            // BATTERY-PAGE-DESIGN: the added states. Each starts from the charging + worn fixture and changes what its name says.
+            lazy var batAboveDesign = battery { $0.maxCapacityMAh = 5300; $0.currentCapacityMAh = 4346; $0.cycleCount = 9; $0.healthPercent = 100 }
+            @MainActor func onBatteryAt(_ percent: Int, _ mAh: Int, _ minutes: Int) -> AppModel {
+                battery {
+                    $0.externalConnected = false; $0.isCharging = false; $0.adapter = nil; $0.charger = nil
+                    $0.percent = percent; $0.currentCapacityMAh = mAh; $0.amperageMA = -604; $0.powerW = -7.9
+                    $0.timeToFullMin = nil; $0.timeToEmptyMin = minutes
+                }
+            }
+            lazy var batLow = onBatteryAt(20, 775, 77)
+            lazy var batCritical = onBatteryAt(10, 387, 38)
+            lazy var batMinimal = onBatteryAt(1, 35, 3)
+            lazy var batPlugged = battery { $0.isCharging = false; $0.amperageMA = 0; $0.powerW = 0; $0.timeToFullMin = nil }
+            lazy var batFull = battery {
+                $0.isCharging = false; $0.fullyCharged = true; $0.percent = 100; $0.currentCapacityMAh = 3874
+                $0.amperageMA = 0; $0.powerW = 0
+            }
+            lazy var batAdapterWide = battery {
+                $0.adapter = BatteryAdapterInfo(
+                    watts: 140, voltageMV: 28000, currentMA: 5000, name: "High-Power USB-C Multiport Power Adapter",
+                    manufacturer: "Apple", adapterDescription: nil, isWireless: false,
+                    pdProfiles: [PDProfile(index: 0, maxVoltageMV: 5000, maxCurrentMA: 3000),
+                                 PDProfile(index: 1, maxVoltageMV: 9000, maxCurrentMA: 3000),
+                                 PDProfile(index: 2, maxVoltageMV: 15000, maxCurrentMA: 3000),
+                                 PDProfile(index: 3, maxVoltageMV: 20000, maxCurrentMA: 5000),
+                                 PDProfile(index: 4, maxVoltageMV: 28000, maxCurrentMA: 5000)],
+                    selectedProfileIndex: 4)
+            }
+            lazy var batAdapterUnknown = battery { $0.adapter = nil }
+            lazy var batPartial: AppModel = {
+            let m = battery({
+                $0.percent = nil; $0.powerW = nil; $0.amperageMA = nil; $0.temperatureC = nil; $0.maxCapacityMAh = nil
+                $0.currentCapacityMAh = nil; $0.healthPercent = nil; $0.lowPowerMode = nil; $0.cellVoltagesMV = []
+                $0.lifetime = nil; $0.serial = nil; $0.manufacturerCode = nil; $0.mfgYear = nil; $0.mfgWeek = nil; $0.mfgCode = nil
+                $0.externalConnected = false; $0.isCharging = false; $0.adapter = nil; $0.charger = nil
+                $0.timeToFullMin = nil; $0.timeToEmptyMin = nil; $0.voltageMV = 13_270
+            }, condition: "")
+            m.battery?.maxCapacity = nil   // Home's live figure: no macOS «Maximum Capacity» either
+            m.history.applyFixture(HistoryState(last_run: nil, mac_history: [], unreadable_backup: nil))
+            return m
+            }()
+            lazy var batLpmOn = battery { $0.lowPowerMode = true }
             // REDESIGN-SECURITY: Security page states. Fixture = FV/GK/SIP on, firewall off, no updates (checked 5 min ago), one Xcode crash.
             let secHome = FileManager.default.homeDirectoryForCurrentUser.path
             @MainActor func security(_ tweak: (AppModel) -> Void = { _ in }) -> AppModel { fixtureHome(tweak) }
@@ -878,51 +923,65 @@ extension SerialTests {
                         StorageSmartCard(model: stInstallable, breakpoints: PageBreakpoints(width: 980))
                     }
                 }
-                run.snap("content-battery-worn", mode, width: 1094) {
-                    VStack(spacing: 16) { BatteryNowCard(model: batWorn, narrow: false); BatteryHealthCard(model: batWorn, narrow: false); BatteryChargingCard(model: batWorn) }
-                }
-                run.snap("content-battery-rest", mode, width: 1094) {
-                    VStack(spacing: 16) { BatteryLifetimeCard(model: batWorn); BatteryPassportCard(model: batWorn); BatteryPassportCard(model: batWorn, initiallyShown: true, initiallyCopied: true); BatteryHistoryCard(model: batWorn, router: NavigationRouter()) }
-                }
-                run.snap("content-battery-passport-min", mode, width: 884) {
-                    VStack(spacing: 16) {
-                        BatteryPassportCard(model: batSerial17)
-                        BatteryPassportCard(model: batSerial17, initiallyShown: true, initiallyCopied: true)
+                // BATTERY-PAGE-DESIGN: bar + the three cards at the card width; the window is 56 pt wider.
+                @MainActor func batPage(_ m: AppModel, _ w: CGFloat, open: Bool = false, inspect: Int? = nil,
+                                        shown: Bool = false, copied: Bool = false) -> some View {
+                    let lw = LiveWindowWidth(w + 56)
+                    return VStack(spacing: 16) {
+                        BatteryPageBar(model: m, onBack: {}, onStatus: {})
+                        BatteryNowCard(model: m, width: lw)
+                        BatteryCapacityCard(model: m, width: lw)
+                        BatteryUseCard(model: m, router: NavigationRouter(), width: lw, initiallyOpen: open,
+                                       inspectionOverride: inspect, serialInitiallyShown: shown, serialInitiallyCopied: copied)
                     }
+                }
+                for w in [844, 944, 1094, 1224] as [CGFloat] {
+                    run.snap("content-battery-page-\(Int(w))", mode, width: w) { batPage(batWorn, w) }
+                }
+                run.snap("content-battery-details", mode, width: 1094) { batPage(batWorn, 1094, open: true) }
+                run.snap("content-battery-normal", mode, width: 1094) { batPage(batNormal, 1094) }
+                run.snap("content-battery-raw", mode, width: 1094) { batPage(batRaw, 1094) }
+                run.snap("content-battery-above-design", mode, width: 1094) { batPage(batAboveDesign, 1094) }
+                run.snap("content-battery-on-battery", mode, width: 1094) { batPage(batOnBattery, 1094) }
+                run.snap("content-battery-low", mode, width: 1094) { batPage(batLow, 1094) }
+                run.snap("content-battery-critical", mode, width: 1094) { batPage(batCritical, 1094) }
+                run.snap("content-battery-minimal", mode, width: 1094) { batPage(batMinimal, 1094) }
+                run.snap("content-battery-service", mode, width: 1094) { batPage(batService, 1094, open: true) }
+                run.snap("content-battery-plugged", mode, width: 1094) { batPage(batPlugged, 1094) }
+                run.snap("content-battery-full", mode, width: 1094) { batPage(batFull, 1094) }
+                run.snap("content-battery-adapter-wide", mode, width: 844) { batPage(batAdapterWide, 844) }
+                run.snap("content-battery-adapter-unknown", mode, width: 1094) { batPage(batAdapterUnknown, 1094, open: true) }
+                run.snap("content-battery-partial", mode, width: 1094) { batPage(batPartial, 1094) }
+                run.snap("content-battery-reading", mode, width: 1094) { batPage(batReading, 1094) }
+                run.snap("content-battery-failed-saved", mode, width: 1094) { batPage(batFailedSaved, 1094) }
+                run.snap("content-battery-failed-empty", mode, width: 1094) { batPage(batFailedEmpty, 1094) }
+                run.snap("content-battery-lpm-on", mode, width: 1094) { batPage(batLpmOn, 1094) }
+                run.snap("content-battery-inspect", mode, width: 1094) { batPage(batWorn, 1094, inspect: 1) }
+                // Lower-half point (the tooltip sits above it): the marker must stay on the curve.
+                run.snap("content-battery-inspect-low", mode, width: 1094) { batPage(batWorn, 1094, inspect: 2) }
+                run.snap("content-battery-serial", mode, width: 1094) { batPage(batSerial17, 1094, open: true, shown: true, copied: true) }
+                run.snap("content-battery-contrast", mode, width: 1094) {
+                    VStack(spacing: 24) { batPage(batWorn, 1094); batPage(batService, 1094) }
+                        .environment(\.ds3ContrastOverride, .increased)
+                }
+                // Technical details open: the Show/Hide and Copy outlines are visible.
+                run.snap("content-battery-contrast-details", mode, width: 1094) {
+                    batPage(batSerial17, 1094, open: true, shown: true, copied: false)
+                        .environment(\.ds3ContrastOverride, .increased)
                 }
                 do {
                     L10nStore.shared.language = .ru
                     defer { L10nStore.shared.language = .en }
-                    run.snap("content-battery-passport-min-ru", mode, width: 884) {
-                        VStack(spacing: 16) {
-                            BatteryPassportCard(model: batSerial17)
-                            BatteryPassportCard(model: batSerial17, initiallyShown: true, initiallyCopied: true)
-                        }
-                    }
-                }
-                run.snap("content-battery-normal", mode, width: 1094) {
-                    BatteryHealthCard(model: batNormal, narrow: false)
-                }
-                run.snap("content-battery-raw", mode, width: 1094) {
-                    BatteryHealthCard(model: batRaw, narrow: false)
-                }
-                run.snap("content-battery-on-battery", mode, width: 1094) {
-                    VStack(spacing: 16) { BatteryNowCard(model: batOnBattery, narrow: false); BatteryChargingCard(model: batOnBattery) }
-                }
-                run.snap("content-battery-service", mode, width: 1094) {
-                    VStack(spacing: 16) { BatteryNowCard(model: batService, narrow: false); BatteryHealthCard(model: batService, narrow: false) }
-                }
-                run.snap("content-battery-reading", mode, width: 1094) {
-                    VStack(spacing: 16) { BatteryNowCard(model: batReading, narrow: false); BatteryHealthCard(model: batReading, narrow: false) }
-                }
-                run.snap("content-battery-failed", mode, width: 1094) {
-                    VStack(spacing: 16) { BatteryNowCard(model: batFailedSaved, narrow: false); BatteryHealthCard(model: batFailedSaved, narrow: false); BatteryNowCard(model: batFailedEmpty, narrow: false) }
-                }
-                run.snap("content-battery-narrow", mode, width: 904) {
-                    VStack(spacing: 16) { BatteryNowCard(model: batWorn, narrow: true); BatteryHealthCard(model: batWorn, narrow: true); BatteryNowCard(model: batFailedSaved, narrow: true) }
+                    run.snap("content-battery-ru-844", mode, width: 844) { batPage(batWorn, 844, open: true) }
                 }
                 run.snap("content-battery-bars", mode, width: 1150) {
-                    VStack(spacing: 12) { BatteryPageBar(model: batWorn) {}; BatteryPageBar(model: batNormal) {}; BatteryPageBar(model: batService) {}; BatteryPageBar(model: batReading) {}; BatteryPageBar(model: batFailedSaved) {} }
+                    VStack(spacing: 12) {
+                        BatteryPageBar(model: batWorn, onBack: {}, onStatus: {})
+                        BatteryPageBar(model: batService, onBack: {}, onStatus: {}, conditionHidden: true)
+                        BatteryPageBar(model: batPartial, onBack: {})
+                        BatteryPageBar(model: batReading, onBack: {})
+                        BatteryPageBar(model: batFailedSaved, onBack: {})
+                    }
                 }
                 run.snap("content-security-firewall-off", mode, width: 1094) {
                     VStack(spacing: 16) { SecurityProtectionCard(model: secFirewallOff, narrow: false); SecurityUpdatesCard(model: secFirewallOff); SecurityCrashesCard(model: secFirewallOff) }

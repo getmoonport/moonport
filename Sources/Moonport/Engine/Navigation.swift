@@ -20,7 +20,7 @@ enum Page: String, CaseIterable, Hashable, Sendable {
         case .cpu: return [.cpu, .procs]
         case .memory: return [.usage, .comp, .procs]
         case .storage: return [.disk, .folders, .smart]
-        case .battery: return [.batnow, .bathero, .batchg, .batlife, .batid, .bathist]
+        case .battery: return [.batnow, .bathero, .bathist]
         case .security: return [.protect, .updates, .crashes]
         case .backups: return [.tm, .claude]
         case .system: return [.sleep, .auto, .brew, .energy]
@@ -32,7 +32,7 @@ enum Page: String, CaseIterable, Hashable, Sendable {
 /// Handoff `focus` card ids. `procs` is on both the CPU and the Memory page.
 enum CardID: String, CaseIterable, Hashable, Sendable {
     case cpu, procs, usage, comp, disk, folders, smart, protect, updates, crashes, tm, claude
-    case sleep, auto, brew, energy, batnow, bathero, batchg, batlife, batid, bathist, hist
+    case sleep, auto, brew, energy, batnow, bathero, bathist, hist
 }
 
 /// Storage › Folders segmented control (05-storage «Home | System»).

@@ -407,7 +407,7 @@ struct MacContentView: View {
                     .transition(.identity)
                     .zIndex(1)
             } else if router.destination.page == .battery {
-                BatteryPage(model: model, router: router, narrow: breakpoints.narrow)
+                BatteryPage(model: model, router: router, width: width)
                     .id(router.destination.page)
                     .transition(.identity)
                     .zIndex(1)

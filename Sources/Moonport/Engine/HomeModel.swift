@@ -181,7 +181,7 @@ extension Page {
         case .cpu: return .cpu
         case .memory: return .usage
         case .storage: return .disk
-        case .battery: return .bathero
+        case .battery: return .batnow
         case .security: return .protect
         case .backups: return .tm
         case .system: return .sleep
@@ -768,7 +768,7 @@ extension HomeModel {
 
         // Battery
         if input.hasBattery {
-            let battDest = Destination(.battery, focus: .bathero)
+            let battDest = Destination(.battery, focus: .batnow)
             if let b = BatteryInfo.merged(live: input.battery, report: input.report.battery),
                let shown = BatteryHealth.macShownPercent(apple: b.maxCapacity, raw: input.batteryRawPercent, prefersRaw: input.batteryPrefersRaw) {
                 let svc = task(.batteryCondition), worn = task(.batteryCapacity)

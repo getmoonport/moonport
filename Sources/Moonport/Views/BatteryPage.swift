@@ -1,5 +1,8 @@
 // Views/BatteryPage.swift
-// REDESIGN-BATTERY: the Battery section page (handoff 06-battery) on the shared §8 blocks; replaces the battery popover. All texts and states come from the pure BatteryPageModel; this file only draws them and runs the 3 s read loop.
+// REDESIGN-BATTERY / BATTERY-PAGE-DESIGN: the Battery section page: page bar (Back, icon, title, sub line, macOS
+// condition capsule) over three cards: Now (BatteryNowCard), Capacity and health (BatteryCapacityCard) and Battery in
+// use (BatteryUseCard). All texts and states come from the pure `BatteryPageModel`; this file places the cards, runs the
+// 3 s read loop and holds the capsule's scroll-to-condition state.
 
 import SwiftUI
 
@@ -7,41 +10,47 @@ import SwiftUI
 struct BatteryPage: View {
     let model: AppModel
     let router: NavigationRouter
-    let narrow: Bool
+    let width: LiveWindowWidth
+
+    /// Named coordinate space of the page root: the condition label's and the bar's frames are compared in it.
+    nonisolated static let space = "battery-page"
 
     @State private var pulse: CardID? = nil
+    @State private var barBottom: CGFloat = 0
+    @State private var conditionHidden = false
+    @State private var conditionFocusRequest = 0
+    /// R16: the Use card's latched controller-current row is showing; keeps the card mounted when nothing else is left.
+    @State private var useRowLatched = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var animated: Bool { !reduceMotion && !DS3Motion.isFrozen && !model.isPaused }
 
-    /// Reads no live model field (only `router.navigationSerial` / `destination`): the bar and the cards do the
-    /// reading (same rule as `MemoryPage`).
+    /// Builds the page model once per input change and passes it to the bar and the three cards.
     var body: some View {
+        let m = BatteryPageModel.make(batteryPageInput(model))
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    BatteryNowCard(model: model, narrow: narrow)
+                    BatteryNowCard(model: model, width: width, page: m)
                         .id(CardID.batnow)
                         .sectionFocusPulse(pulse == .batnow)
                         .ds3Appear(delay: 0.08)
-                    BatteryHealthCard(model: model, narrow: narrow)
-                        .id(CardID.bathero)
-                        .sectionFocusPulse(pulse == .bathero)
-                        .ds3Appear(delay: 0.14)
-                    BatteryChargingCard(model: model)
-                        .id(CardID.batchg)
-                        .sectionFocusPulse(pulse == .batchg)
-                        .ds3Appear(delay: 0.20)
-                    BatteryLifetimeCard(model: model)
-                        .id(CardID.batlife)
-                        .sectionFocusPulse(pulse == .batlife)
-                        .ds3Appear(delay: 0.26)
-                    BatteryPassportCard(model: model)
-                        .id(CardID.batid)
-                        .sectionFocusPulse(pulse == .batid)
-                        .ds3Appear(delay: 0.32)
-                    BatteryHistoryCard(model: model, router: router)
-                        .id(CardID.bathist)
-                        .sectionFocusPulse(pulse == .bathist)
-                        .ds3Appear(delay: 0.38)
+                    // The lower cards are wrapped only when they render: no empty wrapper takes part in layout.
+                    if m.capacity != nil {
+                        BatteryCapacityCard(model: model, width: width, barBottom: barBottom,
+                                            onConditionHidden: { conditionHidden = $0 },
+                                            conditionFocusRequest: conditionFocusRequest, page: m)
+                            .id(CardID.bathero)
+                            .sectionFocusPulse(pulse == .bathero)
+                            .ds3Appear(delay: 0.14)
+                    }
+                    if m.history != nil || m.details != nil || useRowLatched {
+                        BatteryUseCard(model: model, router: router, width: width, page: m,
+                                       onLatchChange: { useRowLatched = $0 })
+                            .id(CardID.bathist)
+                            .sectionFocusPulse(pulse == .bathist)
+                            .ds3Appear(delay: 0.20)
+                    }
                 }
                 .padding(.horizontal, 28)
                 .padding(.bottom, 36)
@@ -49,7 +58,20 @@ struct BatteryPage: View {
             }
             .contentMargins(.top, 16, for: .scrollContent)
             .ds3KeepFocusScroll(pulse, top: .batnow, proxy: proxy, router: router)
-            .safeAreaInset(edge: .top, spacing: 0) { BatteryPageBar(model: model, onBack: { _ = router.back() }) }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                BatteryPageBar(model: model, onBack: { _ = router.back() },
+                               onStatus: {
+                                   withAnimation(animated ? .smooth(duration: 0.4) : nil) {
+                                       proxy.scrollTo(BatteryCapacityCard.conditionAnchor, anchor: .top)
+                                   }
+                                   conditionFocusRequest += 1
+                               },
+                               conditionHidden: conditionHidden, page: m)
+                    .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named(Self.space)).maxY }) {
+                        barBottom = $0
+                    }
+            }
+            .coordinateSpace(.named(Self.space))
             .task(id: router.navigationSerial) {
                 // Deep link: scroll the focused card under the bar (Now is already on top) and pulse it.
                 let d = router.destination
@@ -65,78 +87,16 @@ struct BatteryPage: View {
     }
 }
 
-// MARK: - Input and mapping helpers
+// MARK: - Input
 
+/// Internal: the snapshot states build the cards from fixture models through the same input.
 @MainActor
-private func batteryPageInput(_ model: AppModel) -> BatteryPageModel.Input {
+func batteryPageInput(_ model: AppModel) -> BatteryPageModel.Input {
     // Same input as Home (BATTERY-HEALTH-UNIFY): the report the assessment came from, then the live sample.
     let merged = BatteryInfo.merged(live: model.battery, report: model.homeReport.battery)
     return .init(detail: model.batteryDetail, condition: merged?.condition, block: model.batteryBlock.phase,
                  history: model.history.state.mac_history, capacityPercent: merged?.maxCapacity,
                  prefersRaw: model.settings.batteryShowsRawMac)
-}
-
-private func panelTone(_ t: BatteryTone) -> (Color, Color) {
-    switch t {
-    case .green: return (DS3.green, DS3.greenInk)
-    case .amber: return (DS3.amber, DS3.amberInk)
-    case .hot: return (DS3.hot, DS3.hotInk)
-    case .neutral: return (DS3.muted, DS3.inkSoft)
-    case .accent: return (DS3.accent, DS3.accentInk)
-    }
-}
-
-private func valueInk(_ t: BatteryTone?) -> Color {
-    switch t {
-    case nil: return DS3.ink
-    case .neutral?: return DS3.muted
-    case .green?: return DS3.greenInk
-    case .amber?: return DS3.amberInk
-    case .hot?: return DS3.hotInk
-    case .accent?: return DS3.accentInk
-    }
-}
-
-private func dotColor(_ t: BatteryTone?) -> Color? {
-    switch t {
-    case .green?: return DS3.green
-    case .amber?: return DS3.amber
-    case .hot?: return DS3.hot
-    case .accent?: return DS3.accent
-    default: return nil
-    }
-}
-
-private func noteTone(_ t: BatteryTone) -> Color {
-    switch t {
-    case .amber: return DS3.amber
-    case .hot: return DS3.hot
-    case .green: return DS3.green
-    case .neutral: return DS3.muted
-    case .accent: return DS3.accent
-    }
-}
-
-private func tagTone(_ k: BatteryTagKind) -> DS3Tag.Tone {
-    switch k {
-    case .healthy: return .green
-    case .worn: return .amber
-    case .service: return .hot
-    case .reading: return .neutral
-    case .failed: return .hot
-    }
-}
-
-@MainActor
-private func tile(_ t: BatteryTileModel) -> some View {
-    SectionTile(label: t.label, value: t.value, note: t.note, noteInk: DS3.muted,
-                dot: dotColor(t.dot), valueInk: valueInk(t.valueTone))
-}
-
-@MainActor
-private func hero(_ h: BatteryHeroModel) -> some View {
-    SectionHero(label: h.label, value: h.value, fraction: h.fraction, note: h.note,
-                tone: panelTone(h.tone).0, toneInk: panelTone(h.tone).1, dimmed: h.dimmed)
 }
 
 // MARK: - Page bar
@@ -146,209 +106,22 @@ private func hero(_ h: BatteryHeroModel) -> some View {
 struct BatteryPageBar: View {
     let model: AppModel
     let onBack: () -> Void
+    /// Activating the capsule scrolls to the condition label; nil for the visual fixture.
+    var onStatus: (() -> Void)? = nil
+    /// Less than half of the condition label shows below the bar: the capsule expands to its text.
+    var conditionHidden = false
+    /// The page passes its once-built model; nil (fixtures) builds it here.
+    var page: BatteryPageModel? = nil
 
     var body: some View {
-        let m = BatteryPageModel.make(batteryPageInput(model))
-        SectionPageBar(symbol: m.symbol, title: Page.battery.title, sub: m.sub, subIsFailure: m.subIsFailure,
-                       onBack: onBack) {
-            DS3Tag(tone: tagTone(m.tag), text: m.tagText).help(m.tagText)
+        let m = page ?? BatteryPageModel.make(batteryPageInput(model))
+        SectionPageBar(symbol: m.symbol, title: Page.battery.title, sub: m.sub, subIsFailure: false, onBack: onBack) {
+            DS3StatusTag(tone: m.status.tone.tagTone, text: m.status.text, form: conditionHidden ? .expanded : .compact,
+                         action: m.status.navigates ? onStatus : nil, animated: !model.isPaused,
+                         a11yLabel: m.status.a11yLabel)
+                .accessibilityIdentifier("battery-status")
         } trailing: {
             EmptyView()
         }
-    }
-}
-
-// MARK: - Now card
-
-@MainActor
-struct BatteryNowCard: View {
-    let model: AppModel
-    let narrow: Bool
-
-    var body: some View {
-        let m = BatteryPageModel.make(batteryPageInput(model))
-        DS3Card(title: L.batterySectionNow, caption: m.nowCaption) {
-            if m.showsWait {
-                SectionWait(text: L.batteryLoadingText)
-            } else if let note = m.failureNote {
-                VStack(alignment: .leading, spacing: 16) {
-                    SectionNote(tone: DS3.hot, text: note)
-                    EqualColumnsLayout(columns: narrow ? 2 : m.nowColumns, spacing: 8) {
-                        ForEach(m.nowTiles.indices, id: \.self) { tile(m.nowTiles[$0]) }
-                    }
-                }
-            } else if let h = m.nowHero {
-                HeroSplitLayout {
-                    hero(h)
-                    EqualColumnsLayout(columns: 2, spacing: 8, fillsHeight: true) {
-                        ForEach(m.nowTiles.indices, id: \.self) { tile(m.nowTiles[$0]) }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Capacity and health
-
-@MainActor
-struct BatteryHealthCard: View {
-    let model: AppModel
-    let narrow: Bool
-
-    var body: some View {
-        let m = BatteryPageModel.make(batteryPageInput(model))
-        if m.showsDetailCards {
-            DS3Card(title: L.batterySectionCapacity) {
-                VStack(alignment: .leading, spacing: 16) {
-                    HeroSplitLayout {
-                        hero(m.healthHero)
-                        EqualColumnsLayout(columns: narrow ? 2 : 3, spacing: 8, fillsHeight: true) {
-                            ForEach(m.healthTiles.indices, id: \.self) { tile(m.healthTiles[$0]) }
-                        }
-                    }
-                    if let n = m.healthNote {
-                        SectionNote(tone: noteTone(n.tone), text: n.text,
-                                    button: (L.batBatterySettings, L.batBatterySettingsA11y, false,
-                                             { AdviceActionRunner.openPane(AdvicePanes.battery) }),
-                                    buttonIdentifier: "battery-settings")
-                    }
-                }
-            }
-        } else {
-            EmptyView()
-        }
-    }
-}
-
-// MARK: - Charging
-
-@MainActor
-struct BatteryChargingCard: View {
-    let model: AppModel
-
-    var body: some View {
-        let m = BatteryPageModel.make(batteryPageInput(model))
-        if m.showsDetailCards && m.showsCharging {
-            DS3Card(title: L.batterySectionCharging, caption: L.batChargingCaption) {
-                EqualColumnsLayout(columns: 3, spacing: 8) {
-                    ForEach(m.chargingTiles.indices, id: \.self) { tile(m.chargingTiles[$0]) }
-                }
-            }
-        } else {
-            EmptyView()
-        }
-    }
-}
-
-// MARK: - Lifetime
-
-@MainActor
-struct BatteryLifetimeCard: View {
-    let model: AppModel
-
-    var body: some View {
-        let m = BatteryPageModel.make(batteryPageInput(model))
-        if m.showsDetailCards && !m.lifetimeTiles.isEmpty {
-            DS3Card(title: L.batterySectionLifetime, caption: L.batLifetimeCaption) {
-                EqualColumnsLayout(columns: 3, spacing: 8) {
-                    ForEach(m.lifetimeTiles.indices, id: \.self) { tile(m.lifetimeTiles[$0]) }
-                }
-            }
-        } else {
-            EmptyView()
-        }
-    }
-}
-
-// MARK: - Passport
-
-@MainActor
-struct BatteryPassportCard: View {
-    let model: AppModel
-    /// SERIAL-MASK-LAST4: the serial tile is masked until Show; resets when the card leaves the screen.
-    @State private var serialShown: Bool
-    private let initiallyCopied: Bool
-
-    /// `initiallyShown` and `initiallyCopied` exist for the harness render; the page always passes neither.
-    init(model: AppModel, initiallyShown: Bool = false, initiallyCopied: Bool = false) {
-        self.model = model
-        _serialShown = State(initialValue: initiallyShown)
-        self.initiallyCopied = initiallyCopied
-    }
-
-    var body: some View {
-        let m = BatteryPageModel.make(batteryPageInput(model))
-        if m.showsDetailCards && !m.passportTiles.isEmpty {
-            DS3Card(title: L.batteryDetailPassportSection) {
-                EqualColumnsLayout(columns: 3, spacing: 8) {
-                    ForEach(m.passportTiles.indices, id: \.self) { i in
-                        let t = m.passportTiles[i]
-                        if let full = t.fullValue {
-                            SectionTile(label: t.label, value: serialShown ? full : t.value, noteInk: DS3.muted,
-                                        labelAccessory: AnyView(IdentifierRevealControls(
-                                            label: t.label, fullValue: full, shown: serialShown,
-                                            initiallyCopied: initiallyCopied) { serialShown.toggle() }))
-                        } else {
-                            tile(t)
-                        }
-                    }
-                }
-            }
-        } else {
-            EmptyView()
-        }
-    }
-}
-
-// MARK: - Capacity history
-
-@MainActor
-struct BatteryHistoryCard: View {
-    let model: AppModel
-    let router: NavigationRouter
-
-    var body: some View {
-        let m = BatteryPageModel.make(batteryPageInput(model))
-        if m.showsDetailCards && !m.historyRows.isEmpty {
-            DS3Card(title: L.batHistoryTitle, caption: m.historyCaption) {
-                VStack(alignment: .leading, spacing: 8) {
-                    list(m.historyRows)
-                    foot
-                }
-            }
-        } else {
-            EmptyView()
-        }
-    }
-
-    private func list(_ rows: [BatteryHistoryRow]) -> some View {
-        VStack(spacing: 4) {
-            ForEach(rows, id: \.id) { r in
-                HStack(spacing: 10) {
-                    Text(r.label).font(.system(size: 14)).foregroundStyle(DS3.ink).lineLimit(1)
-                    Spacer(minLength: 8)
-                    Text(r.value)
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                        .monospacedDigit().foregroundStyle(DS3.ink).lineLimit(1)
-                        .frame(minWidth: 64, alignment: .trailing)
-                }
-                .padding(.horizontal, 14)
-                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-                .accessibilityElement(children: .combine)
-            }
-        }
-        .padding(6)
-        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(DS3.row))
-    }
-
-    private var foot: some View {
-        Button(L.batHistoryFoot) {
-            router.navigate(to: Destination(.history, focus: .hist, historyMetric: .battery))
-        }
-        .buttonStyle(DS3ButtonStyle(kind: .text, height: 30, hPad: 11, fontSize: 12.5))
-        .accessibilityLabel(L.batHistoryFootA11y)
-        .accessibilityIdentifier("battery-history-link")
-        .padding(.leading, 6)
     }
 }

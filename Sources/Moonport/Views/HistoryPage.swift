@@ -465,11 +465,27 @@ private struct HistoryChart: View {
         let metric: HistoryMetric
         let initialHover: Int?
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        /// Tooltip strings, formatted only when the points or the metric change (not on every body evaluation).
+        @State private var cache = TextCache()
 
         var body: some View {
+            let texts = cache.texts(points: points, metric: metric, language: L10nStore.shared.language)
             GeometryReader { geo in
-                HistoryHoverLayer(frame: frame(geo), points: points, metric: metric,
-                                  reduceMotion: reduceMotion, initialHover: initialHover)
+                HistoryHoverLayer(frame: frame(geo), texts: texts,
+                                  reduceMotion: reduceMotion, pinnedIndex: initialHover)
+            }
+        }
+
+        @MainActor private final class TextCache {
+            private var key: (points: [HistoryChartPoint], metric: HistoryMetric, language: AppLanguage)?
+            private var value: [HistoryHoverText] = []
+
+            func texts(points: [HistoryChartPoint], metric: HistoryMetric, language: AppLanguage) -> [HistoryHoverText] {
+                if let k = key, k.points == points, k.metric == metric, k.language == language { return value }
+                value = points.map { HistoryHoverText(date: HistoryPageModel.tooltipDate($0.date, calendar: .current),
+                                                      value: HistoryPageModel.tooltipValue($0.value, metric: metric)) }
+                key = (points, metric, language)
+                return value
             }
         }
 
