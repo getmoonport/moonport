@@ -34,6 +34,25 @@ private func memInput(mem: MemSnapshot? = memSnap(),
 
 extension SerialTests {
     @MainActor struct MemoryPageModelTests {
+        /// C3 item 17: the page bar and the card read the header only; `make` carries the same texts.
+        @Test func headerMatchesTheFullModel() {
+            let failed = BlockPhase.failed(.timedOut, lastGoodAt: t0)
+            let inputs: [MemoryPageModel.Input] = [memInput(), memInput(pressure: nil),
+                                                   memInput(mem: nil, block: .loading(since: t0)), memInput(block: failed)]
+            for input in inputs {
+                let h = MemoryPageModel.header(input)
+                let m = MemoryPageModel.make(input)
+                #expect(h.phase == m.phase)
+                #expect(h.tag == m.tag)
+                #expect(h.tagText == m.tagText)
+                #expect(h.sub == m.sub)
+                #expect(h.subIsFailure == m.subIsFailure)
+                #expect(h.usageCaption == m.usageCaption)
+                #expect(h.compCaption == m.compCaption)
+                #expect(h.failureNote == m.failureNote)
+            }
+        }
+
         @Test func pressureTone() {
             #expect(MemoryLoad.pressureTone(.normal) == .low)
             #expect(MemoryLoad.pressureTone(.warn) == .medium)
@@ -100,6 +119,38 @@ extension SerialTests {
             }
         }
 
+        /// C1 items 1 + 7: synthetic samples that used to trap (unchecked sums, `Int(Double)` out of range) now give the
+        /// `.invalid(.overflow)` projection and dashes, and the bar's phase follows the projection.
+        @Test func overflowingSamplesDoNotTrap() {
+            withLanguage(.en) {
+                let huge = Int64.max
+                let overflowing = MemSnapshot(total: 16 * GiB, pageSize: 16384, free: huge, active: huge, inactive: huge,
+                                              speculative: huge, wired: huge, compressor: huge, purgeable: huge,
+                                              fileBacked: huge)
+                let p = MemoryOverviewProjection.make(mem: overflowing, swap: nil, pressure: .normal,
+                                                      installedBytes: 16 * GiB, block: .ok(at: t0))
+                #expect(p.readings?.partition == .invalid(.overflow))
+                let m = MemoryPageModel.make(memInput(mem: overflowing, swap: SwapInfo(total: 1, used: huge, free: 0)))
+                #expect(m.tag == .low)
+                #expect(m.heroValue == "—" && m.heroNote == "of 16 GB · —")
+                #expect(m.tiles[2].note?.contains("—") == true)
+                // total 1 with 2^62 used: the percent is out of Int range.
+                let tiny = MemSnapshot(total: 1, pageSize: 16384, free: 0, active: 1 << 62, inactive: 0, speculative: 0,
+                                       wired: 0, compressor: 0, purgeable: 0, fileBacked: 0)
+                let t = MemoryPageModel.make(memInput(mem: tiny))
+                #expect(t.heroNote.hasSuffix("—") && t.segments[0].share == "—")
+                #expect(MemoryOverviewProjection.make(mem: tiny, swap: nil, pressure: .normal, installedBytes: nil,
+                                                      block: .ok(at: t0)).readings?.partition == .invalid(.exceedsTotal))
+            }
+        }
+
+        /// C1 item 7: a sample with total <= 0 is `.live` in the projection, so the bar shows the pressure tag too.
+        @Test func nonpositiveTotalIsLiveLikeTheProjection() {
+            let m = MemoryPageModel.make(memInput(mem: memSnap(total: 0)))
+            #expect(m.phase == .live && m.tag == .low && !m.showsWait)
+            #expect(m.heroValue == "—")
+        }
+
         @Test func loading() {
             withLanguage(.en) {
                 let m = MemoryPageModel.make(memInput(block: .loading(since: t0)))
@@ -154,8 +205,6 @@ extension SerialTests {
                 #expect(MemoryPageModel.procsCaption(processCount: 412) == "top 8 · 412 processes")
                 #expect(MemoryPageModel.procsCaption(processCount: 1) == "top 8 · 1 process")
                 #expect(MemoryPageModel.procsCaption(processCount: nil) == "top 8")
-                #expect(MemoryPageModel.procSecondary(ProcEntry(name: "x", cpu: 7.5, memBytes: 1, pid: 5)) == "7.5% CPU")
-                #expect(MemoryPageModel.procSecondary(ProcEntry(name: "x", cpu: nil, memBytes: 1, pid: 5)) == "—")
             }
         }
     }

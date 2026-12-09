@@ -34,6 +34,37 @@ extension SerialTests {
             #expect(RimProfile.allCases.allSatisfy { RimLight.heights[$0.rawValue] != nil })
         }
 
+        @Test func memoryGraphModePersistence() {
+            let (d, name) = makeIsolatedDefaults(); defer { removeIsolatedDefaults(d, name) }
+            #expect(AppSettings(defaults: d).memoryGraphMode == .ring)
+            for (raw, want) in [("ring", MemoryGraphMode.ring), ("spectrum", .spectrum), ("Spectrum", .ring), ("", .ring), ("bogus", .ring)] {
+                d.set(raw, forKey: AppSettings.memoryGraphModeKey)
+                #expect(AppSettings(defaults: d).memoryGraphMode == want, "stored \(raw)")
+            }
+            #expect(d.string(forKey: AppSettings.memoryGraphModeKey) == "bogus", "an invalid value is ignored, not rewritten")
+            #expect(AppSettings.resolveMemoryGraphMode(raw: nil) == .ring)
+            let s = AppSettings(defaults: d)
+            s.memoryGraphMode = .spectrum
+            #expect(d.string(forKey: AppSettings.memoryGraphModeKey) == "spectrum")
+            #expect(AppSettings(defaults: d).memoryGraphMode == .spectrum)
+        }
+
+        @Test func memoryGraphModeIndependent() {
+            let (d, name) = makeIsolatedDefaults(); defer { removeIsolatedDefaults(d, name) }
+            let base = AppSettings(defaults: d)
+            let rim = base.rimProfile, appearance = base.appearance, interval = base.fastIntervalSeconds
+            let assess = base.assessmentSettings
+            base.memoryGraphMode = .spectrum
+            let a = AppSettings(defaults: d)
+            #expect(a.rimProfile == rim && a.appearance == appearance && a.fastIntervalSeconds == interval)
+            #expect(a.assessmentSettings == assess)
+            a.rimProfile = .wide
+            a.appearance = .dark
+            a.fastIntervalSeconds = 10
+            a.lowSpacePercent = 15   // an assessment setting: a write there must not reset the graph mode either
+            #expect(AppSettings(defaults: d).memoryGraphMode == .spectrum)
+        }
+
         @Test func notifyEnabledPersistence() {
             let (d, name) = makeIsolatedDefaults(); defer { removeIsolatedDefaults(d, name) }
             let s = AppSettings(defaults: d)

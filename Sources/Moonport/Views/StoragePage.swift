@@ -309,7 +309,7 @@ struct StorageFoldersCard: View {
         return (L.adviceTrashOpenAutomation, L.adviceTrashOpenAutomation, false, { AdviceActionRunner.openPane(pane) })
     }
 
-    // MARK: List (the `MemoryCompositionCard.list` container recipe)
+    // MARK: List (register container recipe)
 
     @ViewBuilder
     private func list(_ rows: [FolderRow]) -> some View {

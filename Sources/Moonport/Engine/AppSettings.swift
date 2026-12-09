@@ -1,7 +1,7 @@
 // Engine/AppSettings.swift
 // Non-language app settings (interval, wake-holder ignore list, hidden crash reports, backup-stale days, low-space %,
 // notify categories, appearance, orbs, keep-archives, iPhone auto-read, raw battery switches, archive folder, snapshot time,
-// claude log path).
+// claude log path, memory graph mode).
 // Foundation + Observation only — covered by Tests/MoonportTests.
 // `init(defaults:)` is injectable; the five assessment inputs live in `AssessmentSettings` (ARCH-SETTINGS-PATH).
 import Foundation
@@ -11,6 +11,9 @@ enum AppAppearance: String, CaseIterable { case system, light, dark }
 
 /// RIM-GLOW-OPTICS: edge-light height. Raw values are the `RimLight.heights` keys (narrow 40 / medium 70 / wide 110 pt).
 enum RimProfile: String, CaseIterable { case narrow = "1", medium = "2", wide = "3" }
+
+/// MEMORY-PAGE-DESIGN: Memory composition chart. A UI preference, not an assessment input; not in Settings.
+enum MemoryGraphMode: String, CaseIterable { case ring, spectrum }
 
 /// ARCH-SETTINGS-PATH: every setting `Assess.assess` reads, stored as ONE value in `AppSettings` so one `didSet`
 /// persists it and tells the owning model to re-assess, however it was written (binding, view action, code).
@@ -84,6 +87,8 @@ final class AppSettings {
     static let orbsEnabledKey = "backgroundOrbs"
     static let rimProfileKey = "rimProfile"
     static func resolveRimProfile(raw: String?) -> RimProfile { raw.flatMap(RimProfile.init(rawValue:)) ?? .medium }
+    static let memoryGraphModeKey = "memoryGraphMode"
+    static func resolveMemoryGraphMode(raw: String?) -> MemoryGraphMode { raw.flatMap(MemoryGraphMode.init(rawValue:)) ?? .ring }
     static let keepImportedArchivesKey = "keepImportedArchives"
     /// REDESIGN-IPHONE: read battery and crash logs on attach (true) or identify the phone only (false).
     static let iphoneAutoReadKey = "iphoneAutoRead"
@@ -237,6 +242,7 @@ final class AppSettings {
     var rimProfile: RimProfile {
         didSet { defaults.set(rimProfile.rawValue, forKey: Self.rimProfileKey) }
     }
+    var memoryGraphMode: MemoryGraphMode { didSet { defaults.set(memoryGraphMode.rawValue, forKey: Self.memoryGraphModeKey) } }
     /// REDESIGN-IPHONE: default of the import choice sheet (parse and keep when true).
     var keepImportedArchives: Bool {
         didSet { defaults.set(keepImportedArchives, forKey: Self.keepImportedArchivesKey) }
@@ -301,6 +307,7 @@ final class AppSettings {
         appearance = Self.resolveAppearance(raw: d.string(forKey: Self.appearanceKey))
         orbsEnabled = d.object(forKey: Self.orbsEnabledKey) as? Bool ?? true
         rimProfile = Self.resolveRimProfile(raw: d.string(forKey: Self.rimProfileKey))
+        memoryGraphMode = Self.resolveMemoryGraphMode(raw: d.string(forKey: Self.memoryGraphModeKey))
         keepImportedArchives = d.object(forKey: Self.keepImportedArchivesKey) as? Bool ?? true
         legacyAppOfferDismissed = d.object(forKey: Self.legacyAppOfferDismissedKey) as? Bool ?? false
         welcomeShown = d.object(forKey: Self.welcomeShownKey) as? Bool ?? false

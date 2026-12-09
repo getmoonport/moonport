@@ -30,23 +30,19 @@ struct ProcessListCard: View {
     let model: AppModel
 
     @State private var procMetric: Metric
-    private let memoryPage: Bool
     private let rowFixture: ProcessRowFixture?
     private let onConfirmShown: (Bool) -> Void
 
     /// `initialMetric` is default-valued only for the visual baseline's offscreen
-    /// content render (VISUAL-COVERAGE) and the Memory page: the CPU page and every other
+    /// content render (VISUAL-COVERAGE): the CPU page and every other
     /// call site use the implicit `.cpu` default. `rowFixture` is the visual fixture's seeded open row.
-    /// `memoryPage`: the Memory page's fixed «Processes by memory» list (REDESIGN-MEMORY) — memory ranking only,
-    /// no metric control, rows do not open, no foot line.
     /// `onConfirmShown` reports the inline force-quit confirm to the page (it owns Esc while open).
-    init(model: AppModel, initialMetric: Metric = .cpu, memoryPage: Bool = false, rowFixture: ProcessRowFixture? = nil,
+    init(model: AppModel, initialMetric: Metric = .cpu, rowFixture: ProcessRowFixture? = nil,
          onConfirmShown: @escaping (Bool) -> Void = { _ in }) {
         self.model = model
-        self.memoryPage = memoryPage
         self.rowFixture = rowFixture
         self.onConfirmShown = onConfirmShown
-        _procMetric = State(initialValue: memoryPage ? .mem : initialMetric)
+        _procMetric = State(initialValue: initialMetric)
         _expandedPID = State(initialValue: rowFixture?.pid)
     }
 
@@ -121,14 +117,13 @@ struct ProcessListCard: View {
     // just mounted pre-selected. Only the row content varies.
     var body: some View {
         DS3Card(
-            title: memoryPage ? L.memProcsTitle : L.processesTitle,
-            caption: memoryPage ? MemoryPageModel.procsCaption(processCount: model.processCount)
-                                : CPUPageModel.procsCaption(metric: procMetric, processCount: model.processCount),
-            trailing: { if !memoryPage { metricControl } }
+            title: L.processesTitle,
+            caption: CPUPageModel.procsCaption(metric: procMetric, processCount: model.processCount),
+            trailing: { metricControl }
         ) {
             VStack(alignment: .leading, spacing: 8) {
                 content
-                if !rows.isEmpty && !memoryPage {
+                if !rows.isEmpty {
                     Text(L.procsFoot)
                         .font(.system(size: 12.5))
                         .foregroundStyle(DS3.muted)
@@ -161,11 +156,11 @@ struct ProcessListCard: View {
         } else {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(rows) { row in
-                    let isOpen = !memoryPage && row.pid != nil && expandedPID == row.pid
+                    let isOpen = row.pid != nil && expandedPID == row.pid
                     VStack(alignment: .leading, spacing: 0) {
                         ProcessRowView(
                             row: row, primary: procMetric, maxValue: maxValue,
-                            expanded: isOpen, interactive: !memoryPage,
+                            expanded: isOpen,
                             onTap: {
                                 guard let pid = row.pid else { return }
                                 if expandedPID == pid {
@@ -186,40 +181,38 @@ struct ProcessListCard: View {
                         // `withAnimation` disclosure replaces the old
                         // `.transition` + this container's `.animation(value:
                         // expandedPID)`, matching the former QuietStripRow (removed in DEAD-CODE-SWEEP, see 66ce72b).
-                        if !memoryPage {
-                            ProcessDetailView(
-                                model: model, row: row, isOpen: isOpen,
-                                fixture: rowFixture?.pid == row.pid ? rowFixture : nil,
-                                onConfirmShown: onConfirmShown,
-                                onSignalSent: { model.refreshProcessesNow() }
-                            )
-                                // IDLE-WORK-TRIM removed the reorder animation, so the
-                                // ambient reorder transaction described below no longer
-                                // exists; the note is history.
-                                // V2-FIX-PROCESS-ROWS wave 2 (`rowOrder` doc comment
-                                // above has the full writeup, INCLUDING the NEEDS-HUMAN
-                                // note — this does not fully resolve the defect either):
-                                // even keyed on row IDENTITY, `rowOrder`'s ambient
-                                // reorder transaction still reaches every row's
-                                // permanently-mounted panel, including the 9 COLLAPSED,
-                                // fully invisible (`opacity(0)`, height 0) ones. A
-                                // collapsed panel has nothing worth animating, so it has
-                                // no business sharing a CATransaction with 9 siblings'
-                                // worth of `.onGeometryChange` writes during a reorder —
-                                // only the row actually mid-disclosure (which drives
-                                // itself off its own explicit
-                                // `withAnimation(disclosureCurve)` regardless of ambient
-                                // context) needs to. Stripping the ambient animation
-                                // here for every OTHER row is a no-op for anything
-                                // visible and removes 9/10 panels from the shared
-                                // transaction — a defensible improvement kept for that
-                                // reason, but live re-repro after this change still
-                                // caught the same class of glitch, so it is NOT the
-                                // fix; see `rowOrder`'s NEEDS-HUMAN note.
-                                .transaction { t in
-                                    if !isOpen { t.animation = nil }
-                                }
-                        }
+                        ProcessDetailView(
+                            model: model, row: row, isOpen: isOpen,
+                            fixture: rowFixture?.pid == row.pid ? rowFixture : nil,
+                            onConfirmShown: onConfirmShown,
+                            onSignalSent: { model.refreshProcessesNow() }
+                        )
+                            // IDLE-WORK-TRIM removed the reorder animation, so the
+                            // ambient reorder transaction described below no longer
+                            // exists; the note is history.
+                            // V2-FIX-PROCESS-ROWS wave 2 (`rowOrder` doc comment
+                            // above has the full writeup, INCLUDING the NEEDS-HUMAN
+                            // note — this does not fully resolve the defect either):
+                            // even keyed on row IDENTITY, `rowOrder`'s ambient
+                            // reorder transaction still reaches every row's
+                            // permanently-mounted panel, including the 9 COLLAPSED,
+                            // fully invisible (`opacity(0)`, height 0) ones. A
+                            // collapsed panel has nothing worth animating, so it has
+                            // no business sharing a CATransaction with 9 siblings'
+                            // worth of `.onGeometryChange` writes during a reorder —
+                            // only the row actually mid-disclosure (which drives
+                            // itself off its own explicit
+                            // `withAnimation(disclosureCurve)` regardless of ambient
+                            // context) needs to. Stripping the ambient animation
+                            // here for every OTHER row is a no-op for anything
+                            // visible and removes 9/10 panels from the shared
+                            // transaction — a defensible improvement kept for that
+                            // reason, but live re-repro after this change still
+                            // caught the same class of glitch, so it is NOT the
+                            // fix; see `rowOrder`'s NEEDS-HUMAN note.
+                            .transaction { t in
+                                if !isOpen { t.animation = nil }
+                            }
                     }
                     .background(
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -263,8 +256,6 @@ private struct ProcessRowView: View {
     let primary: Metric
     let maxValue: Double
     let expanded: Bool
-    /// false on the Memory page: not a button, no chevron, secondary text is the CPU share.
-    let interactive: Bool
     let onTap: () -> Void
 
     @State private var hovering = false
@@ -299,38 +290,29 @@ private struct ProcessRowView: View {
         case .series: return DS3.s1
         }
     }
-    private var isExpandable: Bool { interactive && row.pid != nil }
+    private var isExpandable: Bool { row.pid != nil }
 
     private var texts: (value: String, secondary: String) { CPUPageModel.procTexts(row, metric: primary) }
-    private var secondary: String { interactive ? texts.secondary : MemoryPageModel.procSecondary(row) }
 
-    @ViewBuilder
     var body: some View {
-        if interactive {
-            Button(action: onTap) { rowContent }
-                .buttonStyle(.plain)
-                .animation(.easeOut(duration: 0.12), value: hovering)
-                .pointingHandOnHover(isEnabled: isExpandable, hovering: $hovering)
-                .accessibilityLabel("\(row.name), \(texts.value)")
-                .accessibilityAddTraits(isExpandable ? [] : .isStaticText)
-        } else {
-            rowContent
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(row.name), \(texts.value)")
-                .accessibilityAddTraits(.isStaticText)
-        }
+        Button(action: onTap) { rowContent }
+            .buttonStyle(.plain)
+            .animation(.easeOut(duration: 0.12), value: hovering)
+            .pointingHandOnHover(isEnabled: isExpandable, hovering: $hovering)
+            .accessibilityLabel("\(row.name), \(texts.value)")
+            .accessibilityAddTraits(isExpandable ? [] : .isStaticText)
     }
 
     private var rowContent: some View {
         HStack(spacing: 10) {
-            if interactive { chevron }
+            chevron
             Text(row.name)
                 .font(.system(size: 14))
                 .foregroundStyle(DS3.ink)
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 8)
-            Text(secondary)
+            Text(texts.secondary)
                 .font(.system(size: 12.5))
                 .foregroundStyle(DS3.muted)
                 .lineLimit(1)
