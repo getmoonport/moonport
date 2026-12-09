@@ -78,7 +78,9 @@ struct BatteryUseCard: View {
             plot(h)
         }
         .padding(.top, 13).padding(.horizontal, 15).padding(.bottom, 10)
-        .batterySurface(radius: 18)
+        // Behind the content: the surface's ring and top highlight are overlays, which would draw over the chart's tooltip
+        // where the box reaches the surface edge (the hover layer is part of this content).
+        .background { Color.clear.batterySurface(radius: 18) }
     }
 
     private func info(_ h: BatteryHistoryModel) -> some View {

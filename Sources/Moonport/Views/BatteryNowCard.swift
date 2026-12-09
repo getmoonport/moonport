@@ -119,18 +119,23 @@ private struct BatteryLiveNow: View {
 }
 
 /// A value line as tall as the board's charge line (the mockup's `dd` carries the charge font, the smaller `span` inside it
-/// shares its baseline): every label stays on the row's top line while smaller values sit on the charge baseline.
+/// shares its baseline): every label stays on the row's top line while every value, the charge included, sits on the
+/// baseline of a hidden "0" at the charge font. That "0" alone sizes the line, and the content is an overlay aligned to its
+/// baseline, so neither the size nor the baseline depends on the content. The content gets its ideal height (`fixedSize`):
+/// proposed less than its line height (`lineHeight` is 0.95 of the font), a Text would shrink its glyphs under
+/// `minimumScaleFactor`. The "0" takes the proposed width so the overlay is proposed the column's width, not the glyph's.
 private struct BatteryValueLine<Content: View>: View {
     let font: CGFloat
     let lineHeight: CGFloat
     @ViewBuilder let content: Content
 
     var body: some View {
-        ZStack(alignment: Alignment(horizontal: .leading, vertical: .firstTextBaseline)) {
-            Text("0").font(.system(size: font, weight: .bold)).frame(height: lineHeight).hidden()
-            content
-        }
-        .frame(height: lineHeight, alignment: .top)
+        Text("0").font(.system(size: font, weight: .bold)).hidden()
+            .frame(height: lineHeight)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: Alignment(horizontal: .leading, vertical: .firstTextBaseline)) {
+                content.fixedSize(horizontal: false, vertical: true)
+            }
     }
 }
 
@@ -189,12 +194,13 @@ private struct BatteryIndicatorBoard: View {
                              alignment: .top) {
             VStack(alignment: .leading, spacing: 4) {
                 label(live.charge.label)
-                Text(live.charge.value)
-                    .font(.system(size: chargeFont, weight: .bold)).tracking(-1.4)
-                    .batteryColour(live.charge.missing ? DS3.muted : BatteryPalette.fill(live.charge.tone ?? .neutral))
-                    .lineLimit(1).minimumScaleFactor(0.7)
-                    .frame(height: chargeFont * 0.95)
-                    .batteryLive(live.charge.value)
+                BatteryValueLine(font: chargeFont, lineHeight: chargeFont * 0.95) {
+                    Text(live.charge.value)
+                        .font(.system(size: chargeFont, weight: .bold)).tracking(-1.4)
+                        .batteryColour(live.charge.missing ? DS3.muted : BatteryPalette.fill(live.charge.tone ?? .neutral))
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .batteryLive(live.charge.value)
+                }
             }
             .accessibilityElement(children: .combine)
             VStack(alignment: .leading, spacing: 4) {

@@ -97,7 +97,7 @@ enum HistoryHoverArt {
 
     static func palette(for appearance: NSAppearance) -> Palette {
         func c(_ t: Color) -> Color { Color(cgColor: ds3Resolve(t, in: appearance)) }
-        return Palette(accent: c(DS3.accent), overlay: c(DS3.overlay), ink: c(DS3.ink), muted: c(DS3.muted),
+        return Palette(accent: c(DS3.accent), overlay: c(DS3.overlaySolid), ink: c(DS3.ink), muted: c(DS3.muted),
                        rimMid: c(DS3.rimMid), lineStrong: c(DS3.lineStrong))
     }
 
