@@ -656,7 +656,7 @@ func cmdSheet(_ args: [String]) {
 
 func cmdSelftest() {
     var passed = 0
-    let total = 16
+    let total = 18
     func check(_ n: Int, _ cond: Bool, _ detail: @autoclosure () -> String = "") {
         if cond { passed += 1 } else { print("selftest case \(n) FAILED \(detail())") }
     }
@@ -766,6 +766,23 @@ func cmdSelftest() {
           && verdict("d") == "NO-REF" && verdict("e") == "RENDER-FAILED" && verdict("f") == "ORPHAN-REF"
           && FileManager.default.fileExists(atPath: run.appendingPathComponent("diff/b.png").path),
           "rows=\(r16.rows)")
+    // SNAPSHOT-FILTER: a filtered run flags only references inside its filter
+    let run2 = tmp.appendingPathComponent("run2"), ref2 = tmp.appendingPathComponent("ref2")
+    try! FileManager.default.createDirectory(at: run2.appendingPathComponent("current"), withIntermediateDirectories: true)
+    try! FileManager.default.createDirectory(at: ref2, withIntermediateDirectories: true)
+    put(base, run2.appendingPathComponent("current"), "m-a"); put(base, ref2, "m-a")   // same
+    put(base, ref2, "m-old")                                                           // ORPHAN-REF inside the filter
+    put(base, ref2, "s-x")                                                             // outside the filter: not flagged
+    try! "m-a\tok\n# only: m-*\n# complete 1 states (filtered)\n"
+        .write(to: run2.appendingPathComponent("rendered.tsv"), atomically: true, encoding: .utf8)
+    let r17 = try! snapCompareRows(out: run2, refDir: ref2)
+    check(17, r17.only == ["m-*"] && r17.produced == 1 && r17.rows.count == 2
+          && r17.rows.contains { $0.hasPrefix("m-a\t") && $0.contains("\tsame\t") }
+          && r17.rows.contains { $0.hasPrefix("m-old\t") && $0.contains("\tORPHAN-REF\t") }
+          && !r17.rows.contains { $0.hasPrefix("s-x\t") }, "rows=\(r17.rows)")
+    check(18, snapSelects("content-memory-x-dark", []) && snapSelects("content-memory-x-dark", ["content-memory-*"])
+          && !snapSelects("content-soc-x-dark", ["content-memory-*"]) && snapSelects("a-light", ["x*", "*-light"])
+          && !snapSelects("content-memory-x-dark", ["content-memory"]))
     try? FileManager.default.removeItem(at: tmp)   // not a defer: this function ends in exit()
 
     print("selftest: \(passed)/\(total) passed")
@@ -778,15 +795,22 @@ func cmdSelftest() {
 let snapChannelTolerance = 24
 let snapMaxChangedPixels = 0
 
+/// SNAPSHOT-FILTER: whole-name fnmatch(3) glob, the rule of SnapshotEnv.selects and snapshots.sh matches_any.
+func snapSelects(_ state: String, _ patterns: [String]) -> Bool {
+    patterns.isEmpty || patterns.contains { fnmatch($0, state, 0) == 0 }
+}
+
 /// The comparison of `snap-compare`: reads RUN/rendered.tsv (written by the snapshot test), compares
 /// RUN/current/<state>.png with REFDIR/<state>.png, writes RUN/diff/<state>.png masks (CHANGED only) and returns the
-/// results.tsv state rows (9 columns, as `sheet` reads) plus the number of states the run produced. Pure of exit().
-func snapCompareRows(out: URL, refDir: URL) throws -> (rows: [String], produced: Int) {
+/// results.tsv state rows (9 columns, as `sheet` reads) plus the number of states the run produced. A filtered
+/// rendered.tsv (`# only:` lines) limits ORPHAN-REF to references matching those patterns. Pure of exit().
+func snapCompareRows(out: URL, refDir: URL) throws -> (rows: [String], produced: Int, only: [String]) {
     let fm = FileManager.default
     guard let list = try? String(contentsOf: out.appendingPathComponent("rendered.tsv"), encoding: .utf8),
           list.split(separator: "\n").contains(where: { $0.hasPrefix("# complete ") }) else {
         throw SnapCompareError(description: "snap-compare: rendered.tsv missing or incomplete")
     }
+    let only = list.split(separator: "\n").filter { $0.hasPrefix("# only: ") }.map { String($0.dropFirst(8)) }
     try? fm.createDirectory(at: out.appendingPathComponent("diff"), withIntermediateDirectories: true)
     var rows: [String] = []
     var produced = Set<String>()
@@ -822,9 +846,9 @@ func snapCompareRows(out: URL, refDir: URL) throws -> (rows: [String], produced:
     let files = (try? fm.contentsOfDirectory(atPath: refDir.path)) ?? []
     for f in files.sorted() where f.hasSuffix(".png") {
         let state = String(f.dropLast(4))
-        if !produced.contains(state) { add(state, "-", "ORPHAN-REF") }
+        if !produced.contains(state) && snapSelects(state, only) { add(state, "-", "ORPHAN-REF") }
     }
-    return (rows, produced.count)
+    return (rows, produced.count, only)
 }
 
 /// `snap-compare --out RUN --ref REFDIR`: runs `snapCompareRows` and writes RUN/results.tsv.
@@ -834,11 +858,12 @@ func cmdSnapCompare(_ args: [String]) {
         fail("snap-compare: usage --out RUN --ref REFDIR", code: 3)
     }
     let out = URL(fileURLWithPath: outPath), refDir = URL(fileURLWithPath: refPath)
-    let result: (rows: [String], produced: Int)
+    let result: (rows: [String], produced: Int, only: [String])
     do { result = try snapCompareRows(out: out, refDir: refDir) }
     catch { fail("\(error)", code: 3) }
     let header = "state\talpha\thole_px\tbbox_pt\tregions\tdiff_pct\tthreshold\tverdict\ttext"
-    let body = ([header] + result.rows + ["# complete \(result.produced) states"]).joined(separator: "\n") + "\n"
+    let body = ([header] + result.rows + result.only.map { "# only: \($0)" }
+                + ["# complete \(result.produced) states" + (result.only.isEmpty ? "" : " (filtered)")]).joined(separator: "\n") + "\n"
     do { try body.write(to: out.appendingPathComponent("results.tsv"), atomically: true, encoding: .utf8) }
     catch { fail("snap-compare: cannot write results.tsv: \(error)", code: 3) }
     exit(0)
