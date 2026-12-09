@@ -13,6 +13,12 @@ struct HistoryHoverFrame: Equatable {
     let ys: [CGFloat]
 }
 
+/// The tooltip's two lines for one sample, precomputed by the caller (History and Battery format their own values).
+struct HistoryHoverText: Equatable {
+    let date: String
+    let value: String
+}
+
 /// Pure helpers (unit-tested in `HistoryHoverTests`).
 enum HistoryHoverMath {
     /// True when `p` is over the view's own visible part. `NSView.visibleRect` is not limited to `bounds` (it can span the
@@ -34,6 +40,13 @@ enum HistoryHoverMath {
         return (x - xs[lo - 1]) <= (xs[lo] - x) ? lo - 1 : lo
     }
 
+    /// A relayout reports its final month whenever it differs from the last month handed to the callback (the owner's own
+    /// state may have been cleared meanwhile, so the value before the relayout is not the reference).
+    static func relayoutReports(final: Int?, lastDelivered: Int?) -> Bool { final != lastDelivered }
+
+    /// A pin equal to the month already shown changes nothing (no second slide, no new text layer).
+    static func pinChangesView(pin: Int, shown: Int?) -> Bool { pin != shown }
+
     /// Where a box centred at `p` starts a pop-in that scales by `s` about the overlay point `a`: `p + (1 - s)(a - p)`
     /// as an offset from `p` (D7).
     static func popInStart(centre p: CGPoint, anchor a: CGPoint, scale s: CGFloat = 0.9) -> CGPoint {
@@ -43,19 +56,25 @@ enum HistoryHoverMath {
 
 struct HistoryHoverLayer: NSViewRepresentable {
     let frame: HistoryHoverFrame?
-    let points: [HistoryChartPoint]
-    let metric: HistoryMetric
+    /// One entry per sample (same count and order as `frame.xs`).
+    let texts: [HistoryHoverText]
     let reduceMotion: Bool
-    let initialHover: Int?
+    /// Shows this sample without a pointer: the snapshot pin (History) or the keyboard selection (Battery). A change of
+    /// value is an input like a pointer move (last input wins); nil hides unless the pointer is over the chart.
+    let pinnedIndex: Int?
+    /// Called (on the next run-loop turn) whenever the shown sample changes.
+    var onHoverChange: ((Int?) -> Void)?
 
     func makeNSView(context: Context) -> HistoryHoverView {
         let v = HistoryHoverView()
-        v.update(frame: frame, points: points, metric: metric, reduceMotion: reduceMotion, initialHover: initialHover)
+        v.onHoverChange = onHoverChange
+        v.update(frame: frame, texts: texts, reduceMotion: reduceMotion, pinnedIndex: pinnedIndex)
         return v
     }
 
     func updateNSView(_ nsView: HistoryHoverView, context: Context) {
-        nsView.update(frame: frame, points: points, metric: metric, reduceMotion: reduceMotion, initialHover: initialHover)
+        nsView.onHoverChange = onHoverChange
+        nsView.update(frame: frame, texts: texts, reduceMotion: reduceMotion, pinnedIndex: pinnedIndex)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: HistoryHoverView, context: Context) -> CGSize? {
@@ -248,11 +267,22 @@ final class HistoryHoverView: NSView {
     private let marker = CALayer()
 
     private var frameData: HistoryHoverFrame?
-    private var points: [HistoryChartPoint] = []
-    private var metric: HistoryMetric = .disk
+    private var texts: [HistoryHoverText] = []
     private var reduceMotion = false
-    private var initialHover: Int?
-    private var hovered: Int?
+    private var pinnedIndex: Int?
+    /// Set while `relayout` rebuilds the session: the intermediate values are not reported, only the final one.
+    private var reportsHover = true
+    /// The last value handed to the callback: a relayout reports its final value whenever it differs from this.
+    private var lastDelivered: Int?
+    private var hovered: Int? {
+        didSet {
+            guard reportsHover, oldValue != hovered, let cb = onHoverChange else { return }
+            let n = hovered
+            lastDelivered = n
+            DispatchQueue.main.async { cb(n) }
+        }
+    }
+    var onHoverChange: ((Int?) -> Void)?
 
     /// The current session's container, its surface image layer and its current text image layer.
     private var tooltip: CALayer?
@@ -299,33 +329,48 @@ final class HistoryHoverView: NSView {
 
     // MARK: Updates from SwiftUI
 
-    func update(frame newFrame: HistoryHoverFrame?, points newPoints: [HistoryChartPoint], metric newMetric: HistoryMetric,
-                reduceMotion newReduce: Bool, initialHover newInitial: Int?) {
+    func update(frame newFrame: HistoryHoverFrame?, texts newTexts: [HistoryHoverText],
+                reduceMotion newReduce: Bool, pinnedIndex newPinned: Int?) {
         reduceMotion = newReduce
-        let layoutChanged = newFrame != frameData || newPoints != points || newMetric != metric
-        let initialChanged = newInitial != initialHover
+        let layoutChanged = newFrame != frameData || newTexts != texts
+        let pinChanged = newPinned != pinnedIndex
         frameData = newFrame
-        points = newPoints
-        metric = newMetric
-        initialHover = newInitial
+        texts = newTexts
+        pinnedIndex = newPinned
         if layoutChanged {
             relayout()
-        } else if initialChanged, hovered == nil || pointerLocation() == nil {
-            setHover(validIndex(newInitial), animated: false)
+        } else if pinChanged {
+            // Last input wins: a new pin shows at once, even under a resting pointer; clearing it hands the view back to the pointer.
+            if let n = validIndex(newPinned) {
+                // A pin equal to the month already shown (the pointer's own month fed back) changes nothing.
+                if HistoryHoverMath.pinChangesView(pin: n, shown: hovered) { setHover(n, animated: true) }
+            } else if let p = pointerLocation() {
+                hover(at: p, animated: true)
+            } else {
+                setHover(nil, animated: true)
+            }
         }
     }
 
     private func validIndex(_ i: Int?) -> Int? {
-        guard let i, let f = frameData, i >= 0, i < f.xs.count, i < points.count else { return nil }
+        guard let i, let f = frameData, i >= 0, i < f.xs.count, i < texts.count else { return nil }
         return i
     }
 
     /// Data or geometry changed: drop the tooltip session without animation and show the hover for the pointer's x in the
-    /// new chart (or `initialHover` when there is no pointer).
+    /// new chart (or the pin when there is no pointer).
     private func relayout() {
-        boxWidth = points.isEmpty ? HistoryHoverArt.maxBoxWidth : points.reduce(0) { w, pt in
-            max(w, HistoryHoverTextLayer.fittedWidth(date: HistoryPageModel.tooltipDate(pt.date, calendar: .current),
-                                                     value: HistoryPageModel.tooltipValue(pt.value, metric: metric)))
+        reportsHover = false
+        defer {
+            reportsHover = true
+            if HistoryHoverMath.relayoutReports(final: hovered, lastDelivered: lastDelivered), let cb = onHoverChange {
+                let n = hovered
+                lastDelivered = n
+                DispatchQueue.main.async { cb(n) }
+            }
+        }
+        boxWidth = texts.isEmpty ? HistoryHoverArt.maxBoxWidth : texts.reduce(0) { w, t in
+            max(w, HistoryHoverTextLayer.fittedWidth(date: t.date, value: t.value))
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -339,7 +384,7 @@ final class HistoryHoverView: NSView {
         if let p = pointerLocation() {
             hover(at: p, animated: false)
         } else {
-            setHover(validIndex(initialHover), animated: false)
+            setHover(validIndex(pinnedIndex), animated: false)
         }
     }
 
@@ -385,9 +430,8 @@ final class HistoryHoverView: NSView {
 
     /// One redraw of `t` for sample `i` (at the next commit).
     private func configure(_ t: HistoryHoverTextLayer, index i: Int) {
-        guard let c = textColors, i < points.count else { return }
-        t.set(date: HistoryPageModel.tooltipDate(points[i].date, calendar: .current),
-              value: HistoryPageModel.tooltipValue(points[i].value, metric: metric),
+        guard let c = textColors, i < texts.count else { return }
+        t.set(date: texts[i].date, value: texts[i].value,
               dateColor: c.date, valueColor: c.value, scale: scale)
     }
 
@@ -403,14 +447,14 @@ final class HistoryHoverView: NSView {
         // D9: AppKit calls this after scrolls and layout changes; keep the rule on the day under a resting pointer.
         if let p = pointerLocation() {
             hover(at: p, animated: false)
-        } else if hovered != nil && initialHover == nil {
+        } else if hovered != nil && pinnedIndex == nil {
             setHover(nil, animated: false)
         }
     }
 
     override func mouseEntered(with event: NSEvent) { hover(at: convert(event.locationInWindow, from: nil), animated: true) }
     override func mouseMoved(with event: NSEvent) { hover(at: convert(event.locationInWindow, from: nil), animated: true) }
-    override func mouseExited(with event: NSEvent) { setHover(nil, animated: true) }
+    override func mouseExited(with event: NSEvent) { setHover(validIndex(pinnedIndex), animated: true) }
 
     /// The pointer in view coordinates when it is over the visible part of this view in the active app.
     private func pointerLocation() -> CGPoint? {

@@ -88,8 +88,8 @@ struct NavigationTests {
         for c in CardID.allCases where c != .procs {
             #expect(Page.allCases.filter { $0.cards.contains(c) }.count == 1, "card \(c) on exactly one page")
         }
-        #expect(Page.allCases.map(\.cards.count).reduce(0, +) == 24, "24 page-card slots")
-        #expect(CardID.allCases.count == 23, "23 card ids")
+        #expect(Page.allCases.map(\.cards.count).reduce(0, +) == 21, "21 page-card slots")
+        #expect(CardID.allCases.count == 20, "20 card ids")
         #expect(Page.allCases.count == 9, "9 pages")
     }
 }

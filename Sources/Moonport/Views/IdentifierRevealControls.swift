@@ -17,15 +17,26 @@ struct IdentifierRevealControls: View {
     let fullValue: String
     let shown: Bool
     let toggle: () -> Void
+    /// Called when the pasteboard write fails (BATTERY-PAGE-DESIGN R15); nil for callers that need no fallback.
+    var onCopyFailed: (() -> Void)? = nil
+    /// Increase Contrast outline around each button (the Mac Battery page, R19); false elsewhere.
+    var outlined = false
+    /// Press scale of both buttons (BATTERY-PAGE-DESIGN: 0.97); nil keeps the DS3 default.
+    var pressScale: CGFloat? = nil
     @State private var copied: Bool
     @State private var copiedTask: Task<Void, Never>? = nil
 
     /// `initiallyCopied` exists for the harness render; the app always passes false.
-    init(label: String, fullValue: String, shown: Bool, initiallyCopied: Bool = false, toggle: @escaping () -> Void) {
+    init(label: String, fullValue: String, shown: Bool, initiallyCopied: Bool = false,
+         onCopyFailed: (() -> Void)? = nil, outlined: Bool = false, pressScale: CGFloat? = nil,
+         toggle: @escaping () -> Void) {
         self.label = label
         self.fullValue = fullValue
         self.shown = shown
         self.toggle = toggle
+        self.onCopyFailed = onCopyFailed
+        self.outlined = outlined
+        self.pressScale = pressScale
         _copied = State(initialValue: initiallyCopied)
     }
 
@@ -39,14 +50,16 @@ struct IdentifierRevealControls: View {
                     Text(shown ? L.iphoneIdentityHide : L.iphoneIdentityShow)
                 }
             }
-            .buttonStyle(DS3ButtonStyle(kind: .text, height: 30, hPad: 11, fontSize: 12.5))
+            .buttonStyle(DS3ButtonStyle(kind: .text, height: 30, hPad: 11, fontSize: 12.5, pressScale: pressScale))
+            .modifier(OutlineIfNeeded(on: outlined, shape: Capsule(), colour: DS3.accentInk))
             .accessibilityLabel(shown ? L.iphoneHideA11y(label) : L.iphoneRevealA11y(label))
             Button(action: copy) {
                 Image(systemName: copied ? "checkmark" : "doc.on.doc")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(copied ? DS3.accentInk : DS3.ink)
             }
-            .buttonStyle(DS3CircleButtonStyle(diameter: 30))
+            .buttonStyle(DS3CircleButtonStyle(diameter: 30, pressScale: pressScale))
+            .modifier(OutlineIfNeeded(on: outlined, shape: Circle(), colour: copied ? DS3.accentInk : DS3.ink))
             .help(copied ? L.iphoneIdentityCopied : L.iphoneIdentityCopy)
             .accessibilityLabel(L.iphoneCopyA11y(label))
         }
@@ -58,12 +71,27 @@ struct IdentifierRevealControls: View {
 
     private func copy() {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(fullValue, forType: .string)
+        guard NSPasteboard.general.setString(fullValue, forType: .string) else {
+            copiedTask?.cancel()
+            copied = false
+            onCopyFailed?()
+            return
+        }
         copied = true
         copiedTask?.cancel()
         copiedTask = Task {
             try? await Task.sleep(for: .milliseconds(1500))
             if !Task.isCancelled { copied = false }
         }
+    }
+}
+
+private struct OutlineIfNeeded<S: InsettableShape>: ViewModifier {
+    let on: Bool
+    let shape: S
+    let colour: Color
+
+    func body(content: Content) -> some View {
+        if on { content.batteryContrastOutline(shape, colour: colour) } else { content }
     }
 }
