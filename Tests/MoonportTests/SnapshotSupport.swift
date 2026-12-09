@@ -13,6 +13,17 @@ enum SnapshotEnv {
         return URL(fileURLWithPath: p, isDirectory: true)
     }
 
+    /// SNAPSHOT-FILTER: shell-glob patterns from MACDASH_SNAPSHOTS_ONLY (one per line, set by snapshots.sh --only);
+    /// empty = every state. Read once per process.
+    static let onlyPatterns: [String] = (ProcessInfo.processInfo.environment["MACDASH_SNAPSHOTS_ONLY"] ?? "")
+        .split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+
+    /// SNAPSHOT-FILTER: true when `state` (full name incl. -dark/-light) matches one of `patterns` as a whole-name
+    /// fnmatch(3) glob, or `patterns` is empty. Same rule as vbtool `snapSelects` and snapshots.sh `matches_any`.
+    static func selects(_ state: String, patterns: [String]) -> Bool {
+        patterns.isEmpty || patterns.contains { fnmatch($0, state, 0) == 0 }
+    }
+
     /// Overlay scrollers regardless of whether a mouse is connected (same pin as tools/visual/smoke.sh); argument
     /// domain, in-process only, no system setting changes. Idempotent; call before the first render.
     static let scrollerPinValue = "WhenScrolling"
@@ -212,6 +223,7 @@ func cgImageIsUniform(_ image: CGImage) -> Bool {
 /// (state, ok | RENDER-FAILED) and <out>/timing.txt; current/ is removed when the run stopped on a failure.
 /// The comparison with the references is done by `vbtool snap-compare` (built with -O by tools/visual/snapshots.sh):
 /// the unoptimised test build is ~50x slower per pixel.
+/// States not selected by MACDASH_SNAPSHOTS_ONLY are skipped, and a filtered rendered.tsv carries `# only:` lines.
 @MainActor
 final class SnapshotRun {
     let out: URL
@@ -228,6 +240,7 @@ final class SnapshotRun {
 
     func snap<Content: View>(_ base: String, _ mode: String, width: CGFloat, @ViewBuilder content: () -> Content) {
         let state = "\(base)-\(mode)"
+        guard SnapshotEnv.selects(state, patterns: SnapshotEnv.onlyPatterns) else { return }   // SNAPSHOT-FILTER: skipped before the view is built
         guard stopReason == nil else { return }
         let previous = NSApplication.shared.appearance
         NSApplication.shared.appearance = NSAppearance(named: mode == "dark" ? .darkAqua : .aqua)
@@ -251,7 +264,9 @@ final class SnapshotRun {
             try? FileManager.default.removeItem(at: out.appendingPathComponent("current"))   // D11: no half-set of PNGs
             throw WindowCaptureError(description: "snapshot run stopped at \(stopReason); rendered.tsv not written")
         }
-        let body = (rows + ["# complete \(rows.count) states"]).joined(separator: "\n") + "\n"
+        let only = SnapshotEnv.onlyPatterns
+        let tail = only.map { "# only: \($0)" } + ["# complete \(rows.count) states" + (only.isEmpty ? "" : " (filtered)")]
+        let body = (rows + tail).joined(separator: "\n") + "\n"
         try body.write(to: out.appendingPathComponent("rendered.tsv"), atomically: true, encoding: .utf8)
         let timing = String(format: "render_seconds: %.1f\n", renderSeconds)
         try timing.write(to: out.appendingPathComponent("timing.txt"), atomically: true, encoding: .utf8)
@@ -291,5 +306,18 @@ extension SerialTests.SnapshotTests {
         }
         #expect(cgImageIsUniform(try image(twoColours: false)))
         #expect(!cgImageIsUniform(try image(twoColours: true)))
+    }
+}
+
+/// SNAPSHOT-FILTER: the --only glob rule. Pure (patterns passed in), not gated: runs in plain `swift test` and CI.
+@Suite struct SnapshotFilterTests {
+    @Test func globSelectsByWholeName() {
+        #expect(SnapshotEnv.selects("content-memory-header-dark", patterns: []))
+        #expect(SnapshotEnv.selects("content-memory-header-dark", patterns: ["content-memory-*"]))
+        #expect(!SnapshotEnv.selects("content-soc-header-dark", patterns: ["content-memory-*"]))
+        #expect(SnapshotEnv.selects("content-soc-x-light", patterns: ["content-memory-*", "*-light"]))
+        #expect(!SnapshotEnv.selects("content-soc-x-dark", patterns: ["*-light"]))
+        #expect(SnapshotEnv.selects("content-memory-overview-ru-ring-844-dark", patterns: ["*-ru-*"]))
+        #expect(!SnapshotEnv.selects("content-memory-header-dark", patterns: ["content-memory"]))   // whole name, not prefix
     }
 }

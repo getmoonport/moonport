@@ -3,7 +3,7 @@
 # Renders every state of Tests/MoonportTests/ContentSnapshotTests.swift (dark + light) in the SwiftPM test process,
 # compares each PNG with Tests/Snapshots/<state>.png (`vbtool snap-compare`, built -O) and writes a run directory.
 #
-#   tools/visual/snapshots.sh [--out DIR] [--process-name MoonportTests.NAME]
+#   tools/visual/snapshots.sh [--out DIR] [--process-name MoonportTests.NAME] [--only PATTERN ...]
 #   tools/visual/snapshots.sh --bless RUN_DIR [STATE ...] [--allow-dirty]
 #   tools/visual/snapshots.sh -h
 #
@@ -11,9 +11,13 @@
 # --allow-dirty overrides that, only for a change the block's spec names as intended.
 # --process-name (verification only) runs the test process under that name, so its defaults domain is that isolated
 # domain instead of the shared swiftpm-testing-helper one.
+# --only PATTERN (repeatable) renders only states whose full name, including -dark/-light, matches a shell glob:
+# 'content-memory-*', '*-light', '*-ru-*'. ORPHAN-REF and MANIFEST-ORPHAN then cover only matching names, the
+# run is marked FILTERED, and --bless of that run never touches other references. The full run stays the
+# visual-baseline and release-prep check.
 #
 # Exit (run):   0 every state same | 2 any CHANGED, SIZE-CHANGED, NO-REF, ORPHAN-REF, MANIFEST-ORPHAN
-#               (contact-sheet.png written when a state differs) | 64 usage |
+#               (contact-sheet.png written when a state differs) | 64 usage or --only matched no state |
 #               65 main display backing scale is not 2 | 70 build, test or runtime error.
 # Exit (bless): 0 blessed | 1 refused (incomplete results, dirty run without --allow-dirty, no build-info
 #               git_commit, unknown state, RENDER-FAILED state).
@@ -23,7 +27,11 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 REF_DIR="$ROOT/Tests/Snapshots"
 MANIFEST="$REF_DIR/manifest.txt"
 
-usage() { sed -n 2,19p "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n 2,23p "$0" | sed 's/^# \{0,1\}//'; }
+
+# SNAPSHOT-FILTER: 0 when state $1 matches one of the following shell globs as a whole name (rule of SnapshotEnv.selects).
+matches_any() { local s="$1" p; shift; for p in "$@"; do case "$s" in $p) return 0 ;; esac; done; return 1; }
+only_lines() { awk '/^# only: /{sub(/^# only: /, ""); print}' "$1"; }
 
 OUT=""
 BLESS_DIR=""
@@ -31,12 +39,14 @@ BLESS_STATES=()
 MODE=run
 ALLOW_DIRTY=0
 PROC_NAME=""
+ONLY=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     --out) [ $# -ge 2 ] || { usage >&2; exit 64; }; OUT="$2"; shift 2 ;;
     --process-name) [ $# -ge 2 ] || { usage >&2; exit 64; }; PROC_NAME="$2"; shift 2 ;;
+    --only) [ $# -ge 2 ] || { usage >&2; exit 64; }; ONLY+=("$2"); shift 2 ;;
     --allow-dirty) ALLOW_DIRTY=1; shift ;;
     --bless)
       [ $# -ge 2 ] || { usage >&2; exit 64; }
@@ -56,6 +66,12 @@ if [ -n "$PROC_NAME" ]; then
   if ! [[ "$PROC_NAME" =~ ^MoonportTests\.[A-Za-z0-9._-]+$ ]]; then
     echo "--process-name must be MoonportTests.<letters, digits, . _ ->: $PROC_NAME" >&2; exit 64
   fi
+fi
+if [ ${#ONLY[@]} -gt 0 ]; then
+  if [ "$MODE" != run ]; then echo "--only applies only to a run" >&2; usage >&2; exit 64; fi
+  for p in "${ONLY[@]}"; do
+    case "$p" in ''|*$'\t'*|*$'\n'*) echo "--only pattern must be non-empty, without tab or newline: '$p'" >&2; exit 64 ;; esac
+  done
 fi
 
 # ---------------------------------------------------------------------------
@@ -79,6 +95,9 @@ if [ "$MODE" = bless ]; then
       fi
       echo "WARNING: bless: run rendered from uncommitted changes ($GIT_COMMIT), allowed by --allow-dirty" >&2 ;;
   esac
+  REC_ONLY=()
+  while IFS= read -r p; do REC_ONLY+=("$p"); done < <(only_lines "$RES")
+  [ ${#REC_ONLY[@]} -eq 0 ] || echo "bless: filtered run (only: ${REC_ONLY[*]}); references outside the filter are not touched" >&2
   if [ ${#BLESS_STATES[@]} -eq 0 ]; then
     while IFS= read -r st; do BLESS_STATES+=("$st"); done < <(
       awk -F'\t' 'NR>1 && $1 !~ /^#/ && ($8=="CHANGED"||$8=="SIZE-CHANGED"||$8=="NO-REF"||$8=="ORPHAN-REF"){print $1}' "$RES")
@@ -90,6 +109,9 @@ if [ "$MODE" = bless ]; then
     v="$(awk -F'\t' -v s="$st" 'NR>1 && $1==s{print $8}' "$RES")"
     if [ "$v" = RENDER-FAILED ]; then
       echo "REFUSED: bless: $st is RENDER-FAILED in results.tsv (no usable current/$st.png)" >&2; exit 1
+    fi
+    if [ "$v" = ORPHAN-REF ] && [ ${#REC_ONLY[@]} -gt 0 ] && ! matches_any "$st" "${REC_ONLY[@]}"; then
+      echo "REFUSED: bless: $st is ORPHAN-REF outside the run's filter (${REC_ONLY[*]})" >&2; exit 1
     fi
   done
   MACOS_V="$(awk -F': ' '/^macos:/{print $2}' "$INFO" | head -1)"
@@ -182,6 +204,7 @@ XCODEBUILD_V="$(xcodebuild -version 2>/dev/null | head -1 || true)"
   echo "locale: pinned on the test command line: ${PIN_ARGS[*]} (global AppleLocale=$LOCALE_GLOBAL; global AppleICUDateFormatStrings=$DATEFMT_GLOBAL)"
   echo "process_name: ${PROC_NAME:-swiftpm-testing-helper}"
   echo "rule: channel_tolerance=24 max_changed_pixels=0"
+  if [ ${#ONLY[@]} -gt 0 ]; then echo "filter: only ${ONLY[*]}"; else echo "filter: none (full suite)"; fi
 } > "$OUT/build-info.txt"
 
 # Two steps on purpose: a build failure exits 70 with build.log; the test step must compile nothing (--skip-build).
@@ -205,6 +228,7 @@ fi
 
 (cd "$ROOT" || exit 70
  export MACDASH_SNAPSHOTS="$OUT" CFFIXED_USER_HOME="$HOME_BENCH"
+ if [ ${#ONLY[@]} -gt 0 ]; then export MACDASH_SNAPSHOTS_ONLY="$(printf '%s\n' "${ONLY[@]}")"; else unset MACDASH_SNAPSHOTS_ONLY; fi
  export DYLD_FRAMEWORK_PATH="$PLAT/Library/Frameworks:$PLAT/Library/PrivateFrameworks" DYLD_LIBRARY_PATH="$PLAT/usr/lib"
  exec -a "$(basename "$TEST_EXE")" "$TEST_EXE" --test-bundle-path "$BUNDLE" --skip-build --filter SnapshotTests "$BUNDLE" \
    --testing-library swift-testing "${PIN_ARGS[@]}") > "$OUT/swift-test.log" 2>&1
@@ -213,6 +237,15 @@ rc=$?
 if ! grep -q '^# complete ' "$OUT/rendered.tsv" 2>/dev/null; then
   echo "ERROR: no complete rendered.tsv (test rc=$rc)" >&2; tail -30 "$OUT/swift-test.log" >&2; exit 70
 fi
+WANT="$(printf '%s\n' ${ONLY[@]+"${ONLY[@]}"})"; GOT="$(only_lines "$OUT/rendered.tsv")"
+if [ "$WANT" != "$GOT" ]; then
+  echo "ERROR: rendered.tsv records filter '$GOT' but --only was '$WANT': the test did not apply the filter" >&2; exit 70
+fi
+if [ ${#ONLY[@]} -gt 0 ] && grep -q '^# complete 0 states' "$OUT/rendered.tsv"; then
+  echo "ERROR: --only matched no state of the suite: ${ONLY[*]}" >&2; exit 64
+fi
+SCOPE=""
+[ ${#ONLY[@]} -eq 0 ] || SCOPE=" FILTERED only='${ONLY[*]}'"
 CMP_START=$(date +%s)
 "$VBTOOL" snap-compare --out "$OUT" --ref "$REF_DIR" || { echo "ERROR: snap-compare failed" >&2; exit 70; }
 echo "compare_seconds: $(( $(date +%s) - CMP_START ))" >> "$OUT/timing.txt"
@@ -224,13 +257,17 @@ count() { awk -F'\t' -v v="$1" 'NR>1 && $1 !~ /^#/ && $8==v{n++} END{print n+0}'
 SAME=$(count same); CHANGED=$(count CHANGED); SIZE=$(count SIZE-CHANGED); NOREF=$(count NO-REF); ORPHAN=$(count ORPHAN-REF)
 TOTAL=$(awk -F'\t' 'NR>1 && $1 !~ /^#/{n++} END{print n+0}' "$OUT/results.tsv")
 [ "$TOTAL" -gt 0 ] || { echo "ERROR: results.tsv has no state rows" >&2; exit 70; }
-# manifest rows without a state in this run (a renamed or removed state whose PNG is already gone)
+# manifest rows without a state in this run (a renamed or removed state whose PNG is already gone);
+# in a filtered run only manifest rows matching the filter count
 awk -F'\t' 'NR==FNR { if (FNR>1 && $1 !~ /^#/) seen[$1]=1; next } FNR>1 && $1 !~ /^#/ && !($1 in seen) { print $1 }' \
-  "$OUT/results.tsv" "$MANIFEST" > "$OUT/manifest-orphans.txt"
+  "$OUT/results.tsv" "$MANIFEST" | while IFS= read -r st; do
+  if [ ${#ONLY[@]} -eq 0 ] || matches_any "$st" "${ONLY[@]}"; then echo "$st"; fi
+done > "$OUT/manifest-orphans.txt"
 MORPHAN=$(wc -l < "$OUT/manifest-orphans.txt" | tr -d ' ')
 while IFS= read -r st; do
   echo "MANIFEST-ORPHAN: $st (in Tests/Snapshots/manifest.txt, not rendered by the suite)"
 done < "$OUT/manifest-orphans.txt"
+[ ${#ONLY[@]} -eq 0 ] || echo "FILTERED RUN: only states matching ${ONLY[*]}; references outside the filter were not checked. Not a full baseline check."
 if [ "$rc" -ne 0 ] && [ "$SAME" -eq "$TOTAL" ]; then
   echo "ERROR: swift test failed (rc=$rc) although every state is same" >&2; tail -30 "$OUT/swift-test.log" >&2; exit 70
 fi
@@ -238,12 +275,12 @@ if [ "$((TOTAL - SAME + MORPHAN))" -gt 0 ]; then
   if [ "$((TOTAL - SAME))" -gt 0 ]; then
     { head -1 "$OUT/results.tsv"; awk -F'\t' 'NR>1 && $1 !~ /^#/ && $8!="same"' "$OUT/results.tsv"; } > "$OUT/sheet-results.tsv"
     "$VBTOOL" sheet --results "$OUT/sheet-results.tsv" --ref "$REF_DIR" --norm "$OUT/current" --diff "$OUT/diff" \
-      --title "snapshots $(date '+%Y-%m-%d %H:%M') $GIT_COMMIT" --out "$OUT/contact-sheet.png" \
+      --title "snapshots $(date '+%Y-%m-%d %H:%M') $GIT_COMMIT$SCOPE" --out "$OUT/contact-sheet.png" \
       || { echo "ERROR: contact sheet failed" >&2; exit 70; }
     echo "contact sheet: $OUT/contact-sheet.png"
   fi
-  echo "SNAPSHOTS: same=$SAME changed=$CHANGED size=$SIZE noref=$NOREF orphan=$ORPHAN morphan=$MORPHAN run=$OUT"
+  echo "SNAPSHOTS:$SCOPE same=$SAME changed=$CHANGED size=$SIZE noref=$NOREF orphan=$ORPHAN morphan=$MORPHAN run=$OUT"
   exit 2
 fi
-echo "SNAPSHOTS: same=$SAME changed=$CHANGED size=$SIZE noref=$NOREF orphan=$ORPHAN morphan=$MORPHAN run=$OUT"
+echo "SNAPSHOTS:$SCOPE same=$SAME changed=$CHANGED size=$SIZE noref=$NOREF orphan=$ORPHAN morphan=$MORPHAN run=$OUT"
 exit 0
