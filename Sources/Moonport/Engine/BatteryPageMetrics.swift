@@ -23,6 +23,27 @@ struct BatteryPageMetrics: Equatable {
     static func clamp(_ lo: CGFloat, _ v: CGFloat, _ hi: CGFloat) -> CGFloat { min(max(v, lo), hi) }
 }
 
+/// BATTERY-PD-ROW: the adapter's USB PD row. Every profile sits in one row (no wrap), each mark in a slot of the
+/// same width with its bar on the slot's leading edge. Widths come from the profile strings only, never from layout.
+enum BatteryPDRow {
+    /// The "USB PD" label's leading pad, the gap on each side of the spacer between label and row, the design's mark
+    /// width (the slot never gets narrower) and the mark's bar plus its spacing to the text.
+    static let labelPad: CGFloat = 22, gap: CGFloat = 6, markFloor: CGFloat = 42, barAndSpacing: CGFloat = 9
+
+    /// Slot width that holds the widest mark: the bar plus the widest text line among the profiles.
+    static func slot(widestText: CGFloat) -> CGFloat { max(markFloor, barAndSpacing + widestText) }
+
+    /// Width of `count` slots with `spacing` between them.
+    static func rowWidth(count: Int, slot: CGFloat, spacing: CGFloat) -> CGFloat {
+        count > 0 ? CGFloat(count) * slot + CGFloat(count - 1) * spacing : 0
+    }
+
+    /// The right column's minimum: its leading pad, the label with its pad, both gaps, all `count` slots and 2 pt slack.
+    static func columnMinimum(count: Int, slot: CGFloat, label: CGFloat, spacing: CGFloat, columnPad: CGFloat) -> CGFloat {
+        columnPad + labelPad + label + 2 * gap + rowWidth(count: count, slot: slot, spacing: spacing) + 2
+    }
+}
+
 /// Column widths of one weighted row: `.intrinsic` is CSS `max-content`, `.fraction` is `minmax(min, weight fr)`.
 enum BatteryColumns {
     enum Column: Equatable {

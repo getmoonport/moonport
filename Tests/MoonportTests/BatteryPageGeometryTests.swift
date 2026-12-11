@@ -49,4 +49,18 @@ struct BatteryPageGeometryTests {
         #expect(w.count == 3 && near(w[0], 120) && near(w[1], 507.2) && near(w[2], 136))
         #expect(near(w.reduce(0, +) + 2 * 18.4, 800))
     }
+
+    /// BATTERY-PD-ROW: every profile in one row — the budget counts all of them, slots never go below the design width.
+    @Test func pdRowBudgetCountsAllProfiles() {
+        #expect(near(BatteryPDRow.slot(widestText: 20), 42))      // short strings keep the design's 42 pt
+        #expect(near(BatteryPDRow.slot(widestText: 36), 45))      // a wide "3.25 A" widens every slot
+        #expect(near(BatteryPDRow.rowWidth(count: 1, slot: 42, spacing: 2), 42))
+        #expect(near(BatteryPDRow.columnMinimum(count: 5, slot: 42, label: 38, spacing: 2, columnPad: 15), 307))
+        #expect(near(BatteryPDRow.columnMinimum(count: 6, slot: 42, label: 38, spacing: 2, columnPad: 15), 351))
+        // 6 profiles with a 44 pt slot fit the 900 pt window: card 844, board padding 2 x 16, a 16 pt legacy scrollbar,
+        // the two left columns' minimums 250 + 145 (BatteryBoard.columns) and two 16 pt column gaps.
+        let pd = BatteryPageMetrics(windowWidth: 900).pdSpacing
+        let third = BatteryPDRow.columnMinimum(count: 6, slot: 44, label: 40, spacing: pd, columnPad: 15)
+        #expect(250 + 145 + 2 * 16 + third <= 844 - 32 - 16)
+    }
 }

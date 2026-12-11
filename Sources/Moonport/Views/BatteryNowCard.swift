@@ -141,19 +141,29 @@ private struct BatteryValueLine<Content: View>: View {
 
 private enum BatteryBoard {
     static let spacing: CGFloat = 16
-    /// Leading pad of the right column, the "USB PD" label's own pad, one gap (the spacer between label and grid has one on each side) and one mark's width (B12).
-    static let rightPad: CGFloat = 15, pdLabelPad: CGFloat = 22, pdGap: CGFloat = 6, pdMark: CGFloat = 42
+    /// Leading pad of the right column (also part of the USB PD budget below).
+    static let rightPad: CGFloat = 15
 
-    /// The right column's minimum is its content budget: the "USB PD" label and four marks (as many as the Mac reports,
-    /// up to four) must fit beside each other at the narrowest window, scrollbar included, so the grid never drops to
-    /// three columns (B12). Beyond the minimum the column keeps its weight. Static per string, not a measured feedback.
+    /// Uniform USB PD slot: the bar plus the widest voltage (12 pt bold, the selected weight) or current (10.5 pt) line
+    /// among the profiles. Static per string (probe cache), not a measured feedback.
+    @MainActor static func pdSlot(_ profiles: [BatteryPDMark]) -> CGFloat {
+        let widest = profiles.reduce(CGFloat(0)) { w, p in
+            max(w,
+                ds3IdealWidth(key: "battery-pd-v|" + p.voltage) { Text(p.voltage).font(.system(size: 12, weight: .bold)) },
+                ds3IdealWidth(key: "battery-pd-a|" + p.current) { Text(p.current).font(.system(size: 10.5)) })
+        }
+        return BatteryPDRow.slot(widestText: widest)
+    }
+
+    /// The right column's minimum is its content budget: the "USB PD" label and every profile the Mac reports, in one
+    /// row, must fit beside each other at the narrowest window, scrollbar included (BATTERY-PD-ROW replaces B12's
+    /// second row). Beyond the minimum the column keeps its weight. Static per string, not a measured feedback.
     @MainActor static func columns(live: BatteryLiveModel, metrics: BatteryPageMetrics) -> [BatteryColumns.Column] {
         var third: CGFloat = 220
         if let a = live.adapter, !a.profiles.isEmpty {
-            let n = CGFloat(min(a.profiles.count, 4))
             let label = ds3IdealWidth(key: "battery-usb-pd|" + L.batUsbPD) { Text(L.batUsbPD).font(.system(size: 11, weight: .semibold)) }
-            let need = rightPad + pdLabelPad + label + 2 * pdGap + n * pdMark + (n - 1) * metrics.pdSpacing + 2
-            third = max(third, need)
+            third = max(third, BatteryPDRow.columnMinimum(count: a.profiles.count, slot: pdSlot(a.profiles), label: label,
+                                                          spacing: metrics.pdSpacing, columnPad: rightPad))
         }
         return [.fraction(weight: 1.1, min: 250), .fraction(weight: 0.7, min: 145), .fraction(weight: 1, min: third)]
     }
@@ -280,19 +290,17 @@ private struct BatteryAdapterBlock: View {
                 }
             }
             if !adapter.profiles.isEmpty {
-                HStack(alignment: .center, spacing: BatteryBoard.pdGap) {
-                    Text(L.batUsbPD).font(.system(size: 11, weight: .semibold)).foregroundStyle(DS3.inkSoft).padding(.leading, BatteryBoard.pdLabelPad)
+                HStack(alignment: .center, spacing: BatteryPDRow.gap) {
+                    Text(L.batUsbPD).font(.system(size: 11, weight: .semibold)).foregroundStyle(DS3.inkSoft).padding(.leading, BatteryPDRow.labelPad)
                         .fixedSize()
                     Spacer(minLength: 0)
                     BatteryMetricsReader(width: width) { metrics in
-                        // Four marks per row, fewer when the column is too narrow for the "USB PD" label beside them.
-                        ViewThatFits(in: .horizontal) {
-                            ForEach([4, 3, 2], id: \.self) { cols in
-                                LazyVGrid(columns: Array(repeating: GridItem(.fixed(42), spacing: metrics.pdSpacing),
-                                                         count: min(adapter.profiles.count, cols)), spacing: 4) {
-                                    ForEach(Array(adapter.profiles.enumerated()), id: \.offset) { _, p in BatteryPDMarkView(mark: p) }
-                                }
-                                .fixedSize(horizontal: true, vertical: false)
+                        // Every profile in one row, each mark in the same slot with its bar on the slot's leading edge.
+                        // The column budget (BatteryBoard.columns) reserves this row's width at the narrowest window.
+                        let slot = BatteryBoard.pdSlot(adapter.profiles)
+                        HStack(spacing: metrics.pdSpacing) {
+                            ForEach(Array(adapter.profiles.enumerated()), id: \.offset) { _, p in
+                                BatteryPDMarkView(mark: p).frame(width: slot, alignment: .leading)
                             }
                         }
                         .accessibilityElement(children: .contain)
