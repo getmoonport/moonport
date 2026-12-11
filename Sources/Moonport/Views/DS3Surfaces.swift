@@ -209,6 +209,9 @@ struct DS3Appear: ViewModifier {
     /// holds on a host with Reduce Motion on (the GitHub runner has it on).
     @MainActor static var entranceStarts = 0
     @State private var shown = false
+    /// ENTRANCE-GPU-COST A2: true once the entrance was decided (first geometry callback, the 0.1 s fallback, or Reduce
+    /// Motion / harness in `onAppear`); later callbacks change nothing, so a resize after mount has no effect.
+    @State private var started = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
@@ -216,14 +219,42 @@ struct DS3Appear: ViewModifier {
             .opacity(shown ? 1 : 0)
             .scaleEffect(shown ? 1 : scale)
             .offset(shown ? .zero : offset)
+            // After the transforms: reads the resting layout frame in one unscaled space (D3).
+            .onGeometryChange(for: Bool.self, of: { [started] proxy in
+                // Decided once: later scroll and resize updates do no coordinate work.
+                started ? false : EntranceFold.startsBelowFold(minY: proxy.frame(in: .scrollView).minY,
+                                                               visibleHeight: proxy.bounds(of: .scrollView)?.height)
+            }) { below in
+                decide(belowFold: below)
+            }
             .onAppear {
                 Self.entranceStarts += 1
                 if reduceMotion || DS3Motion.isFrozen {
+                    started = true
                     shown = true
-                } else {
-                    withAnimation(animation.delay(delay)) { shown = true }
                 }
             }
+            .task {
+                guard !started else { return }
+                // No geometry callback within 0.1 s: animate as before (D4).
+                guard (try? await Task.sleep(for: .milliseconds(100))) != nil else { return }
+                decide(belowFold: false)
+            }
+    }
+
+    /// Cards starting below the fold are shown at once without animation (nobody sees them); every other card animates.
+    private func decide(belowFold: Bool) {
+        guard !started else { return }
+        started = true
+        if reduceMotion || DS3Motion.isFrozen {
+            shown = true
+        } else if belowFold {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { shown = true }
+        } else {
+            withAnimation(animation.delay(delay)) { shown = true }
+        }
     }
 }
 
