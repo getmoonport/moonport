@@ -286,14 +286,41 @@ extension SerialTests {
             #expect(fake.collectCalls == 2)
         }
         // R7: a failed read keeps the old values
-        @Test func aFailedVolumeReadKeepsTheOldValues() async {
-            let (c, host, fake, _) = make()
+        @Test func aFailedVolumeReadKeepsTheOldValues() async throws {
+            let (c, host, fake, clock) = make()
             let old = fake.disks
             host.report.smart = old
+            c.markUpdated()
+            let seed = try #require(c.updatedAt)
             fake.disks = []; fake.tmDest = nil
             c.volumesChanged()
             await c.volumeReadTask?.value
             #expect(host.report.smart == old && fake.recorded.isEmpty)
+            #expect(fake.collectCalls == 2 && clock.now > seed)
+            #expect(c.updatedAt == seed)
+
+            // Only the follow-up succeeds, with the same disks as before.
+            clock.onSleep = { [weak c] _ in
+                guard fake.collectCalls == 3 else { return }
+                #expect(c?.updatedAt == seed)
+                fake.disks = old
+            }
+            c.volumesChanged()
+            await c.volumeReadTask?.value
+            clock.onSleep = { _ in }
+            #expect(fake.collectCalls == 4 && host.report.smart == old && fake.recorded.isEmpty)
+            #expect(c.updatedAt == clock.now && clock.now > seed)
+        }
+        @Test func aFailedVolumeReadWithoutATimestampStillRecordsDestination() async {
+            let (c, host, fake, _) = make()
+            let old = host.report.smart
+            #expect(c.updatedAt == nil)
+            fake.disks = []; fake.tmDest = .some(nil)
+            c.volumesChanged()
+            await c.volumeReadTask?.value
+            #expect(fake.collectCalls == 2 && host.report.smart == old)
+            #expect(c.updatedAt == nil)
+            #expect(fake.recorded.count == 2 && fake.recorded == [.some(nil), .some(nil)])
         }
         @Test func stopCancelsTheVolumeRead() async {
             let (c, host, fake, _) = make()
