@@ -22,9 +22,36 @@ for a in "$@"; do
   ep="$a"; break
 done
 if [ -e "$GATE_FIXTURE/FAIL" ]; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi
+# Keep the CI filters before stripping the query for the fixture filename.
+event=""
+sha=""
+filter=""
+IFS='&' read -r -a params <<<"${ep#*\?}"
+for param in "${params[@]}"; do
+  case "$param" in
+    event=*) event="${param#event=}" ;;
+    head_sha=*) sha="${param#head_sha=}" ;;
+    filter=*) filter="${param#filter=}" ;;
+  esac
+done
 f="$GATE_FIXTURE/$(printf '%s' "${ep%%\?*}" | tr '/' '_')"
 if [ ! -f "$f" ]; then echo "HTTP 404: Not Found ($ep)" >&2; exit 1; fi
-cat "$f"
+case "${ep%%\?*}" in
+  */actions/workflows/ci.yml/runs)
+    # Missing filters return every matching decoy, just as the API would.
+    awk -v event="$event" -v sha="$sha" '
+      NF && (!length(event) || $5 == event) && (!length(sha) || "x" $6 == "x" sha) {
+        print $1, $2, $3, $4
+      }' "$f" ;;
+  */actions/runs/*/jobs)
+    if [ "$filter" != latest ] || [ "$3" != --jq ] ||
+       [ "$4" != '.jobs[] | select(.name == "build-and-check") | .conclusion // "none"' ]; then
+      echo "expected latest build-and-check job query" >&2
+      exit 1
+    fi
+    awk '$1 == "build-and-check" { print $2 }' "$f" ;;
+  *) cat "$f" ;;
+esac
 STUB
 chmod +x "$tmp/bin/gh"
 
@@ -66,27 +93,53 @@ jobs_of() { echo "repos_o_r_actions_runs_$1_jobs"; }
 cmp_of() { echo "repos_o_r_compare_$1...$S"; }
 
 # --- ci-passed
-put ci-ok "$RUNS" "101 completed success main"
-put ci-ok "$(jobs_of 101)" "success"
+put ci-ok "$RUNS" "101 completed success main push $S"
+put ci-ok "$(jobs_of 101)" "build-and-check success"
 gate_case ci-ok 0 "OK — build-and-check succeeded" ci-passed "$S"
 
 put ci-missing "$RUNS" ""
 gate_case ci-missing 1 "no push-event run of ci.yml exists" ci-passed "$S"
 
-put ci-failed "$RUNS" "102 completed failure main"
+put ci-failed "$RUNS" "102 completed failure main push $S"
 gate_case ci-failed 1 "has a successful build-and-check job" ci-passed "$S"
 
-put ci-running "$RUNS" "103 in_progress none main"
+put ci-running "$RUNS" "103 in_progress none main push $S"
 gate_case ci-running 1 "in_progress" ci-passed "$S"
 
-put ci-job-missing "$RUNS" "104 completed success main"
+put ci-job-missing "$RUNS" "104 completed success main push $S"
 put ci-job-missing "$(jobs_of 104)" ""
 gate_case ci-job-missing 1 "no such job" ci-passed "$S"
 
-put ci-second-run "$RUNS" "105 completed failure release/2.3
-106 completed success main"
-put ci-second-run "$(jobs_of 106)" "success"
+put ci-second-run "$RUNS" "105 completed failure release/2.3 push $S
+106 completed success main push $S"
+put ci-second-run "$(jobs_of 106)" "build-and-check success"
 gate_case ci-second-run 0 "push-event run 106" ci-passed "$S"
+
+put ci-release "$RUNS" "107 completed success release/2.3 push $S"
+put ci-release "$(jobs_of 107)" "build-and-check success"
+gate_case ci-release 0 "push-event run 107" ci-passed "$S"
+
+put ci-pr-only "$RUNS" "108 completed success main pull_request $S"
+put ci-pr-only "$(jobs_of 108)" "build-and-check success"
+gate_case ci-pr-only 1 "no push-event run of ci.yml exists" ci-passed "$S"
+
+put ci-wrong-sha "$RUNS" "109 completed success main push $M"
+put ci-wrong-sha "$(jobs_of 109)" "build-and-check success"
+gate_case ci-wrong-sha 1 "no push-event run of ci.yml exists" ci-passed "$S"
+
+put ci-cancelled "$RUNS" "110 completed cancelled main push $S"
+put ci-cancelled "$(jobs_of 110)" "build-and-check success"
+gate_case ci-cancelled 1 "has a successful build-and-check job" ci-passed "$S"
+
+for conclusion in skipped cancelled; do
+  put "ci-job-$conclusion" "$RUNS" "111 completed success main push $S"
+  put "ci-job-$conclusion" "$(jobs_of 111)" "build-and-check $conclusion"
+  gate_case "ci-job-$conclusion" 1 "got: $conclusion" ci-passed "$S"
+done
+
+put ci-unrelated "$RUNS" "112 completed success main push $S"
+put ci-unrelated "$(jobs_of 112)" "agent-config success"
+gate_case ci-unrelated 1 "no such job" ci-passed "$S"
 
 put ci-api-error FAIL "x"
 gate_case ci-api-error 2 "after 3 attempts" ci-passed "$S"
