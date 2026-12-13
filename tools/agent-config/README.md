@@ -3,17 +3,17 @@
 Generates `AGENTS.md` (read by Codex and other agent harnesses) from `CLAUDE.md` (read by Claude Code), and links skills.
 Python 3.9+, standard library only.
 
-## Profiles
+## Legacy profiles
 - Project: `python3 -I agent_config.py --root DIR` writes `DIR/AGENTS.md` from `DIR/CLAUDE.md`. Optional config:
   `DIR/.claude/agent-config.json`. Skill links go to `DIR/.agents/skills/`.
 - Global: `python3 -I agent_config.py --global` writes `~/.codex/AGENTS.md` from `~/.claude/CLAUDE.md`. Config:
-  `global.json` next to this tool. Needs an existing `~/.codex`. Skill links go to `~/.agents/skills/`.
+  `~/.claude/tools/agent-config/global.json`. Needs an existing `~/.codex`. Skill links go to `~/.agents/skills/`.
 - `--check` reports drift and never writes.
 
 Output = marker line + source with the configured rewrites applied + a fixed closing section that says Claude Code's
 hooks and permission rules do not run under other harnesses. Project output of 32 768 bytes or more is refused.
 
-## Config
+## Legacy config
 ```json
 {
   "rewrites": [
@@ -46,6 +46,118 @@ listed skill name; `--global` runs with `CODEX_HOME` set elsewhere or without `~
 Each listed skill becomes a relative symlink `<skills_out>/<name>` -> `../../.claude/skills/<name>`. The skill needs a
 `SKILL.md` with frontmatter and a non-empty `description`. Managed links that are no longer listed are removed.
 Unmanaged entries are never touched.
+
+## Installed split checks
+
+Use `{"split": true, "skills": []}` in each migrated profile's config. The selector excludes
+`rewrites`. Both commands validate the same source at `~/.claude/tools/agent-config/source`
+and render the complete preview in memory. Each compares installed bytes in its own scope
+and checks the configured skill links. Neither command installs or repairs anything.
+
+```sh
+python3 -I agent_config.py --global --check
+python3 -I agent_config.py --root DIR --check
+```
+
+- Global compares worker and main instructions under both `~/.claude` and `~/.codex`,
+  Claude Markdown and Codex TOML cards under the respective `agents/` directories, and
+  `~/.codex/hooks/orchestrator-context.sh` including its owner execute bit.
+- Project compares `CLAUDE.md`, `AGENTS.md`, `.claude/ORCHESTRATOR.md` and
+  `.codex/ORCHESTRATOR.md`. A legacy project needs no split source or global config.
+
+Private gates append `--require-split` to either command to reject a missing or downgraded
+selector even when all generated documents have been removed. The checker also refuses
+legacy generation over documents with a split notice. Missing, edited or extra role files
+and other output drift return 1. Unsafe paths, overrides, invalid inputs and attempts to
+write a split profile return 2. Additional unrelated settings and hooks are left alone.
+
+## Private split preview
+
+These commands validate an offline source tree and render both audiences. Use an existing private
+parent directory and an unused preview name. The second command is read-only.
+
+```sh
+python3 -B agent_config.py --split SOURCE --preview NEWDIR
+python3 -B agent_config.py --split SOURCE --preview NEWDIR --check
+```
+
+Neither mode reads the user's home, loads skills, runs the startup script, installs files or launches
+agents. Both reject traversal, symlinks, source/output overlap and shadow overrides. Generation
+validates every output in memory before exclusive creation under a new 0700 directory. Files are
+0600 except the 0700 startup script. If writing fails, cleanup is limited to entries just created.
+Use trusted, quiescent directories. There is no locking against concurrent filesystem changes.
+Exit 0 means generated or clean. Check reports missing, extra or edited paths and returns 1 on drift.
+Invalid data, unsafe destinations, I/O errors and usage errors return 2. Generation never repairs drift.
+
+### Source layout
+
+Use UTF-8 with LF. Each nonempty section is separated by a blank line. Generated text ends in one LF.
+The loader accepts only these files. Here `T` stands for `claude` or `codex`.
+
+- `shared/{global,orchestrator}.md` precedes `runtime/T/{global,orchestrator}.md`.
+  The global file becomes `T/CLAUDE.md` or `T/AGENTS.md`. Main-session instructions become
+  `T/ORCHESTRATOR.md`. Put `<!-- ROSTER -->` alone on one line in the shared main file exactly once.
+  Claude receives a B1 pointer and the contents of `runtime/claude/part-b.md` at the end.
+  Codex receives a sorted list of active bindings.
+- `project/{global,orchestrator}.md` produces `docs/{CLAUDE,AGENTS}.md` and
+  `docs/.T/ORCHESTRATOR.md`. Optional `runtime/T/project-{global,orchestrator}.md` files
+  append only to the corresponding project documents.
+- `runtime/codex/orchestrator-context.sh` becomes `codex/hooks/orchestrator-context.sh`.
+  The preview contains only the changed script. Its helper library, configuration, tools and
+  registration require separate verification.
+- `roles/NAME.md` starts with a single JSON object on line one and continues with the body.
+  The stem uses lowercase ASCII letters and digits with single hyphens between segments,
+  starting with a letter. Give exactly `description` (one line, model-free), `writes`
+  (`none`, `scratch`, `spec`, `assigned`), `requires` (unique list drawn from `read`, `search`,
+  `shell`, `write`, `web`, `gui`, `wait`, `judge-audit`) and `extends` (null or another stem).
+  A reference prepends the resolved body only. Missing and cyclic references fail validation.
+- `targets/T.json` maps every stem exactly once to `status` (`active`, `held`, `absent`), `reason`
+  (empty for active, required otherwise), `model`, `effort`, `frontmatter`, `extra`.
+  Absent roles have null model and effort, empty tail and extra, and no card. Held cards carry
+  their reason. Each present card appends its target's extra text. Effort is one of `low`,
+  `medium`, `high`, `xhigh`, `max`. Targets configure effort independently.
+  Claude requires a full model ID and a verbatim LF-terminated frontmatter tail with optional
+  leading comments and positive maxTurns, a tools list and PreToolUse command blocks in the
+  supported card format. Codex requires `inherit` and an empty tail. Its TOML has only name,
+  description, model_reasoning_effort and developer_instructions. Cards go to `T/agents/`.
+
+Duplicate JSON keys, extra fields, malformed cards, unresolved template markers and recognizable
+unsupported tool and enforcement claims in rendered text are errors. This text check is heuristic.
+Compare the roster, assignments, holds, tools, limits, commands and source hashes with an approved
+baseline separately. Declarations alone cannot establish enforcement. Each generated project
+worker document must be under 32768 UTF-8 bytes. The combined global and project sizes are reported
+against the same reference budget. Actual loader limits and context delivery need runtime evidence.
+
+### Local assignment check
+
+Call `preflight(source, request, first_turn=None)` from Python 3.9 or newer. For example, with
+a synthetic `reader` role and supplied evidence, run the following from the generator directory.
+
+```python
+from agent_config import preflight
+
+request = dict(target="codex", role="reader", model="example", effort="medium",
+               runtime_model={"agent_default": "example", "parent": "other"},
+               runtime_effort="high", capabilities=["read"], writes="none", allowed_writes=[])
+report = preflight("SOURCE", request, first_turn={"role": "reader", "model": "example",
+                                                 "effort": "medium"})
+```
+
+Pass the desired model and effort separately from evidence of runtime settings. Each runtime
+field accepts a resolved default string, null, or an object. Supply Codex `explicit`, `agent_default`
+and `parent` in descending precedence. Supply Claude `environment` and `parent` to account for
+environment overrides. Resolve fields independently. A configured value wins over a default.
+Only an explicit `inherit` takes the runtime model. A conflicting explicit selection is reported.
+A Claude environment override changes the prediction and flags any conflict with the pin.
+Supply actual available capabilities and authorized scopes as lists. Only `none` needs no grant.
+Every other requested scope must equal the role scope and appear in the grant.
+
+The result gives `resolved` (role, model, effort), `reasons`, and separate `configuration` and
+`observation` values of `match`, `conflict` or `unverified`. A missing observation stays unverified.
+A known conflict takes precedence over other missing evidence. Invalid schemas and unknown roles
+raise `ConfigError`. Before relying on any prediction, compare the approved rendered cards with
+the actual deployed cards and verify the loader, runtime settings and protections independently.
+A match supplies no launch authority. Activation remains a separate decision.
 
 ## Vendoring
 The code repo carries a byte-identical copy of this directory's three files (`agent_config.py`,

@@ -6,8 +6,9 @@ Purpose: keep `AGENTS.md` (read by Codex and other agent harnesses) in sync with
 enforces this rule" so that it is true outside Claude Code, and linking skills.
 
 Usage:
-    python3 -I agent_config.py --root DIR [--check]
-    python3 -I agent_config.py --global [--check]
+    python3 -I agent_config.py --root DIR [--check [--require-split]]
+    python3 -I agent_config.py --global [--check [--require-split]]
+    python3 -I agent_config.py --split SOURCE --preview NEWDIR [--check]
 
 Exit codes:
     0  up to date (or written)
@@ -121,17 +122,17 @@ def global_profile() -> Profile:
     )
 
 
-def load_config(path: Path) -> Tuple[List[Tuple[str, str]], List[str]]:
+def load_config(path: Path) -> Tuple[List[Tuple[str, str]], List[str], bool]:
     if not os.path.lexists(path):
-        return [], []
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except json.JSONDecodeError as e:
-        raise ConfigError(f"{path}: malformed JSON: {e}")
-    if not isinstance(data, dict):
-        raise ConfigError(f"{path}: top level must be a JSON object")
+        return [], [], False
+    _require(path.is_file(), f"{path}: expected a config file")
+    data = _json_object(path.read_text(encoding="utf-8"), path)
+    split = "split" in data
+    if split:
+        _require(data["split"] is True and "rewrites" not in data,
+                 f"{path}: split must be true and excludes rewrites")
     for key in data:
-        if key not in ("rewrites", "skills"):
+        if key not in ("rewrites", "skills", "split"):
             raise ConfigError(f"{path}: unknown key {key!r}")
     rewrites: List[Tuple[str, str]] = []
     raw = data.get("rewrites", [])
@@ -155,7 +156,7 @@ def load_config(path: Path) -> Tuple[List[Tuple[str, str]], List[str]]:
         if name in seen:
             raise ConfigError(f"{path}: skills[{i}] duplicates {name!r}")
         seen.add(name)
-    return rewrites, list(skills)
+    return rewrites, list(skills), split
 
 
 def is_claim(line: str) -> bool:
@@ -242,22 +243,16 @@ def _is_managed_link(p: Path) -> bool:
     return re.fullmatch(re.escape(LINK_PREFIX) + SKILL_NAME, os.readlink(p)) is not None
 
 
-def plan(profile: Profile):
-    """Return (actions, notes, desired). Performs no writes."""
-    for d in profile.no_symlink_dirs:
-        if d.is_symlink():
-            raise ConfigError(f"refusing to write through symlinked {profile.display(d)}")
+def plan_document(profile: Profile, rewrites):
     override = profile.out_doc.with_name("AGENTS.override.md")
     if os.path.lexists(override):
         raise ConfigError(f"{profile.display(override)} exists and would shadow the generated file; move it away first")
-    rewrites, skills = load_config(profile.config)
     desired = render(profile, rewrites)
     nbytes = len(desired.encode())
     if profile.size_cap and nbytes >= profile.size_cap:
         raise ConfigError(f"generated {profile.display(profile.out_doc)} is {nbytes} bytes, at or over the {profile.size_cap} byte cap")
 
     actions = []
-    notes = []
     out = profile.out_doc
     if os.path.lexists(out):
         managed = False
@@ -274,6 +269,11 @@ def plan(profile: Profile):
     else:
         actions.append(("write", out))
 
+    return actions, desired
+
+
+def plan_skills(profile: Profile, skills):
+    actions, notes = [], []
     for name in skills:
         check_skill(profile, name)
     out_dir = profile.skills_out
@@ -300,7 +300,7 @@ def plan(profile: Profile):
     for name in skills:
         if name not in existing:
             actions.append(("link", out_dir / name))
-    return actions, notes, desired
+    return actions, notes
 
 
 def apply(profile: Profile, actions, desired: str) -> None:
@@ -326,20 +326,561 @@ def apply(profile: Profile, actions, desired: str) -> None:
             os.unlink(path)
 
 
+# The renderer and preview operate only on the supplied source tree.
+_TARGETS = ("claude", "codex")
+_ROLE_PATH = re.compile(r"roles/([a-z][a-z0-9]*(?:-[a-z0-9]+)*)\.md")
+_CAPABILITIES = set("read search shell write web gui wait judge-audit".split())
+_SCOPES = {"none", "scratch", "spec", "assigned"}
+_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+_ROSTER = "<!-- ROSTER -->"
+_STARTUP = "codex/hooks/orchestrator-context.sh"
+
+
+def _require(condition, message):
+    if not condition:
+        raise ConfigError(message)
+
+
+def _json_object(text, label):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            _require(key not in result, f"{label}: duplicate key {key!r}")
+            result[key] = value
+        return result
+
+    try:
+        obj = json.loads(text, object_pairs_hook=unique)
+    except (ValueError, RecursionError) as e:
+        raise ConfigError(f"{label}: invalid JSON: {e}")
+    _require(isinstance(obj, dict), f"{label}: expected an object")
+    return obj
+
+
+def _names(values, choices, label):
+    _require(isinstance(values, list)
+             and all(isinstance(x, str) and x in choices for x in values)
+             and len(set(values)) == len(values), f"{label}: expected unique allowed names")
+
+
+def _text(value, label, optional=False):
+    _require(isinstance(value, str) and (optional or value.strip())
+             and not re.search(r"[\x00-\x08\x0b-\x1f\x7f]", value),
+             f"{label}: expected UTF-8 text with LF line endings")
+    value.encode("utf-8")  # Also reject escaped lone surrogates from JSON.
+    return value
+
+
+def _absolute(value):
+    path = Path(value)
+    _require(value and ".." not in path.parts, f"unsafe path: {value!r}")
+    path = path.absolute()
+    for part in (*reversed(path.parents), path):
+        _require(not part.is_symlink(), f"refusing symlink: {part}")
+    return path
+
+
+def _tree(root):
+    """Walk real directories only, including empty ones in drift detection."""
+    entries = {}
+
+    def visit(directory):
+        for entry in directory.iterdir():
+            _require(not entry.is_symlink(), f"refusing symlink: {entry}")
+            _require(entry.name.lower() not in ("agents.override.md", "claude.override.md"),
+                     f"shadow override: {entry}")
+            is_dir = entry.is_dir()
+            _require(is_dir or entry.is_file(), f"unsafe entry: {entry}")
+            entries[str(entry.relative_to(root))] = is_dir
+            if is_dir:
+                visit(entry)
+
+    visit(root)
+    return entries
+
+
+def _layout(paths):
+    result = {name: False for name in paths}
+    for name in paths:
+        for parent in Path(name).parents:
+            if parent != Path("."):
+                result[str(parent)] = True
+    return result
+
+
+def _inputs(root):
+    actual = _tree(root)
+    required = {name for name in actual if _ROLE_PATH.fullmatch(name)}
+    _require(required, "missing roles")
+    required.update(("runtime/claude/part-b.md", "runtime/codex/orchestrator-context.sh"))
+    optional = set()
+    for target in _TARGETS:
+        required.add(f"targets/{target}.json")
+        for file in ("global.md", "orchestrator.md"):
+            required.update((f"shared/{file}", f"project/{file}", f"runtime/{target}/{file}"))
+            optional.add(f"runtime/{target}/project-{file}")
+    expected = _layout(required | (optional & actual.keys()))
+    for name in sorted(expected.keys() | actual.keys()):
+        _require(expected.get(name) == actual.get(name),
+                 f"unexpected, missing or wrong file type: {name}")
+    return {name: _text((root / name).read_bytes().decode("utf-8"), name,
+                        optional=name.startswith("runtime/") and name.endswith(".md")
+                        and not name.endswith("part-b.md"))
+            for name, is_dir in actual.items() if not is_dir}
+
+
+# Parse only the frozen card dialect. Never evaluate YAML, commands or their paths.
+_TOOLS = set("Read Grep Glob Write Edit Bash Monitor TaskStop WebSearch WebFetch".split())
+_HOOK = re.compile(
+    r'    - matcher: "([a-zA-Z|]+)"\n'
+    r'      hooks:\n'
+    r'        - type: command\n'
+    r'          command: "/(?:[A-Za-z0-9._-]+/)+'
+    r'(docs|early-write|readonly|write-scope)-guard\.sh( --scratchpad-only)?"\n'
+)
+
+
+def _tail(text, name):
+    error = f"{name}: malformed Claude frontmatter"
+    header = re.match(r"(?:#[^\n]*\n)*(?:maxTurns: [1-9][0-9]*\n)?"
+                      r"tools: ([A-Za-z, ]+)\nhooks:\n  PreToolUse:\n", text)
+    _require(header and "/../" not in text, error)
+    _names(header[1].split(", "), _TOOLS, error)
+    pos = header.end()
+    commands = set()
+    while pos < len(text):
+        hook = _HOOK.match(text, pos)
+        _require(hook and hook[2] not in commands
+                 and (not hook[3] or hook[2] == "write-scope"), error)
+        _names(hook[1].split("|"), _TOOLS, error)
+        commands.add(hook[2])
+        pos = hook.end()
+    _require("docs" in commands, error)
+
+
+def _roles(inputs):
+    roles = {}
+    pieces = {}
+    names = {Path(key).stem for key in inputs if _ROLE_PATH.fullmatch(key)}
+    for name in sorted(names):
+        first, newline, body = inputs[f"roles/{name}.md"].partition("\n")
+        meta = _json_object(first, name)
+        _require(newline and set(meta) == {"description", "writes", "requires", "extends"},
+                 f"{name}: invalid role fields")
+        description = _text(meta["description"], name)
+        _require("\n" not in description and not re.search(
+            r"\b(?:sonnet|opus|haiku|fable|claude-\w+|gpt-\w+)\b", description, re.I),
+            f"{name}: expected a single-line description without a model")
+        _names([meta["writes"]], _SCOPES, name)
+        _names(meta["requires"], _CAPABILITIES, name)
+        parent = meta["extends"]
+        _require(parent is None or isinstance(parent, str) and parent in names,
+                 f"{name}: invalid body reference")
+        _require(parent or body.strip(), f"{name}: empty role body")
+        roles[name], pieces[name] = meta, body
+
+    bodies = {}
+
+    def resolve(name, chain):
+        _require(name not in chain, f"{name}: cyclic body reference")
+        if name not in bodies:
+            parent = roles[name]["extends"]
+            prefix = resolve(parent, chain + [name]) if parent else ""
+            bodies[name] = _join(prefix, pieces[name])
+        return bodies[name]
+
+    for name in roles:
+        resolve(name, [])
+    return roles, bodies
+
+
+def _bindings(inputs, roles):
+    bindings = {}
+    for target in _TARGETS:
+        table = _json_object(inputs[f"targets/{target}.json"], target)
+        _require(table.keys() == roles.keys(), f"{target}: unexpected or missing role")
+        bindings[target] = table
+        for name, item in table.items():
+            label = f"{target}/{name}"
+            _require(isinstance(item, dict) and set(item) ==
+                     {"status", "reason", "model", "effort", "frontmatter", "extra"},
+                     f"{label}: invalid binding fields")
+            status = item["status"]
+            _require(status in ("active", "held", "absent"), f"{label}: invalid status")
+            reason = _text(item["reason"], label, optional=status == "active")
+            _require("\n" not in reason and (not reason or status != "active"),
+                     f"{label}: invalid reason")
+            extra = _text(item["extra"], label, optional=True)
+            tail = _text(item["frontmatter"], label, optional=True)
+            model, effort = item["model"], item["effort"]
+            if status == "absent":
+                _require(model is effort is None and not extra and not tail, f"{label}: absent binding")
+                continue
+            _names([effort], _EFFORTS, label)
+            if target == "claude":
+                _require(isinstance(model, str) and re.fullmatch(r"claude-[a-z0-9]+(?:-[a-z0-9]+)+", model),
+                         f"{label}: expected a full model ID")
+                _tail(tail, name)
+            else:
+                _require(model == "inherit" and not tail, f"{label}: invalid inherited binding")
+    return bindings
+
+
+def _join(*pieces):
+    return "\n\n".join(s.strip("\n") for s in pieces if s.strip()) + "\n"
+
+
+def _card(target, name, role, body, binding):
+    description = role["description"]
+    if binding["status"] == "held":
+        description = "ON HOLD. " + binding["reason"] + " " + description
+    body = _join(body, binding["extra"])
+    effort = binding["effort"]
+    quoted = json.dumps(description, ensure_ascii=False)
+    if target == "claude":
+        return (f"---\nname: {name}\ndescription: {quoted}\nmodel: {binding['model']}\n"
+                f"effort: {effort}\n{binding['frontmatter']}---\n\n{body}")
+    # JSON basic strings use the TOML escapes needed for quotes, backslashes and LF.
+    return (f'name = "{name}"\ndescription = {quoted}\nmodel_reasoning_effort = "{effort}"\n'
+            f'developer_instructions = {json.dumps(body, ensure_ascii=False)}\n')
+
+
+_UNRESOLVED = re.compile(
+    r"<!--\s*(?:ROSTER|[A-Z][A-Z0-9_ -]*)\s*-->|{{[^{}]*}}|@@[A-Z_]+@@|__ROSTER__"
+)
+_CLAIM = re.compile(
+    r"\b(?:hooks?|guards?|pretooluse)\b(?:\s+(?:is|are|will|always|automatically|mechanically|"
+    r"strictly|currently|actively|already|also|now))*\s+"
+    r"(?:enforc|attach|block|den(?:y|ies|ied)|reject|refus|prevent|guarantee|restrict|stop)\w*"
+    r"|\b(?:enforced|blocked|prevented|refused|denied|rejected)\s+by\s+(?:an? |the )?"
+    r"(?:[\w-]+[ -])?(?:hook|guard)s?\b"
+    r"|\b(?:you have (?:no |access to )?|you lack |your )(?:edit|write|bash|read|websearch)\b"
+    r"|\b(?:write|edit|bash|read|websearch) (?:tool )?is (?:un)?available\b"
+    r"|\b(?:this|it) is (?:mechanically )?enforced\b", re.I
+)
+_CODEX_LEAK = re.compile(
+    r"\bpretooluse\b|\.(?:claude|codex)/hooks/[\w-]+-guard|"
+    r"\.codex/(?:tools/judge-audit\.py|projects/)|/private/tmp/codex-<uid>|"
+    r"\b(?:docs|readonly|write-scope|early-write|read-window)-guard(?:\.sh)?\b", re.I
+)
+
+
+def _validate_final(path, text):
+    _require(not _UNRESOLVED.search(text), f"{path}: unresolved marker")
+    if path.endswith(".toml"):
+        # Check decoded values too, even when escapes split a phrase across lines.
+        text = "\n".join(json.loads(line.split(" = ", 1)[1]) for line in text.rstrip("\n").split("\n"))
+    normalized = " ".join(text.replace(chr(96), "").replace("*", "").split())
+    _require(not _CLAIM.search(normalized), f"{path}: unsupported tool or enforcement claim")
+    if "codex/" in path or path.endswith("AGENTS.md"):
+        _require(not _CODEX_LEAK.search(normalized), f"{path}: unsupported Codex guard or helper")
+    if "/agents/" not in path and path.endswith(".md"):
+        _require(text.count(MARKER_PREFIX) == 1, f"{path}: invalid generated notice")
+
+
+def _render_split(inputs, roles, bodies, bindings):
+    out = {}
+    main = inputs["shared/orchestrator.md"]
+    _require(main.count(_ROSTER) == 1 and _ROSTER in main.split("\n"),
+             "shared/orchestrator.md: expected one standalone roster marker")
+    for target, filename, ext in (("claude", "CLAUDE.md", "md"), ("codex", "AGENTS.md", "toml")):
+        runtime = f"runtime/{target}"
+        table = bindings[target]
+        roster = "See Part B, B1 for Claude role assignments."
+        calibration = ""
+        if target == "claude":
+            calibration = inputs[f"{runtime}/part-b.md"]
+        else:
+            roster = "\n".join(
+                f"- {name} ({table[name]['effort']}, inherited model) — {roles[name]['description']}"
+                for name in sorted(table) if table[name]["status"] == "active")
+        out[f"{target}/{filename}"] = _join(
+            marker_line("shared/global.md and runtime inputs"), inputs["shared/global.md"],
+            inputs[f"{runtime}/global.md"])
+        out[f"{target}/ORCHESTRATOR.md"] = _join(
+            marker_line("shared/orchestrator.md and runtime inputs"),
+            main.replace(_ROSTER, roster), inputs[f"{runtime}/orchestrator.md"], calibration)
+        for part, rel in (("global", filename), ("orchestrator", f".{target}/ORCHESTRATOR.md")):
+            label = f"project/{part}.md"
+            out[f"docs/{rel}"] = _join(
+                marker_line(label + " and runtime inputs"), inputs[label],
+                inputs.get(f"{runtime}/project-{part}.md", ""))
+        for name, binding in table.items():
+            if binding["status"] != "absent":
+                out[f"{target}/agents/{name}.{ext}"] = _card(
+                    target, name, roles[name], bodies[name], binding)
+    out[_STARTUP] = _join(inputs["runtime/codex/orchestrator-context.sh"])
+    for name, text in out.items():
+        _validate_final(name, text)
+    result = {name: text.encode("utf-8") for name, text in out.items()}
+    for name in ("docs/AGENTS.md", "docs/CLAUDE.md"):
+        _require(len(result[name]) < PROJECT_DOC_MAX_BYTES, f"{name}: at or over project byte cap")
+    return result
+
+
+def _load_split(root):
+    inputs = _inputs(root)
+    roles, bodies = _roles(inputs)
+    bindings = _bindings(inputs, roles)
+    return _render_split(inputs, roles, bodies, bindings), roles, bindings
+
+
+def _installed_actions(profile, project, skills):
+    """Check owned paths in a mixed installation without scanning the whole home or project."""
+    home = Path.home()
+    source = _absolute(home / ".claude/tools/agent-config/source")
+    _require(source.is_dir(), f"missing split source: {source}")
+    desired, _, _ = _load_split(source)
+    if project is None:
+        roots = {target: home / ("." + target) for target in _TARGETS}
+    else:
+        roots = {"docs": _absolute(project)}
+    _absolute(profile.config)
+    for name in skills:
+        skill = _absolute(profile.skills_src / name / "SKILL.md")
+        _require(skill.is_file(), f"missing or unsafe skill: {skill}")
+    for root in roots.values():
+        for override in ("AGENTS.override.md", "CLAUDE.override.md"):
+            _require(not os.path.lexists(root / override), f"shadow override: {root / override}")
+
+    actions = []
+    for name, data in sorted(desired.items()):
+        scope, rel = name.split("/", 1)
+        if scope not in roots:
+            continue
+        path = _absolute(roots[scope] / rel)
+        _require(not path.parent.exists() or path.parent.is_dir(), f"unsafe directory: {path.parent}")
+        if not path.exists():
+            actions.append(("missing", path))
+            continue
+        _require(path.is_file(), f"unsafe output: {path}")
+        if path.read_bytes() != data or (name == _STARTUP and not path.stat().st_mode & 0o100):
+            actions.append(("edited", path))
+
+    # Only role files are exclusive to this profile. Ignore other installed assets.
+    for target, ext in (("claude", ".md"), ("codex", ".toml")):
+        if target not in roots:
+            continue
+        folder = _absolute(roots[target] / "agents")
+        if not folder.exists():
+            continue
+        _require(folder.is_dir(), f"unsafe directory: {folder}")
+        for rel, is_dir in sorted(_tree(folder).items()):
+            if not is_dir and rel.lower().endswith(ext) and f"{target}/agents/{rel}" not in desired:
+                actions.append(("extra", folder / rel))
+    return actions
+
+
+def _is_split_document(path):
+    """A removed selector must not make a split document eligible for legacy writes."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    with path.open("rb") as f:
+        first = f.readline(256).rstrip(b"\r\n")
+    part = "orchestrator" if path.name == "ORCHESTRATOR.md" else "global"
+    return any(first == marker_line(f"{label}/{part}.md and runtime inputs").encode()
+               for label in ("shared", "project"))
+
+
+def _drift(root, desired):
+    actual = _tree(root) if root.exists() else {}
+    expected = _layout(desired)
+    drift = False
+    for name in sorted(actual.keys() | expected.keys()):
+        if name not in expected:
+            problem = "extra"
+        elif name not in actual:
+            problem = "missing"
+        elif (actual[name] != expected[name]
+              or not actual[name] and (root / name).read_bytes() != desired[name]
+              or name == _STARTUP and not (root / name).stat().st_mode & 0o100):
+            problem = "edited"
+        else:
+            continue
+        drift = True
+        print(f"{problem} {name}", file=sys.stderr)
+    return int(drift)
+
+
+def _create_preview(root, desired):
+    # Exclusive creation and an explicit rollback list. Never recursively remove
+    # a directory, which could also contain files created by another process.
+    root.mkdir(mode=0o700)
+    created = [root]
+    try:
+        for name in sorted(_layout(desired)):
+            path = root / name
+            if name not in desired:
+                path.mkdir(mode=0o700)
+                created.append(path)
+                continue
+            with path.open("xb") as f:
+                created.append(path)
+                os.fchmod(f.fileno(), 0o700 if name == _STARTUP else 0o600)
+                f.write(desired[name])
+    except BaseException:
+        for path in reversed(created):
+            try:
+                if str(path.relative_to(root)) in desired:
+                    path.unlink()
+                else:
+                    path.rmdir()
+            except OSError:
+                pass  # A directory may now contain an unrelated entry.
+        raise
+
+
+def split_preview(source, preview, check):
+    root, destination = _absolute(source), _absolute(preview)
+    _require(root.is_dir() and destination.parent.is_dir(), "missing source or preview parent")
+    _require(root != destination and root not in destination.parents and destination not in root.parents,
+             "source and preview overlap")
+    _require(not any(p.samefile(root) for p in destination.parents), "preview inside source")
+    if destination.exists():
+        _require(check and destination.is_dir(), f"refusing existing destination: {destination}")
+        _require(not any(p.samefile(destination) for p in (root, *root.parents)), "source inside preview")
+    desired, _, _ = _load_split(root)
+    for target, filename in (("claude", "CLAUDE.md"), ("codex", "AGENTS.md")):
+        glob, project = len(desired[f"{target}/{filename}"]), len(desired[f"docs/{filename}"])
+        total = glob + project
+        print(f"{target}: global {glob} + project {project} = {total} UTF-8 bytes "
+              f"({'over' if total > PROJECT_DOC_MAX_BYTES else 'within'} {PROJECT_DOC_MAX_BYTES})")
+    if check:
+        return _drift(destination, desired)
+    _create_preview(destination, desired)
+    return 0
+
+
+def _setting(value, field):
+    if value is not None:
+        _require(isinstance(value, str) and value.strip() and value != "inherit",
+                 f"invalid {field} evidence")
+        if field == "effort":
+            _require(value in _EFFORTS, "invalid effort evidence")
+    return value
+
+
+def _runtime(target, field, evidence):
+    if not isinstance(evidence, dict):
+        return _setting(evidence, field), None
+    order = ("explicit", "agent_default", "parent") if target == "codex" else ("environment", "parent")
+    _require(evidence.keys() <= set(order), f"unknown runtime {field} field")
+    values = [_setting(evidence.get(key), field) for key in order]
+    return next((v for v in values if v is not None), None), values[0]
+
+
+def preflight(source, request, first_turn=None):
+    """Compare supplied evidence only. A match never authorizes a launch."""
+    _, roles, tables = _load_split(_absolute(source))
+    fields = {"target", "role", "model", "effort", "runtime_model", "runtime_effort",
+              "capabilities", "writes", "allowed_writes"}
+    _require(isinstance(request, dict) and request.keys() <= fields, "invalid request fields")
+    target, name = request.get("target"), request.get("role")
+    _require(target in _TARGETS and isinstance(name, str) and name in roles, "unknown target or role")
+    if first_turn is None:
+        first_turn = {}
+    _require(isinstance(first_turn, dict) and first_turn.keys() <= {"role", "model", "effort"},
+             "invalid first turn")
+    role, card = roles[name], tables[target][name]
+    resolved = {"role": name}
+    conflicts, unknown = [], []
+    if card["status"] != "active":
+        conflicts.append(f"{name} {card['status']}: {card['reason']}")
+    for field in ("model", "effort"):
+        requested = _setting(request.get(field), field)
+        default, override = _runtime(target, field, request.get("runtime_" + field))
+        pin = card[field]
+        value = default if pin == "inherit" else pin
+        if override is not None and pin not in (None, "inherit", override):
+            conflicts.append(f"{field} override {override} conflicts with {pin}")
+            if target == "claude":
+                value = override
+        resolved[field] = value
+        if value is None:
+            unknown.append(f"unresolved {field}")
+        elif requested is None:
+            unknown.append(f"missing requested {field}")
+        elif requested != value:
+            conflicts.append(f"requested {field} {requested}, resolved {value}")
+
+    available, grants = request.get("capabilities"), request.get("allowed_writes")
+    if available is None:
+        unknown.append("missing available capabilities")
+    else:
+        _names(available, _CAPABILITIES, "capabilities")
+        for missing in sorted(set(role["requires"]) - set(available)):
+            conflicts.append(f"unavailable capability: {missing}")
+    if grants is not None:
+        _names(grants, _SCOPES, "allowed_writes")
+    writes = request.get("writes")
+    if writes is None:
+        unknown.append("missing requested scope")
+    else:
+        _names([writes], _SCOPES, "writes")
+        if writes != "none":
+            if writes != role["writes"]:
+                conflicts.append(f"{writes} exceeds role scope {role['writes']}")
+            if grants is None:
+                unknown.append("missing authorized scopes")
+            elif writes not in grants:
+                conflicts.append(f"{writes} not granted")
+
+    mismatch, missing_turn = [], []
+    for field, value in resolved.items():
+        observed = _setting(first_turn.get(field), field)
+        if observed is None or value is None:
+            missing_turn.append(f"unverified first-turn {field}")
+        elif observed != value:
+            mismatch.append(f"observed {field} {observed}, resolved {value}")
+
+    return {"resolved": resolved,
+            "configuration": "conflict" if conflicts else "unverified" if unknown else "match",
+            "observation": "conflict" if mismatch else "unverified" if missing_turn else "match",
+            "reasons": conflicts + unknown + mismatch + missing_turn}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="agent_config.py", description="Generate AGENTS.md and skill links from CLAUDE.md.")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--root", metavar="DIR", help="project root holding CLAUDE.md")
     group.add_argument("--global", dest="global_", action="store_true", help="generate ~/.codex/AGENTS.md from ~/.claude/CLAUDE.md")
+    group.add_argument("--split", metavar="SOURCE", help="validate private split sources")
+    parser.add_argument("--preview", metavar="NEWDIR", help="new offline output directory for --split")
     parser.add_argument("--check", action="store_true", help="report drift without writing")
+    parser.add_argument("--require-split", action="store_true", help="require a split profile for an installed check")
     try:
         args = parser.parse_args(argv)
+        if (args.split is None) != (args.preview is None):
+            parser.error("--split and --preview must be used together")
+        if args.require_split and (not args.check or args.split is not None):
+            parser.error("--require-split needs --check and either --global or --root")
     except SystemExit as e:
         return 2 if e.code else 0
     try:
+        if args.split is not None:
+            return split_preview(args.split, args.preview, args.check)
+        if args.require_split and args.root is not None:
+            _absolute(args.root)
         profile = global_profile() if args.global_ else project_profile(args.root)
         where = "~/.codex" if args.global_ else profile.source.parent.name
-        actions, notes, desired = plan(profile)
+        for d in profile.no_symlink_dirs:
+            if d.is_symlink():
+                raise ConfigError(f"refusing to write through symlinked {profile.display(d)}")
+        if args.require_split:
+            _absolute(profile.config)
+        rewrites, skills, split = load_config(profile.config)
+        if split:
+            _require(args.check, "installed split profiles support --check only")
+            actions = _installed_actions(profile, args.root, skills)
+        else:
+            root = Path.home() if args.global_ else profile.source.parent
+            documents = [profile.source, profile.out_doc]
+            documents.extend(root / ("." + target) / "ORCHESTRATOR.md" for target in _TARGETS)
+            _require(not args.require_split and not any(map(_is_split_document, documents)),
+                     f"{profile.config}: missing split selection")
+            actions, desired = plan_document(profile, rewrites)
+        skill_actions, notes = plan_skills(profile, skills)
+        actions.extend(skill_actions)
         for note in notes:
             print(note, file=sys.stderr)
         if args.check:
@@ -347,7 +888,8 @@ def main(argv=None) -> int:
                 print(f"agent-config: stale ({where}):", file=sys.stderr)
                 for kind, path in actions:
                     print(f"  {kind} {profile.display(path)}", file=sys.stderr)
-                print("  run the same command without --check", file=sys.stderr)
+                if not split:
+                    print("  run the same command without --check", file=sys.stderr)
                 return 1
             print(f"agent-config: up to date ({where})")
             return 0
