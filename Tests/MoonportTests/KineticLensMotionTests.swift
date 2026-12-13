@@ -36,6 +36,31 @@ struct KineticLensMotionTests {
         #expect(abs(back.minX - backStill.minX) < 1e-9)
     }
 
+    @Test func capsuleEndsStayCircularThroughoutPulseTravelAndLift() {
+        let home = CGRect(x: 4, y: 0, width: 60, height: 28)
+        let system = CGRect(x: 65, y: 0, width: 74, height: 28)
+        let boxes = [home, system, Motion.liftedBox(home, compact: false), Motion.liftedBox(system, compact: true)]
+            + [0.08, 0.26, 0.41, 0.60].flatMap { time in
+                [Motion.box(from: home, to: system, elapsed: time, pulse: true),
+                 Motion.box(from: system, to: home, elapsed: time, pulse: true)]
+            }
+        for box in boxes {
+            for inset in [0.0, 0.25, 0.5] {
+                let path = Motion.capsulePath(in: box, inset: inset)
+                let edge = box.insetBy(dx: inset, dy: inset)
+                #expect(path.boundingBoxOfPath == edge)
+                let radius = edge.height / 2
+                let quarter = radius / sqrt(2)
+                let cx = edge.minX + radius
+                let cy = edge.midY
+                #expect(path.contains(CGPoint(x: cx - quarter + 0.2, y: cy - quarter + 0.2)))
+                #expect(!path.contains(CGPoint(x: cx - quarter - 0.2, y: cy - quarter - 0.2)))
+            }
+        }
+        #expect(Motion.liftedBox(home, compact: false).midX == home.midX)
+        #expect(Motion.liftedBox(system, compact: true).midY == system.midY)
+    }
+
     @Test func releasePicksTheNearestProjectedSegment() {
         let centres: [CGFloat] = [40, 120]
         #expect(Motion.releaseIndex(centre: 75, velocity: 0, centres: centres) == 0)

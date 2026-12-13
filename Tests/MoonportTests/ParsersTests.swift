@@ -219,6 +219,18 @@ struct ParsersTests {
         }
     }
 
+    @Test func diskKeyProjection() {
+        for plain: Int64? in [nil, 40] {
+            for important: Int64? in [nil, 0, 60] {
+                let d = LiveCollector.diskInfo(total: 100, importantAvailable: important, available: plain, usage: (15, 10))
+                #expect(d.hasImportantAvailability == (important != nil) && d.avail == (important ?? 0))
+                #expect(d.size == 100 && d.sysUsed == 10)
+                let reclaimable = important == 60 && plain == 40
+                #expect(d.purgeable == (reclaimable ? 20 : nil) && d.dataUsed == (reclaimable ? 0 : 15))
+            }
+        }
+    }
+
     @Test func purgeableBytes() async {
         // =====================================================================
         // MARK: - LiveCollector.purgeableBytes

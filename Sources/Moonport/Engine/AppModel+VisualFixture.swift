@@ -93,6 +93,11 @@ extension AppModel {
         let edge = VisualFixture.EdgeOptions.fromLaunchArguments()
         if let d = VisualFixture.edgeTMDestination(edge.tm) { report.tmDest = .some(d) }
         if edge.security == .mixed { report.security = VisualFixture.mixedSecurity }
+        if let scenario = VisualFixture.storageScenario {
+            applyStorageFixture(scenario)
+        } else {
+            installStorageFakes(state: "", sizes: VisualFixture.folderSizes())
+        }
     }
 
     /// SOC-DETAILS §2.7: one SoC page variant on top of the reference fixture (`applyVisualFixture` first). Each option
@@ -131,5 +136,100 @@ extension AppModel {
             s.fail(.noReading)
         }
         return s
+    }
+}
+
+extension AppModel {
+    func applyStorageFixture(_ state: String) {
+        let ref = VisualFixture.referenceDate
+        var options = StoragePresentation(selected: "internal", lowPercent: 20)
+        var sizes: FolderSizes? = VisualFixture.folderSizes(unreadable: [])
+        var block = BlockState(.folders, createdAt: ref.addingTimeInterval(-14))
+        block.begin(at: ref.addingTimeInterval(-12), showsLoading: false)
+        block.succeed(at: ref)
+        disk = DiskInfo(size: 256_000_000_000, avail: 76_800_000_000, dataUsed: 160_000_000_000,
+                        sysUsed: 18_000_000_000, purgeable: 3_100_000_000)
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        storage.applyFixture(fdaDenied: [])
+        switch state {
+        case "low": disk?.avail = 38_400_000_000
+        case "critical": disk?.avail = 17_920_000_000
+        case "loading", "status-loading": disk = nil
+        case "disk-missing": disk?.avail = 0; disk?.hasImportantAvailability = false; disk?.purgeable = nil
+        case "disk-zero": disk?.avail = 0; disk?.purgeable = nil
+        case "disk-invalid": disk?.size = 0
+        case "disk-partial": disk?.sysUsed = nil
+        case "disk-conflict": disk?.sysUsed = 60_000_000_000
+        case "disk-tiny": disk?.dataUsed = 178_000_000_000; disk?.sysUsed = 120_000_000
+        case "disk-collapsed": disk?.size = 200_000_000_000; disk?.avail = 20_000_000_000; options.lowPercent = 10
+        case "disk-pin": options.pin = .data
+        case "disk-preview": options.pin = .data; options.preview = .system
+        case "folders-system": options.segment = .system
+        case "folders-counting": sizes = nil; block = BlockState(.folders, createdAt: ref)
+        case "folders-timeout", "folders-cached-timeout", "folders-cached-failed":
+            if state == "folders-timeout" { sizes = nil }
+            block.begin(at: ref.addingTimeInterval(-11), showsLoading: sizes == nil)
+            block.fail(state == "folders-cached-failed" ? .noReading : .timedOut)
+        case "folders-empty": sizes?.homeDirs = []; sizes?.homeCaches = nil
+        case "folders-long":
+            sizes?.homeDirs += [DirSize(path: home + "/Project media and documents for an exceptionally long production name", bytes: 67_000_000_000),
+                                DirSize(path: home + "/Music", bytes: 6_900_000_000)]
+        case "folders-rerank": sizes?.homeDirs[2].bytes = 72_000_000_000
+        case "fda-missing": storage.applyFixture(fdaDenied: Array(ProtectedLocations.table.prefix(5)))
+        case "trash-confirm": options.panel = .question(1234)
+        case "trash-unknown": options.panel = .question(nil); options.unknownSize = true
+        case "trash-denied": options.panel = .failed(.notPermitted)
+        case "trash-error": options.panel = .failed(.failed(detail: nil))
+        case "smart-many-open": options.picker = true
+        case "smart-failing", "smart-unavailable": options.selected = "/dev/disk4"
+        case "status-visible": options.visible = .occupancy
+        case "status-focus": options.visible = .occupancy; options.focusTag = true
+        default: break
+        }
+        storage.presentation = options
+        applyFixtureFolders(sizes, block: block)
+        report.smart = VisualFixture.storageDrives(state)
+        let tools = state.hasPrefix("tools-") || state.hasSuffix("-tools")
+        report.smartctlPresent = !tools
+        let stamp = state == "smart-read-failed" ? ref.addingTimeInterval(-300) : ref
+        smart.applyFixture(updatedAt: report.smart == nil ? nil : stamp,
+                           tools: state == "tools-needsbrew" ? .needsHomebrew : tools ? .installable : .installed,
+                           installing: state == "tools-installing", failure: state == "tools-failed" ? .exitCode(1) : nil)
+        installStorageFakes(state: state, sizes: sizes)
+    }
+
+    private func installStorageFakes(state: String, sizes: FolderSizes?) {
+        var phase: StorageController.TrashPhase = .idle
+        switch state {
+        case "trash-counting": phase = .counting(UUID())
+        case "trash-busy": phase = .submitting(UUID())
+        case "trash-recount": phase = .refreshing
+        default: break
+        }
+        let actions = StorageTrashActions(count: { done in
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1))
+                done(state == "trash-unknown" ? nil : 1234)
+            }
+        }, empty: { done in
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1))
+                done(state == "trash-denied" ? .notPermitted : state == "trash-error" ? .failed(detail: nil) : .emptied)
+            }
+        })
+        storage.applyStorageActions(actions, phase: phase, counting: state == "folders-refresh" || phase == .refreshing) {
+            [weak storage] in
+            try? await Task.sleep(for: .seconds(1))
+            var next = sizes ?? VisualFixture.folderSizes(unreadable: [])
+            if storage?.trashPhase == .refreshing { next.homeDirs.removeAll { $0.path.hasSuffix("/.Trash") } }
+            else if next.homeDirs.count > 2 { next.homeDirs[2].bytes = 72_000_000_000 }
+            return next
+        } install: { [weak smart] in
+            smart?.applyFixture(updatedAt: VisualFixture.referenceDate, tools: .installable, installing: true, failure: nil)
+            Task { @MainActor [weak smart] in
+                try? await Task.sleep(for: .seconds(1))
+                smart?.applyFixture(updatedAt: VisualFixture.referenceDate, tools: .installable, installing: false, failure: .exitCode(1))
+            }
+        }
     }
 }

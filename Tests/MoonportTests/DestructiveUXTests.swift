@@ -107,3 +107,136 @@ extension SerialTests {
         }
     }
 }
+
+@MainActor
+private final class StorageFinderFake {
+    let host = FakeHost()
+    let storage = FakeStorage()
+    let clock = VirtualClock()
+    lazy var controller = StorageController(host: host.host, time: clock.source, deps: storage.deps)
+    var count: (@MainActor (Int?) -> Void)?
+    var finish: (@MainActor (StorageTrashOutcome) -> Void)?
+    var counts = 0
+    var submissions = 0
+    var reads = 0
+    var released = false
+    var context: StorageTrashPanel.Context? = .init(route: 1, segment: .home, row: "/Users/u/.Trash")
+    var actions: StorageTrashActions {
+        .init(count: { self.counts += 1; self.count = $0 }, empty: {
+            #expect(self.released)
+            self.submissions += 1
+            self.finish = $0
+        })
+    }
+    func begin(_ panel: StorageTrashPanel) {
+        panel.begin(controller: controller, actions: actions, context: { [weak self] in self?.context })
+    }
+    func submit(_ panel: StorageTrashPanel) {
+        panel.submit(controller: controller, actions: actions, context: { [weak self] in self?.context },
+                     release: { self.released = !panel.open }, requestDiskRead: { [weak self] in self?.reads += 1 })
+    }
+}
+
+extension SerialTests.DestructiveUXTests {
+    @MainActor @Test func storageTrashRequiresExplicitCurrentConfirmation() {
+        let counts: [Int?] = [0, 1, 2, 5, 21, nil]
+        for count in counts {
+            let finder = StorageFinderFake(), panel = StorageTrashPanel()
+            finder.begin(panel)
+            finder.begin(panel)
+            finder.submit(panel)
+            #expect(finder.counts == 1 && finder.submissions == 0)
+            finder.count?(count)
+            finder.count?(100)
+            #expect(panel.open == (count != 0) && finder.controller.trashPhase == .idle)
+            if count != 0 {
+                #expect(panel.count == count && panel.takeFocus(active: true, rowExists: true) == .cancel)
+                panel.cancel()
+                #expect(!panel.open && panel.takeFocus(active: true, rowExists: true) == .row)
+            }
+            finder.submit(panel)
+            #expect(finder.submissions == 0)
+        }
+        #expect(storageCapacity(nil) == "—")
+        #expect(AppLanguage.en.strings.storageItemCount(1) == "1 item")
+        #expect(AppLanguage.en.strings.storageItemCount(2) == "2 items")
+        for (n, word) in [(1, "объект"), (2, "объекта"), (5, "объектов"), (21, "объект")] {
+            #expect(AppLanguage.ru.strings.storageItemCount(n) == "\(n) \(word)")
+        }
+    }
+
+    @MainActor @Test func storageTrashStaleCountDoesNotReopen() {
+        for scenario in 0..<4 {
+            let finder = StorageFinderFake(), panel = StorageTrashPanel()
+            finder.begin(panel)
+            let old = finder.count
+            switch scenario {
+            case 0: panel.cancel()
+            case 1: finder.context = nil
+            case 2: finder.context = .init(route: 3, segment: .home, row: "/Users/u/.Trash")
+            default:
+                finder.context = .init(route: 1, segment: .system, row: "/Users/u/.Trash")
+                panel.invalidate()
+                finder.context = .init(route: 1, segment: .home, row: "/Users/u/.Trash")
+            }
+            old?(2)
+            #expect(!panel.open && finder.controller.trashPhase == .idle)
+            if finder.context != nil {
+                finder.begin(panel)
+                old?(5)
+                #expect(!panel.open)
+                finder.count?(1)
+                #expect(panel.open && panel.count == 1)
+            }
+        }
+    }
+
+    @MainActor @Test func storageTrashFinderOutcomesAndDelayedFocus() async {
+        for result in [StorageTrashOutcome.cancelled, .notPermitted, .failed(detail: "locked"), .emptied] {
+            let finder = StorageFinderFake(), panel = StorageTrashPanel()
+            finder.begin(panel)
+            finder.count?(2)
+            finder.submit(panel)
+            finder.submit(panel)
+            finder.begin(StorageTrashPanel())
+            #expect(!panel.open && finder.submissions == 1 && finder.counts == 1 && finder.released)
+            finder.finish?(result)
+            finder.finish?(.emptied)
+            await finder.controller.sizeCountTask?.value
+            #expect(panel.takeFocus(active: false, rowExists: true) == nil)
+            #expect(finder.reads == (result == .emptied ? 1 : 0))
+            switch result {
+            case .cancelled, .emptied:
+                #expect(panel.error == nil && !panel.open)
+                #expect(panel.takeFocus(active: true, rowExists: result != .emptied) == (result == .emptied ? .heading : .row))
+            case .notPermitted, .failed:
+                #expect(panel.open && panel.error == result)
+                #expect(panel.takeFocus(active: true, rowExists: true) == .cancel)
+                finder.submit(panel)
+                #expect(finder.submissions == 2)
+                finder.finish?(.cancelled)
+                #expect(!panel.open && panel.error == nil)
+            }
+        }
+    }
+
+    @MainActor @Test func storageTrashSubmittedWorkOutlivesPage() async {
+        let finder = StorageFinderFake()
+        var panel: StorageTrashPanel? = StorageTrashPanel()
+        if let panel {
+            finder.begin(panel)
+            finder.count?(1)
+            finder.submit(panel)
+            panel.invalidate()
+        }
+        panel = nil
+        let replacement = StorageTrashPanel()
+        finder.context = .init(route: 3, segment: .home, row: "/Users/u/.Trash")
+        finder.begin(replacement)
+        #expect(finder.counts == 1)
+        finder.finish?(.emptied)
+        await finder.controller.sizeCountTask?.value
+        #expect(finder.reads == 1 && finder.storage.countTriggers == [.button])
+        #expect(!replacement.open && replacement.focus == nil && finder.host.mergeCalls == 1)
+    }
+}

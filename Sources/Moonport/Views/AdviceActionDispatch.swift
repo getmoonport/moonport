@@ -217,3 +217,9 @@ extension AppModel {
         return d
     }
 }
+
+extension StorageTrashActions {
+    static var finder: Self {
+        Self(count: AdviceActionRunner.countTrashItems, empty: AdviceActionRunner.emptyTrash)
+    }
+}

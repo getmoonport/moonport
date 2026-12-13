@@ -76,6 +76,23 @@ struct FolderSizes: Codable, Equatable {
     var countedAt: Date
     var durationSeconds: Double
     var homeCaches: DirSize? = nil       // ~/Library/Caches, from the home walk (depth 2); nil = not measured
+    /// Measured before the top-20 limit. A missing field identifies a legacy cache.
+    var homeTrash: StorageTrashMeasurement? = nil
+
+    func storageTrashMeasurement(at path: String) -> StorageTrashMeasurement {
+        if let homeTrash { return homeTrash }
+        if let row = homeDirs.first(where: { $0.path == path && $0.bytes > 0 }) {
+            return .measured(row.bytes)
+        }
+        return .unknown
+    }
+
+    @discardableResult
+    mutating func invalidateStorageTrash(at path: String) -> Bool {
+        guard let bytes = storageTrashMeasurement(at: path).allocatedBytes, bytes > 0 else { return false }
+        homeTrash = .unknown
+        return true
+    }
 }
 enum FolderSizesCacheStore {
     /// Missing, undecodable or other-schema file => nil ("never counted").
@@ -1234,10 +1251,14 @@ final class ReportCollector: Sendable {
                                     outside: [String], outsideRuns: [DuRun],
                                     homeChildNames: [String],
                                     access: (String) -> DirAccess,
+                                    trashAccess: (String, Bool) -> StorageTrashMeasurement = { _, _ in .unknown },
+                                    homeWalkSucceeded: Bool = true, truncatedHomePath: String? = nil,
                                     countedAt: Date, durationSeconds: Double) -> FolderSizes? {
         guard !homeWalk.lines.isEmpty else { return nil }
         let homeService = homeServicePaths(home: home)
         let split = splitHomeWalk(home: home, lines: homeWalk.lines, servicePaths: homeService)
+        let trashPath = (home as NSString).appendingPathComponent(".Trash")
+        let trashBytes = split.depth1.first { $0.path == trashPath && $0.path != truncatedHomePath }?.bytes
         let homeTop = Array(split.depth1.filter { $0.path != home }.sorted { $0.bytes > $1.bytes }.prefix(20))
         let missingChildren = DirectoryAccess.missingHomeChildren(
             home: home, duPaths: Set(split.depth1.map(\.path)), childNames: homeChildNames)
@@ -1246,6 +1267,19 @@ final class ReportCollector: Sendable {
             + split.missing.filter { access($0) == .denied }
         let homeNotMeasured = (homeWalk.cut ? missingChildren.filter { access($0) == .readable } : [])
             + (homeWalk.cut ? split.missing.filter { access($0) == .readable } : [])
+        let homeTrash: StorageTrashMeasurement
+        if let trashBytes, trashBytes > 0 {
+            homeTrash = .measured(trashBytes)
+        } else if homeUnreadable.contains(trashPath) {
+            homeTrash = .denied
+        } else if missingChildren.contains(trashPath) {
+            // The shared assembly already probed this omitted child.
+            homeTrash = .unknown
+        } else {
+            let verifyEmpty = trashBytes == 0 && homeWalkSucceeded && !homeWalk.cut
+            homeTrash = trashAccess(trashPath, verifyEmpty)
+        }
+
         var dirs: [DirSize] = []
         var outsideUnreadable: [String] = [], outsideNotMeasured: [String] = []
         for (p, run) in zip(outside, outsideRuns) {
@@ -1262,7 +1296,8 @@ final class ReportCollector: Sendable {
                            homeDirsNotMeasured: homeNotMeasured,
                            serviceDirsNotMeasured: outsideNotMeasured,
                            countedAt: countedAt, durationSeconds: durationSeconds,
-                           homeCaches: split.service.first)
+                           homeCaches: split.service.first,
+                           homeTrash: homeTrash)
     }
 
     /// Background folder-size count under ONE aggregate deadline (SERVICE-DIRS-TIMEOUT). All `du`
@@ -1292,11 +1327,22 @@ final class ReportCollector: Sendable {
             for await r in group { acc.append(r) }
             return acc.sorted { $0.0 < $1.0 }.map { $0.1 }
         }
-        let homeWalk = Self.duRun(await homeOutcome)
+        let homeResult = await homeOutcome
+        let homeWalk = Self.duRun(homeResult)
         guard !Task.isCancelled else { return nil }      // stop(): the model discards it anyway
+        var truncatedHomePath: String?
+        if homeResult.stdoutTruncated && !homeWalk.cut && !homeResult.stdout.hasSuffix("\n") {
+            // The cap can end mid-name. Exclude that line from Storage's exact Trash match.
+            let output = homeResult.stdout
+            let start = output.lastIndex(of: "\n").map { output.index(after: $0) } ?? output.startIndex
+            truncatedHomePath = Parsers.duKilobyteLines(String(output[start...])).first?.path
+        }
         return Self.assembleFolderSizes(home: home, homeWalk: homeWalk, outside: outside, outsideRuns: outsideRuns,
                                         homeChildNames: DirectoryAccess.childNames(of: home),
                                         access: DirectoryAccess.probe,
+                                        trashAccess: DirectoryAccess.trashMeasurement,
+                                        homeWalkSucceeded: homeResult.termination == .exited(0) && !homeResult.stdoutTruncated,
+                                        truncatedHomePath: truncatedHomePath,
                                         countedAt: Date(), durationSeconds: Self.seconds(clock.now - start))
     }
 

@@ -37,8 +37,7 @@ final class LiveCollector {
         snap.cpu = readsCPU ? readCPU() : nil
         snap.mem = readMemory()
         snap.swap = readSwap()
-        if readsDisk { lastDisk = readDisk() }
-        snap.disk = lastDisk
+        snap.disk = diskSample(readsDisk: readsDisk, read: readDisk)
         snap.battery = readBattery()
         snap.t = Date()
         return snap
@@ -130,6 +129,11 @@ final class LiveCollector {
         guard let importantAvailable, let available else { return nil }
         let diff = importantAvailable - available
         return diff > 0 ? diff : nil
+    }
+
+    func diskSample(readsDisk: Bool, read: () -> DiskInfo?) -> DiskInfo? {
+        if readsDisk { lastDisk = read() }
+        return lastDisk
     }
 
     private func readDisk() -> DiskInfo? {
@@ -289,6 +293,15 @@ extension LiveCollector {
         return .success(parsed)
     }
 
+    /// A positive total is enough for a successful read, even without the important-usage key.
+    static func diskInfo(total: Int64, importantAvailable: Int64?, available: Int64?,
+                         usage: (data: Int64?, sys: Int64?)) -> DiskInfo {
+        let purgeable = purgeableBytes(importantAvailable: importantAvailable, available: available)
+        return DiskInfo(size: total, avail: importantAvailable ?? 0,
+                        dataUsed: dataUsedExcludingPurgeable(raw: usage.data, purgeable: purgeable),
+                        sysUsed: usage.sys, purgeable: purgeable, hasImportantAvailability: importantAvailable != nil)
+    }
+
     /// T1 row 20: Data volume, then root.
     static func readDiskResult() -> Result<DiskInfo, ReaderReason> {
         var reasons: [ReaderReason] = []
@@ -308,12 +321,8 @@ extension LiveCollector {
                 reasons.append(.validationFailed(what: "volumeTotalCapacity of \(path)", check: "> 0"))
                 continue
             }
-            let avail = vals.volumeAvailableCapacityForImportantUsage ?? 0
-            let purgeable = purgeableBytes(importantAvailable: vals.volumeAvailableCapacityForImportantUsage,
-                                           available: vals.volumeAvailableCapacity.map(Int64.init))
-            let (rawDataUsed, sysUsed) = volumeUsage()
-            let dataUsed = dataUsedExcludingPurgeable(raw: rawDataUsed, purgeable: purgeable)
-            return .success(DiskInfo(size: Int64(total), avail: Int64(avail), dataUsed: dataUsed, sysUsed: sysUsed, purgeable: purgeable))
+            return .success(diskInfo(total: Int64(total), importantAvailable: vals.volumeAvailableCapacityForImportantUsage,
+                                     available: vals.volumeAvailableCapacity.map(Int64.init), usage: volumeUsage()))
         }
         return .failure(.joined(reasons))
     }

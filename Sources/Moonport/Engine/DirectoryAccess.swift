@@ -72,6 +72,32 @@ enum DirectoryAccess {
         return classify(exists: true, isDirectory: true, open: denied ? .permissionDenied : .otherFailure)
     }
 
+    /// Check the exact Home Trash path. For a clean zero-byte count, read only far
+    /// enough to find its first real entry or reach EOF. Only access errors prove a refusal.
+    static func trashMeasurement(_ path: String, verifyEmpty: Bool) -> StorageTrashMeasurement {
+        guard let handle = opendir(path) else {
+            return errno == EPERM || errno == EACCES ? .denied : .unknown
+        }
+        defer { closedir(handle) }
+        guard verifyEmpty else { return .unknown }
+
+        while true {
+            errno = 0
+            guard let entry = readdir(handle) else {
+                let error = errno
+                if error == 0 { return .empty }
+                return error == EPERM || error == EACCES ? .denied : .unknown
+            }
+            let length = Int(entry.pointee.d_namlen)
+            let isDotEntry = withUnsafePointer(to: &entry.pointee.d_name) { name in
+                name.withMemoryRebound(to: CChar.self, capacity: length + 1) {
+                    strcmp($0, ".") == 0 || strcmp($0, "..") == 0
+                }
+            }
+            if !isDotEntry { return .unknown }
+        }
+    }
+
     /// Immediate child NAMES of `dir` (hidden entries included, "." and ".."
     /// excluded). Empty when `dir` itself cannot be listed — the app then makes no
     /// claim about what is hidden rather than guessing.
