@@ -36,6 +36,17 @@ enum KineticLensMotion {
         return CGRect(x: x, y: y, width: w + dw, height: h + dh)
     }
 
+    static func capsulePath(in box: CGRect, inset: CGFloat = 0) -> CGPath {
+        let bounds = box.insetBy(dx: inset, dy: inset)
+        let radius = max(0, min(bounds.width, bounds.height) / 2)
+        return CGPath(roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
+    }
+
+    static func liftedBox(_ box: CGRect, compact: Bool) -> CGRect {
+        let size = compact ? CGSize(width: 1.06, height: 1.14) : lift
+        return box.insetBy(dx: box.width * (1 - size.width) / 2, dy: box.height * (1 - size.height) / 2)
+    }
+
     static func centres(widths: [CGFloat], gap: CGFloat) -> [CGFloat] {
         var x: CGFloat = 0
         return widths.map { w in
@@ -95,5 +106,40 @@ enum KineticLensMotion {
     static func releaseTarget(centre: CGFloat, velocity: CGFloat, centres: [CGFloat], enabled: [Int]) -> Int? {
         guard !enabled.isEmpty else { return nil }
         return enabled[releaseIndex(centre: centre, velocity: velocity, centres: enabled.map { centres[$0] })]
+    }
+}
+
+/// Storage's directional acquisition. A failed vertical sequence stays with the scroll view.
+struct StorageLensDrag {
+    enum Axis { case pending, horizontal, vertical }
+    private(set) var axis = Axis.pending
+    private(set) var velocity: CGFloat = 0
+    private var lastX: CGFloat = 0
+    private var lastTime: TimeInterval
+
+    init(time: TimeInterval) { lastTime = time }
+
+    mutating func update(dx: CGFloat, dy: CGFloat, time: TimeInterval) {
+        let threshold = KineticLensMotion.activation
+        if axis == .pending {
+            if abs(dy) >= threshold && abs(dy) >= abs(dx) { axis = .vertical }
+            else if abs(dx) >= threshold { axis = .horizontal }
+        }
+        guard axis != .vertical, time > lastTime, dx != lastX else { return }
+        let dt = time - lastTime
+        velocity = ((dt > KineticLensMotion.staleVelocity ? 0 : velocity) + (dx - lastX) / dt) / 2
+        lastTime = time
+        lastX = dx
+    }
+
+    func release(at time: TimeInterval) -> CGFloat {
+        axis == .horizontal && time - lastTime <= KineticLensMotion.staleVelocity ? velocity : 0
+    }
+
+    static func target(centre: CGFloat, velocity: CGFloat, centres: [CGFloat]) -> Int {
+        guard centres.count == 2 else { return 0 }
+        let projected = centre + min(KineticLensMotion.maxThrow, max(-KineticLensMotion.maxThrow,
+            velocity * KineticLensMotion.throwWindow))
+        return projected >= (centres[0] + centres[1]) / 2 ? 1 : 0
     }
 }

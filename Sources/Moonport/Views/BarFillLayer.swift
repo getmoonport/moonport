@@ -100,15 +100,21 @@ struct BarFillLayer: NSViewRepresentable {
     var layout: BarFillLayout
     /// `false` ⇒ every change applies instantly (Reduce Motion).
     var animated: Bool
+    var storageStyle = false
 
     func makeNSView(context: Context) -> BarFillLayerView {
         let view = BarFillLayerView()
+        view.storageStyle = storageStyle
         view.apply(spans: spans, layout: layout, animated: false)
         return view
     }
 
     func updateNSView(_ nsView: BarFillLayerView, context: Context) {
         nsView.apply(spans: spans, layout: layout, animated: animated)
+    }
+
+    static func dismantleNSView(_ view: BarFillLayerView, coordinator: ()) {
+        if view.storageStyle { view.cancelMotion() }
     }
 
     /// The fill has no intrinsic size — it takes whatever the parent offers, like
@@ -139,9 +145,8 @@ final class BarFillLayerView: NSView {
     /// whole bar applies without a glide — invisible at ≤ 2 px, and it spares WindowServer a 0.45 s display-rate burst.
     private static let minAnimatedDelta: CGFloat = 1
 
-    /// Last values pushed to each layer, for diffing. Deliberately stores the
-    /// INPUTS (SwiftUI `Color` + alpha + appearance name) rather than the resolved
-    /// `CGColor`, so no `CGColor` equality is needed anywhere.
+    /// Last submitted values. The color inputs skip repeated resolution. Storage
+    /// also compares newly resolved colors with the layer's model target.
     private struct Applied {
         var rect: CGRect
         var radius: CGFloat
@@ -159,6 +164,16 @@ final class BarFillLayerView: NSView {
     private var sublayers: [String: CALayer] = [:]
     private var applied: [String: Applied] = [:]
     private var hasApplied = false
+    var storageStyle = false
+    private var lastSize: CGSize?
+
+    #if DEBUG
+    static var storageAnimationSubmitted: ((BarFillLayerView, CALayer, CABasicAnimation) -> Void)?
+    #endif
+
+    func cancelMotion() {
+        for sub in sublayers.values { sub.removeAllAnimations() }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -186,17 +201,23 @@ final class BarFillLayerView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        applyNow(animated: false)
+        if storageStyle { cancelMotion() }
+        applyNow(animated: false, refreshColor: storageStyle)
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        if storageStyle { cancelMotion() }
         let scale = window?.backingScaleFactor ?? 2
         layer?.contentsScale = scale
         for sub in sublayers.values { sub.contentsScale = scale }
     }
 
     func apply(spans newSpans: [BarSpan], layout newLayout: BarFillLayout, animated: Bool) {
+        if storageStyle && (!animated || spans.map(\.key) != newSpans.map(\.key)) {
+            cancelMotion()
+            hasApplied = false
+        }
         spans = newSpans
         barLayout = newLayout
         // The very first application is never animated: a fresh mount / ForEach
@@ -204,8 +225,15 @@ final class BarFillLayerView: NSView {
         applyNow(animated: animated && hasApplied)
     }
 
-    private func applyNow(animated: Bool) {
+    private func applyNow(animated: Bool, refreshColor: Bool = false) {
         guard let host = layer else { return }
+        let resized = storageStyle && lastSize != bounds.size
+        if resized {
+            cancelMotion()
+            lastSize = bounds.size
+        }
+        // SwiftUI may update a Storage rail before the native view has positive bounds.
+        let animated = animated && !resized && (!storageStyle || !bounds.isEmpty)
         let height = max(0, bounds.height)
         let rects = barSpanRects(spans, layout: barLayout, width: bounds.width)
         let appearanceName = effectiveAppearance.name
@@ -239,38 +267,52 @@ final class BarFillLayerView: NSView {
             applied[span.key] = target
 
             if prev?.rect != target.rect {
-                let fromBounds = sub.presentation()?.bounds ?? sub.bounds
-                let fromPosition = sub.presentation()?.position ?? sub.position
-                sub.bounds = CGRect(origin: .zero, size: target.rect.size)
-                sub.position = CGPoint(x: target.rect.minX, y: target.rect.minY)
-                animate(sub, "bounds", from: NSValue(rect: fromBounds),
-                        to: NSValue(rect: sub.bounds), curve: Self.barCurve,
-                        duration: Self.barDuration, animated: glide)
-                animate(sub, "position", from: NSValue(point: fromPosition),
-                        to: NSValue(point: sub.position), curve: Self.barCurve,
-                        duration: Self.barDuration, animated: glide)
+                let shown = sub.presentation() ?? sub
+                let fromBounds = shown.bounds
+                let fromPosition = shown.position
+                let bounds = CGRect(origin: .zero, size: target.rect.size)
+                let position = target.rect.origin
+                if !storageStyle || sub.bounds != bounds {
+                    sub.bounds = bounds
+                    animate(sub, "bounds", from: NSValue(rect: fromBounds), to: NSValue(rect: bounds),
+                            curve: Self.barCurve, duration: Self.barDuration,
+                            animated: glide && (!storageStyle || fromBounds != bounds))
+                }
+                if !storageStyle || sub.position != position {
+                    sub.position = position
+                    animate(sub, "position", from: NSValue(point: fromPosition), to: NSValue(point: position),
+                            curve: Self.barCurve, duration: Self.barDuration,
+                            animated: glide && (!storageStyle || fromPosition != position))
+                }
             }
             if prev?.radius != target.radius {
                 let from = sub.presentation()?.cornerRadius ?? sub.cornerRadius
                 sub.cornerRadius = target.radius
                 animate(sub, "cornerRadius", from: from, to: target.radius,
-                        curve: Self.barCurve, duration: Self.barDuration, animated: glide)
+                        curve: Self.barCurve, duration: Self.barDuration,
+                        animated: glide && (!storageStyle || from != target.radius))
             }
-            if prev?.color != target.color || prev?.alpha != target.alpha || prev?.appearance != target.appearance {
-                let from = sub.presentation()?.backgroundColor ?? sub.backgroundColor
-                sub.backgroundColor = resolvedColor(span.color, alpha: span.alpha)
-                animate(sub, "backgroundColor", from: from, to: sub.backgroundColor,
-                        curve: Self.barCurve, duration: Self.barDuration, animated: animated)
+            if refreshColor || prev?.color != target.color || prev?.alpha != target.alpha || prev?.appearance != target.appearance {
+                let color = resolvedColor(span.color, alpha: span.alpha)
+                if !storageStyle || sub.backgroundColor != color {
+                    let from = sub.presentation()?.backgroundColor ?? sub.backgroundColor
+                    sub.backgroundColor = color
+                    animate(sub, "backgroundColor", from: from, to: color,
+                            curve: Self.barCurve, duration: storageStyle ? Self.dimDuration : Self.barDuration,
+                            animated: animated && (!storageStyle || from != color))
+                }
             }
             if prev?.dim != target.dim {
                 let from = sub.presentation()?.opacity ?? sub.opacity
                 sub.opacity = target.dim
                 animate(sub, "opacity", from: from, to: target.dim,
-                        curve: Self.dimCurve, duration: Self.dimDuration, animated: animated)
+                        curve: Self.dimCurve, duration: Self.dimDuration,
+                        animated: animated && (!storageStyle || from != target.dim))
             }
         }
 
         for (key, sub) in sublayers where !live.contains(key) {
+            if storageStyle { sub.removeAllAnimations() }
             sub.removeFromSuperlayer()
             sublayers[key] = nil
             applied[key] = nil
@@ -314,6 +356,9 @@ final class BarFillLayerView: NSView {
         a.duration = duration
         a.timingFunction = curve
         layer.add(a, forKey: keyPath)
+        #if DEBUG
+        if storageStyle { Self.storageAnimationSubmitted?(self, layer, a) }
+        #endif
     }
 
     /// Resolves an appearance-dynamic SwiftUI `Color` (see `Color(light:dark:)` in

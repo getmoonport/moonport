@@ -634,3 +634,75 @@ extension VisualFixture {
         return (o.chart == .unavailable ? [] : shape(cpu), gpuNil ? gpuShaped.map { ($0.0, nil) } : gpuShaped)
     }
 }
+
+extension VisualFixture {
+    /// Use the same identifiers after "-visualFixture -fixtureStorage" and in the offscreen matrix.
+    static let storageStates = [
+        "ok", "low", "critical", "loading", "bars", "disk-pin", "disk-preview", "disk-missing", "disk-zero",
+        "disk-invalid", "disk-partial", "disk-conflict", "disk-tiny", "disk-collapsed", "folders-system",
+        "folders-counting", "folders-timeout", "fda-missing", "folders-cached-failed", "folders-empty",
+        "folders-refresh", "folders-cached-timeout", "folders-fda-unknown", "folders-long", "folders-rerank",
+        "trash-confirm", "trash-counting", "trash-unknown", "trash-busy", "trash-denied", "trash-error", "trash-recount",
+        "smart-one", "smart-many", "smart-many-open", "smart-wear", "smart-failing", "smart-unavailable",
+        "tools-installable", "tools-installing", "tools-failed", "tools-needsbrew", "smart-partial", "smart-temp",
+        "smart-empty", "smart-loading", "smart-three", "smart-four", "smart-five", "smart-long", "smart-verified",
+        "smart-unknown", "smart-reserved", "smart-fallback", "smart-mixed", "smart-empty-tools", "smart-partial-tools",
+        "smart-read-failed", "status-visible", "status-hidden", "status-focus", "status-other", "status-loading",
+        "narrow", "medium", "wide", "contrast", "reduced", "opaque",
+    ]
+
+    static var storageScenario: String? {
+        let args = ProcessInfo.processInfo.arguments
+        guard let i = args.firstIndex(of: "-fixtureStorage"), i + 1 < args.count,
+              storageStates.contains(args[i + 1]) else { return nil }
+        return args[i + 1]
+    }
+
+    static func storageDrives(_ state: String) -> [SmartDisk]? {
+        var first = SmartDisk(device: "internal", title: "APPLE SSD AP0256Z", status: .ok, health: internalHealth)
+        let external = SmartDisk(device: "/dev/disk4", title: "External SSD", status: .ok,
+                                 health: SmartHealth(temperatureC: 36, percentageUsed: 12, availableSpare: 98, spareThreshold: 10,
+                                                     powerOnHours: 703, powerCycles: 407, unsafeShutdowns: 8,
+                                                     dataUnitsRead: 17_000_000, dataUnitsWritten: 12_000_000,
+                                                     mediaErrors: 0, errorLogEntries: 1, criticalWarning: 0))
+        let absent = SmartDisk(device: external.device, title: external.title, status: .noAccess)
+        switch state {
+        case "smart-loading", "status-loading": return nil
+        case "smart-empty", "smart-empty-tools": return []
+        case "smart-one": return [first]
+        case "smart-wear": first.health?.percentageUsed = 82
+        case "smart-fallback": first.health?.percentageUsed = nil; first.status = .wearHigh
+        case "smart-failing", "status-other": return [first, externalFailingDisk]
+        case "smart-unavailable", "smart-read-failed": return [first, absent]
+        case "smart-verified": first.status = .verified; first.health = nil
+        case "smart-temp": first.health?.criticalWarning = 2; first.health?.temperatureC = 73
+        case "smart-partial", "smart-partial-tools":
+            first.status = .statusUnavailable
+            first.health = SmartHealth(temperatureC: -2, availableSpare: 40, powerOnHours: 0, dataUnitsWritten: 0)
+        case "smart-unknown": first.status = .diskutil("Unknown"); first.health = nil
+        case "smart-reserved": first.health?.criticalWarning = 128
+        case "smart-three", "smart-four", "smart-five", "smart-many", "smart-many-open", "smart-long", "smart-mixed":
+            let count = ["smart-three": 3, "smart-four": 4, "smart-five": 5, "smart-long": 22][state] ?? 8
+            let many = count >= 5
+            var drives = [first, many ? externalFailingDisk : external]
+            for i in 2..<count {
+                var drive = external
+                drive.device = "/dev/disk\(i + 3)"
+                drive.title = state == "smart-long" ? "External solid state media drive with a very long model name \(i)" : "Archive \(i)"
+                if many {
+                    if i == 2 { drive.health?.percentageUsed = 90 }
+                    if i == 3 { drive.status = .noAccess; drive.health = nil }
+                    if i == 4 && state == "smart-mixed" { drive.health?.mediaErrors = 1 }
+                }
+                drives.append(drive)
+            }
+            return drives
+        default:
+            if state.hasPrefix("tools-") {
+                return [SmartDisk(device: "internal", title: first.title, status: .noAccessNoTools),
+                        SmartDisk(device: external.device, title: external.title, status: .noAccessNoTools)]
+            }
+        }
+        return [first, external]
+    }
+}

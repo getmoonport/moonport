@@ -2,6 +2,7 @@
 // REDESIGN-STORAGE: pure state, texts, tones and thresholds of the Storage page (handoff 05-storage).
 import Foundation
 import CoreGraphics
+import Observation
 
 enum SpaceLevel: Equatable, Sendable { case ok, low, critical }
 
@@ -126,7 +127,412 @@ enum SmartRules {
     }
 }
 
+
+/// Only a validated sample can supply occupancy, categories, inspection or a navigation target.
+struct StorageDisk: Equatable {
+    enum Field: Hashable { case available, data, system, other }
+    struct Zone: Equatable {
+        let level: SpaceLevel
+        let start, end: Double
+    }
+    struct Scale: Equatable {
+        let zones: [Zone]
+        let marker: Double
+    }
+
+    let waiting: Bool
+    private(set) var total, available, used, purgeable, data, system, other: Int64?
+    private(set) var fraction: Double?
+    private(set) var level: SpaceLevel?
+    private(set) var zones: [Zone] = []
+    private(set) var note: String?
+
+    @MainActor init(_ disk: DiskInfo?, lowPercent: Int, items: [FreeableItem] = []) {
+        waiting = disk == nil
+        guard let disk, disk.size > 0 else { return }
+        total = disk.size
+        func valid(_ value: Int64?, upTo limit: Int64) -> Int64? {
+            value.flatMap { (0...limit).contains($0) ? $0 : nil }
+        }
+        guard disk.hasImportantAvailability, (0...disk.size).contains(disk.avail) else {
+            data = valid(disk.dataUsed, upTo: disk.size)
+            system = valid(disk.sysUsed, upTo: disk.size)
+            return
+        }
+        available = disk.avail
+        purgeable = valid(disk.purgeable, upTo: disk.avail)
+        let occupied = disk.size - disk.avail
+        used = occupied
+        let size = Double(disk.size)
+        fraction = Double(occupied) / size
+        level = StorageSpace.level(avail: disk.avail, size: disk.size, lowPercent: lowPercent)
+        if let level, StorageSpace.suggestsFreeing(level) {
+            note = StoragePageModel.diskNote(level: level, lowPercent: lowPercent, items: items)
+        }
+        let low = min(size * Double(lowPercent) / 100, Double(StorageSpace.lowCapBytes))
+        let critical = min(size * Double(StorageSpace.criticalPercent) / 100, Double(StorageSpace.criticalCapBytes))
+        let criticalStart = 1 - critical / size
+        let lowStart = 1 - low / size
+        zones = [Zone(level: .ok, start: 0, end: lowStart)]
+        if low > critical { zones.append(Zone(level: .low, start: lowStart, end: criticalStart)) }
+        zones.append(Zone(level: .critical, start: criticalStart, end: 1))
+
+        data = valid(disk.dataUsed, upTo: occupied)
+        system = valid(disk.sysUsed, upTo: occupied)
+        guard let data, let system else { return }
+        let (sum, overflow) = data.addingReportingOverflow(system)
+        if !overflow && sum <= occupied { other = occupied - sum }
+    }
+
+    /// Fractional zones and the marker use the same pixel coordinates, including the gaps.
+    func scale(width: Double) -> Scale? {
+        guard let fraction, let index = zones.firstIndex(where: { $0.level == level }) else { return nil }
+        let usable = width - 2 * Double(zones.count - 1)
+        guard usable > 0 else { return nil }
+        let spans = zones.enumerated().map { i, zone in
+            Zone(level: zone.level, start: zone.start * usable + 2 * Double(i), end: zone.end * usable + 2 * Double(i))
+        }
+        let active = spans[index]
+        let marker = min(active.end, max(active.start, fraction * usable + 2 * Double(index)))
+        return Scale(zones: spans, marker: marker)
+    }
+
+    func bytes(_ field: Field) -> Int64? {
+        switch field {
+        case .available: available
+        case .data: data
+        case .system: system
+        case .other: other
+        }
+    }
+
+    func share(_ field: Field) -> Double? {
+        guard let total, available != nil, field == .available || other != nil, let value = bytes(field) else { return nil }
+        return Double(value) / Double(total)
+    }
+
+    func validPin(_ field: Field?) -> Field? {
+        guard available != nil, let field, bytes(field) != nil else { return nil }
+        return field
+    }
+
+    @MainActor var availableText: String { available.map { fmtCapacity($0).replacingOccurrences(of: " ", with: "\u{a0}") } ?? "—" }
+    @MainActor var usedPercent: String? { fraction.map { StoragePageModel.percent(fmtNum($0 * 100)) } }
+    @MainActor var occupancyHelp: String? {
+        guard let total, let usedPercent else { return nil }
+        return L.storageHeroNote(fmtCapacity(total), usedPercent)
+    }
+    @MainActor var accessibilityValue: String {
+        guard let occupancyHelp, let level else { return "—" }
+        let tag = StoragePageModel.tag(space: level, smartFailing: false, smartWorn: false)
+        return [availableText, occupancyHelp, StoragePageModel.tagText(tag)].joined(separator: ", ")
+    }
+}
+
+struct StorageMetrics: Equatable {
+    let health: SmartHealth
+
+    init(_ health: SmartHealth?) { self.health = health ?? SmartHealth() }
+
+    func showsPanels(toolsNote: Bool) -> Bool {
+        !toolsNote || health != SmartHealth()
+    }
+
+    var temperatureTone: KVTone {
+        guard let value = health.temperatureC else { return .muted }
+        return value >= StoragePageModel.temperatureHighC ? .amber : .good
+    }
+    var enduranceTone: KVTone {
+        guard let value = health.percentageUsed else { return .muted }
+        return value >= 100 ? .hot : (value >= 80 ? .amber : .good)
+    }
+    var spareTone: KVTone {
+        guard let value = health.availableSpare else { return .muted }
+        guard let threshold = health.spareThreshold else { return .plain }
+        return value < threshold ? .hot : .good
+    }
+    var mediaTone: KVTone { health.mediaErrors.map { $0 == 0 ? .good : .hot } ?? .muted }
+    var logTone: KVTone { health.errorLogEntries.map { $0 == 0 ? .good : .plain } ?? .muted }
+    var warningTone: KVTone {
+        guard let bits = health.criticalWarning else { return .muted }
+        if bits == 0 { return .good }
+        if SmartRules.isFailing(warningBits: bits, mediaErrors: nil) { return .hot }
+        return SmartRules.isTemperatureOnly(bits) ? .amber : .plain
+    }
+
+    static func rail(_ value: Int?) -> Double? {
+        value.map { Double(min(100, max(0, $0))) / 100 }
+    }
+    var spareMarker: Double? { Self.rail(health.spareThreshold) }
+
+    struct Shares: Equatable { let read, written: Double }
+    var shares: Shares? {
+        guard let read = health.dataUnitsRead, let written = health.dataUnitsWritten else { return nil }
+        let sum = Double(read) + Double(written)
+        guard sum > 0 else { return nil }
+        return Shares(read: Double(read) / sum, written: Double(written) / sum)
+    }
+
+    @MainActor var hoursText: String { health.powerOnHours.map { fmtGrouped($0) } ?? "—" }
+    @MainActor var cyclesText: String { health.powerCycles.map { fmtGrouped($0) } ?? "—" }
+    @MainActor var unsafeText: String { health.unsafeShutdowns.map { fmtGrouped($0) } ?? "—" }
+    @MainActor var mediaText: String { health.mediaErrors.map { fmtGrouped($0) } ?? "—" }
+    @MainActor var logText: String { health.errorLogEntries.map { fmtGrouped($0) } ?? "—" }
+    @MainActor var warningText: String {
+        health.criticalWarning.map { ($0 == 0 ? L.storageNo : L.storageYes).capitalized } ?? "—"
+    }
+    @MainActor var readText: String { health.dataUnitsRead.map { fmtTB(dataUnits: $0).replacingOccurrences(of: " ", with: "\u{a0}") } ?? "—" }
+    @MainActor var writtenText: String { health.dataUnitsWritten.map { fmtTB(dataUnits: $0).replacingOccurrences(of: " ", with: "\u{a0}") } ?? "—" }
+}
+
+struct StorageDrive: Identifiable, Equatable {
+    enum State: Equatable { case failing, worn, temperature, ok, verified, partial, unavailable, noData }
+    let id: String
+    let title: String?
+    let state: State
+    let isInternalNVMe: Bool
+    let metrics: StorageMetrics
+
+    init(_ disk: SmartDisk, smartctlPresent: Bool) {
+        id = disk.id
+        title = disk.title
+        // The collector attaches the typed NVMe log to the exact device it read.
+        isInternalNVMe = disk.device == "internal" && disk.health != nil
+        metrics = StorageMetrics(disk.health)
+        let h = metrics.health
+        let incomplete = h.criticalWarning == nil || h.mediaErrors == nil
+        if SmartRules.isFailing(warningBits: h.criticalWarning, mediaErrors: h.mediaErrors)
+            || (incomplete && disk.status == .mediaErrors) {
+            state = .failing
+        } else if h.percentageUsed.map({ $0 >= 80 }) ?? (disk.status == .wearHigh) {
+            state = .worn
+        } else if SmartRules.isTemperatureOnly(h.criticalWarning) {
+            state = .temperature
+        } else if disk.status == .verified {
+            state = .verified
+        } else if (h.criticalWarning ?? 0) != 0 {
+            state = .partial
+        } else if disk.status == .ok {
+            state = .ok
+        } else if h != SmartHealth() {
+            state = .partial
+        } else {
+            switch disk.status {
+            case .noAccessNoTools: state = .noData
+            case .noAccess, .notSupported: state = .unavailable
+            default: state = smartctlPresent ? .unavailable : .noData
+            }
+        }
+    }
+
+    @MainActor var note: String? {
+        switch state {
+        case .failing: return L.storageStatusFailing
+        case .worn:
+            guard let value = metrics.health.percentageUsed else { return L.storageWearUnknown }
+            return L.storageWearNote(StoragePageModel.percent(String(value)))
+        case .unavailable: return L.reportCollectorSmartUnavailable
+        default: return nil
+        }
+    }
+}
+
+struct StorageInventory: Equatable {
+    let waiting: Bool
+    let drives: [StorageDrive]
+    var failing: Int { drives.count { $0.state == .failing } }
+    var worn: Int { drives.count { $0.state == .worn } }
+    var noData: Int { drives.count { $0.state == .unavailable || $0.state == .noData } }
+
+    init(_ disks: [SmartDisk]?, smartctlPresent: Bool) {
+        waiting = disks == nil
+        var seen = Set<String>()
+        drives = (disks ?? []).compactMap {
+            seen.insert($0.id).inserted ? StorageDrive($0, smartctlPresent: smartctlPresent) : nil
+        }
+    }
+
+    func selection(_ current: String?) -> String? {
+        if let current, drives.contains(where: { $0.id == current }) { return current }
+        if let failed = drives.first(where: { $0.state == .failing }) { return failed.id }
+        if let absent = drives.first(where: { $0.id != "internal" && $0.state == .unavailable }) { return absent.id }
+        return drives.first(where: { $0.id == "internal" })?.id ?? drives.first?.id
+    }
+
+    struct Selection: Equatable {
+        var id: String?
+        var pickerOpen = false
+        var focusID: String?
+
+        mutating func reconcile(_ inventory: StorageInventory) {
+            let next = inventory.selection(id)
+            if id != next || inventory.drives.count < 5 || (focusID != nil && !inventory.drives.contains { $0.id == focusID }) {
+                pickerOpen = false
+                focusID = nil
+            }
+            id = next
+        }
+    }
+}
+
+@MainActor
+protocol StorageTopologyRecipient: AnyObject {
+    var storageSelectionID: String? { get }
+    func storageTopologyChanged(_ inventory: StorageInventory)
+    func storageTopologyResumed(selectionID: String?)
+}
+
+// Observation fires before the write. Read the preceding commit synchronously
+// to catch a removal followed by a same-path replacement. The visible page also
+// reads the last commit after the main actor yields. A suspended page only keeps
+// its selection current. Keep one registration armed for the weak recipient.
+@MainActor
+final class StorageTopologyMonitor {
+    private enum Delivery {
+        case active
+        case suspended(selectionID: String?)
+    }
+
+    private weak var recipient: (any StorageTopologyRecipient)?
+    private var delivery = Delivery.active
+    private var armed = false
+    private var reconciliationQueued = false
+    private var needsReconciliation = false
+    private var ids: [String]?
+
+    func start(_ model: AppModel, recipient: any StorageTopologyRecipient) {
+        needsReconciliation = false
+        arm(model)
+        let report = model.homeReport
+        if self.recipient === recipient, case .suspended(let selectionID) = delivery {
+            let resolved = resolveSuspendedSelection(selectionID, in: report)
+            delivery = .active
+            ids = report.smart?.map(\.id) ?? []
+            recipient.storageTopologyResumed(selectionID: resolved)
+        } else {
+            self.recipient = recipient
+            delivery = .active
+            ids = nil
+            reconcile(report, recipient: recipient)
+        }
+    }
+
+    func suspend(_ model: AppModel, recipient: any StorageTopologyRecipient) {
+        guard self.recipient === recipient, case .active = delivery else { return }
+        // A removal may already have committed before its queued delivery.
+        let resolved = resolveSuspendedSelection(recipient.storageSelectionID, in: model.homeReport)
+        delivery = .suspended(selectionID: resolved)
+        ids = nil
+        needsReconciliation = false
+    }
+
+    func stop(_ recipient: any StorageTopologyRecipient) {
+        guard self.recipient === recipient else { return }
+        self.recipient = nil
+        delivery = .active
+        ids = nil
+        needsReconciliation = false
+    }
+
+    private func arm(_ model: AppModel) {
+        guard !armed else { return }
+        armed = true
+        withObservationTracking {
+            // Keep the dependency across the switch from the frozen report at pass end.
+            _ = model.report
+            _ = model.homeReport
+        } onChange: { [weak self, weak model] in
+            MainActor.assumeIsolated {
+                guard let self, let model else { return }
+                self.armed = false
+                guard let recipient = self.recipient else { return }
+                self.arm(model)
+                let report = model.homeReport
+                switch self.delivery {
+                case .active:
+                    self.queueReconciliation(model)
+                    self.reconcile(report, recipient: recipient)
+                case .suspended(let selectionID):
+                    self.delivery = .suspended(selectionID: self.resolveSuspendedSelection(selectionID, in: report))
+                }
+            }
+        }
+    }
+
+    private func queueReconciliation(_ model: AppModel) {
+        needsReconciliation = true
+        guard !reconciliationQueued else { return }
+        reconciliationQueued = true
+        Task { @MainActor [weak self, weak model] in
+            guard let self, let model else { return }
+            self.reconciliationQueued = false
+            // A start reads its own inventory. Only a write observed since then
+            // can request delivery to the active recipient.
+            guard self.needsReconciliation, let recipient = self.recipient else { return }
+            self.needsReconciliation = false
+            self.reconcile(model.homeReport, recipient: recipient)
+        }
+    }
+
+    private func reconcile(_ report: FullReport, recipient: any StorageTopologyRecipient) {
+        let current = report.smart?.map(\.id) ?? []
+        guard ids != current else { return }
+        ids = current
+        recipient.storageTopologyChanged(StorageInventory(report.smart, smartctlPresent: report.smartctlPresent))
+    }
+
+    private func resolveSuspendedSelection(_ selectionID: String?, in report: FullReport) -> String? {
+        guard let disks = report.smart, !disks.isEmpty else { return nil }
+        if let selectionID, disks.contains(where: { $0.id == selectionID }) { return selectionID }
+        return StorageInventory(disks, smartctlPresent: report.smartctlPresent).selection(nil)
+    }
+}
+
+struct StorageStatus: Equatable {
+    enum Diagnostic: Hashable { case failure, wear }
+    enum Target: Hashable {
+        case drive(String, Diagnostic), diskNote, occupancy, diskTop
+
+        var card: CardID {
+            if case .drive = self { return .smart }
+            return .disk
+        }
+    }
+    let kind: StorageTagKind
+    let tone: KVTone
+    let text: String
+    let target: Target?
+    var navigationTarget: Target? { kind == .ok ? .diskTop : target }
+
+    @MainActor init(disk: StorageDisk, inventory: StorageInventory, selected: String?) {
+        kind = StoragePageModel.tag(space: disk.level, smartFailing: inventory.failing > 0, smartWorn: inventory.worn > 0)
+        text = kind == .loading && !disk.waiting ? L.storageUnavailable : StoragePageModel.tagText(kind)
+        switch kind {
+        case .driveFailing, .driveWorn:
+            let failure = kind == .driveFailing
+            let state: StorageDrive.State = failure ? .failing : .worn
+            let winner = inventory.drives.first { $0.id == selected && $0.state == state }
+                ?? inventory.drives.first { $0.state == state }
+            target = winner.map { .drive($0.id, failure ? .failure : .wear) }
+            tone = failure ? .hot : .amber
+        case .almostFull, .lowSpace:
+            target = disk.note == nil ? .occupancy : .diskNote
+            tone = kind == .almostFull ? .hot : .amber
+        case .ok:
+            target = .occupancy
+            tone = .good
+        case .loading:
+            target = nil
+            tone = .muted
+        }
+    }
+}
+
 enum StoragePageModel {
+    @MainActor static func percent(_ value: String) -> String {
+        L.homePercent(value).replacingOccurrences(of: " ", with: "\u{a0}")
+    }
+
     // MARK: Page bar
 
 
@@ -148,7 +554,7 @@ enum StoragePageModel {
         case .almostFull: return L.storageTagAlmostFull
         case .driveWorn: return L.storageTagDriveWorn
         case .lowSpace: return L.storageTagLowSpace
-        case .ok: return L.commonOK
+        case .ok: return L.storageTagOK
         case .loading: return L.commonCollectingData
         }
     }
@@ -168,11 +574,14 @@ enum StoragePageModel {
 
     static let freeableMinBytes: Int64 = 100_000_000
 
-    static func freeable(homeDirs: [DirSize]?, homeCaches: DirSize?, home: String) -> [FreeableItem] {
+    static func freeable(homeDirs: [DirSize]?, homeCaches: DirSize?, home: String,
+                         trash: StorageTrashMeasurement, includeTrash: Bool = true) -> [FreeableItem] {
         var items: [FreeableItem] = []
         if let d = homeDirs?.first(where: { $0.path == home + "/Downloads" }) { items.append(FreeableItem(kind: .downloads, bytes: d.bytes)) }
         if let c = homeCaches { items.append(FreeableItem(kind: .caches, bytes: c.bytes)) }
-        if let t = homeDirs?.first(where: { $0.path == home + "/.Trash" }) { items.append(FreeableItem(kind: .trash, bytes: t.bytes)) }
+        if includeTrash, let bytes = trash.allocatedBytes, bytes > 0 {
+            items.append(FreeableItem(kind: .trash, bytes: bytes))
+        }
         return items.filter { $0.bytes >= freeableMinBytes }
     }
 
@@ -216,7 +625,8 @@ enum StoragePageModel {
                                    fraction: top > 0 ? Double($0.bytes) / Double(top) : 0, action: $0.action) }
     }
 
-    @MainActor static func homeRows(homeDirs: [DirSize], homeCaches: DirSize?, home: String, trashHidden: Bool) -> [FolderRow] {
+    @MainActor static func homeRows(homeDirs: [DirSize], homeCaches: DirSize?, home: String,
+                                    trash: StorageTrashMeasurement) -> [FolderRow] {
         typealias Raw = (id: String, label: String, bytes: Int64, action: FolderRowAction?)
         let trashPath = home + "/.Trash"
         let top = sortedDesc(homeDirs.filter { $0.path != home && $0.path != trashPath && $0.bytes > 0 }, bytes: \.bytes)
@@ -226,8 +636,8 @@ enum StoragePageModel {
             return (d.path, "~/" + (d.path as NSString).lastPathComponent, d.bytes, nil)
         }
         if let c = homeCaches, c.bytes > 0 { raw.append((c.path, "~/Library/Caches", c.bytes, .show(path: c.path))) }
-        if !trashHidden, let t = homeDirs.first(where: { $0.path == trashPath }), t.bytes > 0 {
-            raw.append((t.path, L.storageTrashLabel, t.bytes, .emptyTrash))
+        if let bytes = trash.allocatedBytes, bytes > 0 {
+            raw.append((trashPath, L.storageTrashLabel, bytes, .emptyTrash))
         }
         return finish(sortedDesc(raw, bytes: { $0.bytes }))
     }
@@ -283,6 +693,16 @@ enum StoragePageModel {
             out.append(n)
         }
         return out
+    }
+
+    static func homeHiddenNames(sizes: FolderSizes?, home: String, denied: [ProtectedLocation],
+                                language: AppLanguage) -> [String] {
+        let trashPath = home + "/.Trash"
+        let unreadable = sizes?.homeDirsUnreadable ?? []
+        // A newly probed outcome supersedes the older shared walk result for Trash only.
+        var paths = sizes?.homeTrash == nil ? unreadable : unreadable.filter { $0 != trashPath }
+        if sizes?.storageTrashMeasurement(at: trashPath) == .denied { paths.append(trashPath) }
+        return hiddenNames(denied: denied, unreadableHome: paths, language: language)
     }
 
     @MainActor static func fdaNote(_ names: [String]) -> String? {
@@ -373,6 +793,188 @@ enum StoragePageModel {
         case .exitCode(let c): return L.storageInstallFailedCode(c)
         case .timedOut: return L.storageInstallTimedOut
         case .noBrew: return L.storageInstallNoBrew
+        }
+    }
+}
+
+struct StorageJump: Equatable {
+    let id = UUID()
+    let route: Int
+    let target: StorageStatus.Target
+    let kind: StorageTagKind
+
+    func matches(_ status: StorageStatus, route: Int, active: Bool) -> Bool {
+        active && self.route == route && target == status.navigationTarget && kind == status.kind
+    }
+}
+
+struct StorageScrollExtent: Equatable {
+    let offset: CGFloat
+    let minimum: CGFloat
+    let maximum: CGFloat
+}
+
+struct StorageJumpLanding: Equatable {
+    let focusFrame: CGRect
+    let anchorTop: CGFloat
+    let viewport: CGRect
+    let stickyBottom: CGFloat
+    let clearance: CGFloat
+    let scroll: StorageScrollExtent
+
+    var isReady: Bool {
+        !focusFrame.isEmpty && !viewport.isEmpty && stickyBottom > 0
+    }
+
+    private var distance: CGFloat { anchorTop - stickyBottom - clearance }
+
+    // ScrollPosition takes a point measured from the start of the content.
+    // It clamps to the current scroll range when the content is placed.
+    var scrollY: CGFloat { scroll.offset - scroll.minimum + distance }
+
+    var hasLanded: Bool {
+        guard isReady, StorageVisibility.readable(focusFrame, viewport: viewport, stickyBottom: stickyBottom) else {
+            return false
+        }
+        let tolerance: CGFloat = 1
+        return abs(distance) <= tolerance ||
+            (distance < 0 && scroll.offset <= scroll.minimum + tolerance) ||
+            (distance > 0 && scroll.offset >= scroll.maximum - tolerance)
+    }
+}
+
+enum StorageVisibility {
+    static func overlapsRail(_ rail: CGRect, viewport: CGRect, stickyBottom: CGFloat) -> Bool {
+        min(rail.maxX, viewport.maxX) > max(rail.minX, viewport.minX)
+            && min(rail.maxY, viewport.maxY) > max(rail.minY, viewport.minY, stickyBottom)
+    }
+
+    static func readable(_ source: CGRect, viewport: CGRect, stickyBottom: CGFloat) -> Bool {
+        guard source.height > 0, source.width > 0, viewport.height > 0, viewport.width > 0 else { return false }
+        let visible = max(0, min(source.maxY, viewport.maxY) - max(source.minY, viewport.minY, stickyBottom))
+        return visible >= source.height / 2
+    }
+
+    static func compact(_ target: StorageStatus.Target?, visible: Set<StorageStatus.Target>,
+                        focused: Bool = false, hovering: Bool = false, increased: Bool = false) -> Bool {
+        guard let target, !focused, !hovering, !increased else { return false }
+        return visible.contains(target)
+    }
+}
+
+/// Initial presentation for a newly mounted page. Live mounts use the defaults.
+struct StoragePresentation {
+    enum Panel { case question(Int?), failed(StorageTrashOutcome) }
+    var selected: String?
+    var picker = false
+    var pin: StorageDisk.Field?
+    var preview: StorageDisk.Field?
+    var visible: StorageStatus.Target?
+    var focusTag = false
+    var segment: FoldersSegment = .home
+    var panel: Panel?
+    var lowPercent: Int?
+    var unknownSize = false
+}
+
+@MainActor @Observable
+final class StorageTrashPanel {
+    struct Context: Equatable {
+        let route: Int
+        let segment: FoldersSegment
+        let row: String
+    }
+
+    enum Focus: Equatable { case cancel, row, heading }
+    private(set) var count: Int?
+    private(set) var open = false
+    private(set) var error: StorageTrashOutcome?
+    private(set) var focus: Focus?
+    private var request: UUID?
+    private var origin: Context?
+    private var submitted = false
+
+    init(initial: StoragePresentation.Panel? = nil) {
+        switch initial {
+        case .question(let n): open = true; count = n
+        case .failed(let outcome): open = true; error = outcome
+        case nil: break
+        }
+    }
+
+    func invalidate() {
+        request = nil
+        origin = nil
+        submitted = false
+        open = false
+        count = nil
+        error = nil
+        focus = nil
+    }
+
+    func reconcileRow(in sizes: FolderSizes?) {
+        guard let path = origin?.row else { return }
+        if let bytes = sizes?.storageTrashMeasurement(at: path).allocatedBytes, bytes > 0 { return }
+        let restore = open
+        invalidate()
+        if restore { focus = .heading }
+    }
+
+    func cancel() {
+        invalidate()
+        focus = .row
+    }
+
+    func takeFocus(active: Bool, rowExists: Bool) -> Focus? {
+        guard active else { return nil }
+        defer { focus = nil }
+        return focus == .row && !rowExists ? .heading : focus
+    }
+
+    func begin(controller: StorageController, actions: StorageTrashActions,
+               context: @escaping @MainActor () -> Context?) {
+        guard controller.trashPhase == .idle, !open, !submitted, let current = context(),
+              current.segment == .home else { return }
+        invalidate()
+        let id = UUID()
+        request = id
+        origin = current
+        controller.trashPanel = self
+        controller.countTrash(using: actions) { [weak self] n in
+            guard let self, self.request == id else { return }
+            guard context() == current, n != 0 else { self.invalidate(); return }
+            self.count = n
+            self.open = true
+            self.focus = .cancel
+        }
+    }
+
+    func submit(controller: StorageController, actions: StorageTrashActions,
+                context: @escaping @MainActor () -> Context?, release: () -> Void,
+                requestDiskRead: @escaping @MainActor () -> Void) {
+        guard open, !submitted, controller.trashPhase == .idle, let current = context(),
+              current.segment == .home, origin == nil || current == origin else { return }
+        let id = UUID()
+        request = id
+        origin = current
+        controller.trashPanel = self
+        open = false
+        submitted = true
+        focus = nil
+        error = nil
+        release()
+        controller.submitTrash(using: actions, requestDiskRead: requestDiskRead) { [weak self] outcome in
+            guard let self, self.request == id else { return }
+            guard context() == current else { self.invalidate(); return }
+            self.submitted = false
+            switch outcome {
+            case .emptied, .cancelled:
+                self.cancel()
+            case .failed, .notPermitted:
+                self.error = outcome
+                self.open = true
+                self.focus = .cancel
+            }
         }
     }
 }

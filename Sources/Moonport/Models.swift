@@ -43,6 +43,8 @@ struct DiskInfo: Equatable {
     /// (the `.volumeAvailableCapacityKey` was unavailable, or the two values coincide).
     /// Note that `avail` (important usage) already INCLUDES this amount.
     var purgeable: Int64? = nil
+    /// The numeric fallback for a missing important-usage key remains zero for legacy consumers.
+    var hasImportantAvailability = true
 }
 /// `pmset -g batt` "Now drawing from" / IOKit power-source state. Stored as a value; text at read time (ARCH-TEXT-EDGE).
 enum BatteryPowerSource: Equatable, Sendable {
@@ -122,6 +124,22 @@ struct SystemInfo: Equatable, Sendable {
     var uptimeSeconds: Int?     // from uptime(1); formatted by fmtUptime at the edge
 }
 struct DirSize: Identifiable, Equatable, Codable { var id: String { path }; var path: String; var bytes: Int64 }
+
+/// Storage's Home Trash observation. Unknown or denied measurements carry no byte estimate.
+enum StorageTrashMeasurement: Codable, Equatable {
+    case measured(Int64)
+    case empty
+    case denied
+    case unknown
+
+    var allocatedBytes: Int64? {
+        switch self {
+        case .measured(let bytes) where bytes > 0: return bytes
+        case .empty: return 0
+        default: return nil
+        }
+    }
+}
 struct SecurityState: Equatable, Sendable {
     // nil = unknown/no permission; true = enabled
     var fileVault: Bool?; var gatekeeper: Bool?; var sip: Bool?; var firewall: Bool?

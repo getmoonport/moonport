@@ -24,6 +24,50 @@ protocol StorageStrings {
     var storageTagAlmostFull: String { get }
     var storageTagDriveWorn: String { get }
     var storageTagLowSpace: String { get }
+    var storageWearUnknown: String { get }
+    var storageUnavailable: String { get }
+    var storageInternalDrive: String { get }
+    var storageGoDisk: String { get }
+    var storageGoSmart: String { get }
+    var storageAvailable: String { get }
+    var storageUsed: String { get }
+    var storageIncluded: String { get }
+    var storageOther: String { get }
+    var storageAvailableHelp: String { get }
+    var storageDataHelp: String { get }
+    var storageSystemHelp: String { get }
+    var storageOtherHelp: String { get }
+    var storageRelative: String { get }
+    var storageNested: String { get }
+    var storageFinder: String { get }
+    var storageEntire: String { get }
+    var storagePermanent: String { get }
+    var storageStale: String { get }
+    var storageInternal: String { get }
+    var storageExternal: String { get }
+    var storageLink: String { get }
+    var storageFailing: String { get }
+    var storageWorn: String { get }
+    func storageFailureCount(_ count: Int) -> String
+    func storageWornCount(_ count: Int) -> String
+    func storageNoDataCount(_ count: Int) -> String
+    var storageNoData: String { get }
+    var storageVerified: String { get }
+    var storagePartial: String { get }
+    var storageTempWarning: String { get }
+    var storageAllDrives: String { get }
+    var storageExpanded: String { get }
+    var storageCollapsed: String { get }
+    var storageCondition: String { get }
+    var storageReliability: String { get }
+    var storageLifetime: String { get }
+    var storageInstalling: String { get }
+    func storageOf(_ total: String) -> String
+    func storageItemCount(_ count: Int) -> String
+    func storageHigh(_ value: String) -> String
+    func storageWarning(_ value: String) -> String
+    func storageThreshold(_ value: String) -> String
+    var storageTagOK: String { get }
     var storageDiskTitle: String { get }
     var storageFree: String { get }
     func storageHeroNote(_ size: String, _ pct: String) -> String
@@ -155,6 +199,50 @@ extension StringsEN: StorageStrings {
     var storageTagAlmostFull: String { "almost out of space" }
     var storageTagDriveWorn: String { "drive worn" }
     var storageTagLowSpace: String { "low on space" }
+    var storageWearUnknown: String { "The drive shows high wear. Back up regularly and plan a replacement." }
+    var storageUnavailable: String { "Unavailable" }
+    var storageInternalDrive: String { "Internal drive" }
+    var storageGoDisk: String { "Go to Disk" }
+    var storageGoSmart: String { "Go to SMART" }
+    var storageAvailable: String { "Available" }
+    var storageUsed: String { "Used" }
+    var storageIncluded: String { "Incl. purgeable" }
+    var storageOther: String { "Other" }
+    var storageAvailableHelp: String { "Space available for important files, including purgeable space." }
+    var storageDataHelp: String { "Space used on the APFS Data volume." }
+    var storageSystemHelp: String { "Space used on the System volume." }
+    var storageOtherHelp: String { "Used space outside the measured Data and System totals." }
+    var storageRelative: String { "relative to the largest listed folder" }
+    var storageNested: String { "included in ~/Library" }
+    var storageFinder: String { "Show in Finder" }
+    var storageEntire: String { "All contents" }
+    var storagePermanent: String { "Deletion is permanent" }
+    var storageStale: String { "Last measurement" }
+    var storageInternal: String { "Internal" }
+    var storageExternal: String { "External" }
+    var storageLink: String { "Link —" }
+    var storageFailing: String { "Failing" }
+    var storageWorn: String { "Worn" }
+    func storageFailureCount(_ count: Int) -> String { "\(count) failing" }
+    func storageWornCount(_ count: Int) -> String { "\(count) worn" }
+    func storageNoDataCount(_ count: Int) -> String { "\(count) no data" }
+    var storageNoData: String { "No data" }
+    var storageVerified: String { "Verified" }
+    var storagePartial: String { "Partial data" }
+    var storageTempWarning: String { "Temperature warning" }
+    var storageAllDrives: String { "All drives" }
+    var storageExpanded: String { "Expanded" }
+    var storageCollapsed: String { "Collapsed" }
+    var storageCondition: String { "Drive condition" }
+    var storageReliability: String { "Reliability" }
+    var storageLifetime: String { "Lifetime statistics" }
+    var storageInstalling: String { "Installing…" }
+    func storageOf(_ total: String) -> String { "of \(total)" }
+    func storageItemCount(_ count: Int) -> String { "\(fmtGrouped(count, language: .en)) \(count == 1 ? "item" : "items")" }
+    func storageHigh(_ value: String) -> String { "High ≥\(value)" }
+    func storageWarning(_ value: String) -> String { "Warning at \(value)" }
+    func storageThreshold(_ value: String) -> String { "Threshold \(value)" }
+    var storageTagOK: String { "OK" }
     var storageDiskTitle: String { "Disk" }
     var storageFree: String { "Free" }
     func storageHeroNote(_ size: String, _ pct: String) -> String { "of \(size) · \(pct) used" }
@@ -177,7 +265,7 @@ extension StringsEN: StorageStrings {
     var storageFoldersTitle: String { "Folders" }
     var storageSegHome: String { "Home" }
     var storageSegSystem: String { "System" }
-    var storageSegA11y: String { "Folder list" }
+    var storageSegA11y: String { "Folder group" }
     var storageCaptionTop: String { "top by size" }
     func storageCaptionCounted(_ age: String) -> String { "top by size · counted \(age)" }
     func storageAgo(_ m: Int) -> String { "\(m) min ago" }
@@ -190,7 +278,7 @@ extension StringsEN: StorageStrings {
     var storageCountTimedOut: String { "Couldn’t count folder sizes: du didn’t respond within 10 s." }
     var storageCountNoResult: String { "Couldn’t count folder sizes: du returned no result." }
     var storageCountTryAgainA11y: String { "Count folder sizes again" }
-    var storageNoFolders: String { "No folder sizes yet." }
+    var storageNoFolders: String { "No folders to show" }
     func storageShowA11y(_ name: String) -> String { "Show \(name) in Finder" }
     var storageEmptyTrashButton: String { "Empty Trash…" }
     var storageEmptyTrashA11y: String { "Empty the Trash" }
@@ -199,8 +287,8 @@ extension StringsEN: StorageStrings {
     func storageConfirmTextNoCount(_ size: String) -> String { "Everything in the Trash (\(size)) will be deleted permanently. You can’t undo this." }
     var storageConfirmEmpty: String { "Empty Trash" }
     var storageConfirmCancel: String { "Cancel" }
-    func storageFDANote(_ names: String) -> String { "Not shown here: \(names) — Moonport doesn’t have Full Disk Access." }
-    func storageFDANoteMore(_ names: String, _ n: Int) -> String { "Not shown here: \(names) and \(n) more — Moonport doesn’t have Full Disk Access." }
+    func storageFDANote(_ names: String) -> String { "Not shown here: \(names) — Moonport couldn’t access these folders." }
+    func storageFDANoteMore(_ names: String, _ n: Int) -> String { "Not shown here: \(names) and \(n) more — Moonport couldn’t access these folders." }
     var storageFDAButtonA11y: String { "Open Full Disk Access in Privacy & Security settings" }
     var storageSmartCardTitle: String { "Disks (SMART)" }
     var storageSubInternalOK: String { "INTERNAL · OK" }
@@ -215,7 +303,7 @@ extension StringsEN: StorageStrings {
     var storageStatusFailing: String { "Drive is failing. Copy your data off and replace it." }
     func storageWearNote(_ pct: String) -> String { "The drive has used \(pct) of its rated write endurance. Back up regularly and plan a replacement." }
     var storageKVTemp: String { "Temperature" }
-    var storageKVUsed: String { "Percentage used" }
+    var storageKVUsed: String { "Endurance used" }
     var storageKVSpare: String { "Available spare" }
     var storageKVSpareThreshold: String { "Spare threshold" }
     var storageKVHours: String { "Power-on hours" }
@@ -232,7 +320,7 @@ extension StringsEN: StorageStrings {
     var storageToolsNeedsBrew: String { "SMART data needs Homebrew and smartmontools." }
     var storageToolsInstall: String { "Install smartmontools" }
     var storageToolsInstallA11y: String { "Install smartmontools with Homebrew" }
-    var storageToolsHowToBrew: String { "How to install Homebrew" }
+    var storageToolsHowToBrew: String { "Homebrew instructions" }
     var storageToolsHowToBrewA11y: String { "Open brew.sh in your browser" }
     func storageInstallFailedCode(_ c: Int32) -> String { "Couldn’t install smartmontools: brew exited with code \(c)." }
     var storageInstallTimedOut: String { "Couldn’t install smartmontools: brew didn’t finish within 5 min." }
@@ -280,10 +368,54 @@ extension StringsRU: StorageStrings {
     // MARK: Storage page (REDESIGN-STORAGE)
     // REDESIGN-STORAGE
     var groupingSeparator: String { "\u{2009}" }
-    var storageTagDriveFailing: String { "сбой диска" }
-    var storageTagAlmostFull: String { "почти нет места" }
-    var storageTagDriveWorn: String { "износ диска" }
-    var storageTagLowSpace: String { "мало места" }
+    var storageTagDriveFailing: String { "Сбой диска" }
+    var storageTagAlmostFull: String { "Диск почти заполнен" }
+    var storageTagDriveWorn: String { "Износ диска" }
+    var storageTagLowSpace: String { "Мало места" }
+    var storageWearUnknown: String { "Накопитель сильно изношен. Регулярно делайте резервные копии и запланируйте замену." }
+    var storageUnavailable: String { "Недоступно" }
+    var storageInternalDrive: String { "Внутренний диск" }
+    var storageGoDisk: String { "Перейти к диску" }
+    var storageGoSmart: String { "Перейти к SMART" }
+    var storageAvailable: String { "Доступно" }
+    var storageUsed: String { "Занято" }
+    var storageIncluded: String { "В т. ч. очищаемое" }
+    var storageOther: String { "Прочее" }
+    var storageAvailableHelp: String { "Место для важных файлов, включая очищаемое пространство." }
+    var storageDataHelp: String { "Занято на томе данных APFS." }
+    var storageSystemHelp: String { "Занято на системном томе." }
+    var storageOtherHelp: String { "Занятое место за вычетом данных и системы." }
+    var storageRelative: String { "относительно крупнейшей папки" }
+    var storageNested: String { "входит в ~/Library" }
+    var storageFinder: String { "Показать в Finder" }
+    var storageEntire: String { "Всё содержимое" }
+    var storagePermanent: String { "Удаление необратимо" }
+    var storageStale: String { "Последнее измерение" }
+    var storageInternal: String { "Внутренний" }
+    var storageExternal: String { "Внешний" }
+    var storageLink: String { "Соединение —" }
+    var storageFailing: String { "Сбой" }
+    var storageWorn: String { "Износ" }
+    func storageFailureCount(_ count: Int) -> String { "\(count) \(ruPlural(count, "сбой", "сбоя", "сбоев"))" }
+    func storageWornCount(_ count: Int) -> String { "\(count) \(ruPlural(count, "износ", "износа", "износов"))" }
+    func storageNoDataCount(_ count: Int) -> String { "\(count) нет данных" }
+    var storageNoData: String { "Нет данных" }
+    var storageVerified: String { "Проверено" }
+    var storagePartial: String { "Неполные данные" }
+    var storageTempWarning: String { "Предупреждение о температуре" }
+    var storageAllDrives: String { "Все диски" }
+    var storageExpanded: String { "Развёрнуто" }
+    var storageCollapsed: String { "Свёрнуто" }
+    var storageCondition: String { "Состояние накопителя" }
+    var storageReliability: String { "Надёжность" }
+    var storageLifetime: String { "Статистика эксплуатации" }
+    var storageInstalling: String { "Установка…" }
+    func storageOf(_ total: String) -> String { "из \(total)" }
+    func storageItemCount(_ count: Int) -> String { "\(fmtGrouped(count, language: .ru)) \(ruPlural(count, "объект", "объекта", "объектов"))" }
+    func storageHigh(_ value: String) -> String { "Высокая ≥\(value)" }
+    func storageWarning(_ value: String) -> String { "Предупреждение от \(value)" }
+    func storageThreshold(_ value: String) -> String { "Порог \(value)" }
+    var storageTagOK: String { "В норме" }
     var storageDiskTitle: String { "Диск" }
     var storageFree: String { "Свободно" }
     func storageHeroNote(_ size: String, _ pct: String) -> String { "из \(size) · занято \(pct)" }
@@ -306,7 +438,7 @@ extension StringsRU: StorageStrings {
     var storageFoldersTitle: String { "Папки" }
     var storageSegHome: String { "Домашняя" }
     var storageSegSystem: String { "Служебные" }
-    var storageSegA11y: String { "Список папок" }
+    var storageSegA11y: String { "Группа папок" }
     var storageCaptionTop: String { "топ по размеру" }
     func storageCaptionCounted(_ age: String) -> String { "топ по размеру · подсчитано \(age)" }
     func storageAgo(_ m: Int) -> String { "\(m) мин назад" }
@@ -319,17 +451,17 @@ extension StringsRU: StorageStrings {
     var storageCountTimedOut: String { "Не удалось подсчитать размеры папок: du не ответил за 10 с." }
     var storageCountNoResult: String { "Не удалось подсчитать размеры папок: du не вернул результат." }
     var storageCountTryAgainA11y: String { "Подсчитать размеры папок заново" }
-    var storageNoFolders: String { "Размеров папок пока нет." }
+    var storageNoFolders: String { "Нет папок для отображения" }
     func storageShowA11y(_ name: String) -> String { "Показать \(name) в Finder" }
-    var storageEmptyTrashButton: String { "Очистить…" }
+    var storageEmptyTrashButton: String { "Очистить корзину…" }
     var storageEmptyTrashA11y: String { "Очистить корзину" }
     var storageConfirmTitle: String { "Очистить корзину?" }
     func storageConfirmText(_ n: Int, _ size: String) -> String { "\(fmtGrouped(n, language: .ru)) \(ruPlural(n, "объект", "объекта", "объектов")) (\(size)) будут удалены без возможности восстановления." }
     func storageConfirmTextNoCount(_ size: String) -> String { "Всё содержимое корзины (\(size)) будет удалено без возможности восстановления." }
     var storageConfirmEmpty: String { "Очистить" }
     var storageConfirmCancel: String { "Отмена" }
-    func storageFDANote(_ names: String) -> String { "Здесь не показаны: \(names) — у приложения нет полного доступа к диску." }
-    func storageFDANoteMore(_ names: String, _ n: Int) -> String { "Здесь не показаны: \(names) и ещё \(n) — у приложения нет полного доступа к диску." }
+    func storageFDANote(_ names: String) -> String { "Здесь не показаны: \(names) — приложению не удалось получить доступ к этим папкам." }
+    func storageFDANoteMore(_ names: String, _ n: Int) -> String { "Здесь не показаны: \(names) и ещё \(n) — приложению не удалось получить доступ к этим папкам." }
     var storageFDAButtonA11y: String { "Открыть «Полный доступ к диску» в настройках конфиденциальности" }
     var storageSmartCardTitle: String { "Диски (SMART)" }
     var storageSubInternalOK: String { "ВНУТРЕННИЙ · в норме" }
@@ -344,7 +476,7 @@ extension StringsRU: StorageStrings {
     var storageStatusFailing: String { "Диск выходит из строя. Скопируйте данные и замените диск." }
     func storageWearNote(_ pct: String) -> String { "Диск израсходовал \(pct) ресурса записи. Регулярно делайте резервные копии и запланируйте замену." }
     var storageKVTemp: String { "Температура" }
-    var storageKVUsed: String { "Использовано ресурса" }
+    var storageKVUsed: String { "Израсходованный ресурс" }
     var storageKVSpare: String { "Резерв" }
     var storageKVSpareThreshold: String { "Порог резерва" }
     var storageKVHours: String { "Часы работы" }
@@ -361,7 +493,7 @@ extension StringsRU: StorageStrings {
     var storageToolsNeedsBrew: String { "Для данных SMART нужны Homebrew и smartmontools." }
     var storageToolsInstall: String { "Установить smartmontools" }
     var storageToolsInstallA11y: String { "Установить smartmontools через Homebrew" }
-    var storageToolsHowToBrew: String { "Как установить Homebrew" }
+    var storageToolsHowToBrew: String { "Инструкция Homebrew" }
     var storageToolsHowToBrewA11y: String { "Открыть brew.sh в браузере" }
     func storageInstallFailedCode(_ c: Int32) -> String { "Не удалось установить smartmontools: brew завершился с кодом \(c)." }
     var storageInstallTimedOut: String { "Не удалось установить smartmontools: brew не завершился за 5 мин." }
