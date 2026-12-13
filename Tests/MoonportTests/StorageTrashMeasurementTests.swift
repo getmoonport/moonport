@@ -3,7 +3,7 @@ import Testing
 @testable import Moonport
 
 struct StorageTrashMeasurementTests {
-    private let home = "/Users/storage-trash-fixture"
+    private let home = "/Users/fixture"
     private var trash: String { home + "/.Trash" }
     private let countedAt = Date(timeIntervalSince1970: 1_800_000_000)
 
