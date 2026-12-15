@@ -5,6 +5,7 @@
 // (RESIZE-MOTION); `live-list-identity` still holds (non-lazy).
 
 import SwiftUI
+import AppKit
 
 struct HomeNowCard: View {
     let model: AppModel
@@ -12,22 +13,40 @@ struct HomeNowCard: View {
     let tier: WidthTier
     /// `false` only in the offscreen visual harness (see `homeEntrance`).
     var animatesEntrance = true
+    var socFocus: FocusState<SocHomeReturn.Origin?>.Binding? = nil
+    var socAccessibilityFocus: AccessibilityFocusState<SocHomeReturn.Origin?>.Binding? = nil
+    var socActive = true
+    @State private var lastSoc: HomeNowCell?
 
     var body: some View {
-        let input = HomeInput.make(model)
+        let input = HomeInput.make(model, includeSoc: socActive)
         let hasBattery = input.hasBattery
         let short = hasBattery && tier.isMid
         let narrow = tier.isNarrow
         let columns = hasBattery ? (narrow ? 2 : 4) : 3
         let tasks = HomeModel.tasks(input.assessment, report: input.report, disk: input.disk, battery: model.battery)
-        let cells = HomeModel.nowCells(input, tasks: tasks, memPressure: model.memPressure, socTempC: model.socTempC, thermal: model.thermal,
-                                       gpuUtil: model.gpuUtil, cpu: model.cpu,
-                                       cpuHigh: model.cpu.map { CPULoad.isHigh($0, since: model.cpuHighSince, now: input.now) } ?? false,
+        let cells = HomeModel.nowCells(input, tasks: tasks, memPressure: model.memPressure, socTempC: input.socTempC, thermal: input.thermal,
+                                       gpuUtil: socActive ? model.gpuUtil : nil, cpu: input.cpu,
+                                       cpuHigh: input.socWarningMinutes != nil,
                                        short: short, narrow: narrow)
         DS3Card(title: L.commonNow, caption: L.homeEverySeconds(model.settings.fastIntervalSeconds)) {
             EqualColumnsLayout(columns: columns, spacing: 8) {
                 ForEach(cells) { cell in
-                    HomeNowCellView(cell: cell) { router.navigate(to: cell.destination) }
+                    if cell.kind == .cpu {
+                        if socActive {
+                            HomeNowCellView(cell: cell, compactSoc: short) {
+                                router.openSocFromHome(.now, keyboard: NSApp.currentEvent?.type == .keyDown)
+                            }
+                            .homeSocFocus(.now, focus: socFocus, accessibility: socAccessibilityFocus)
+                            .onChange(of: cell, initial: true) { _, cell in lastSoc = cell }
+                        } else {
+                            HomeNowCellBody(cell: lastSoc ?? cell, compactSoc: short, socActive: false)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    } else {
+                        HomeNowCellView(cell: cell) { router.navigate(to: cell.destination) }
+                    }
                 }
             }
         }
@@ -37,21 +56,49 @@ struct HomeNowCard: View {
 
 struct HomeNowCellView: View {
     let cell: HomeNowCell
+    var compactSoc = false
     let onOpen: () -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: onOpen) {
-            VStack(alignment: .leading, spacing: 10) {
-                labelRow
-                if cell.figures.isEmpty {
-                    valueRow
-                    visual.frame(height: 40)
+            HomeNowCellBody(cell: cell, compactSoc: compactSoc).equatable()
+                .contentShape(Rectangle())
+        }
+        .homeEntryPress(soc: cell.kind == .cpu)
+        .accessibilityLabel(cell.accessibilityText)
+        .accessibilityIdentifier("home-now-\(cell.kind.rawValue)")
+    }
+}
+
+private struct HomeNowCellBody: View, Equatable {
+    let cell: HomeNowCell
+    let compactSoc: Bool
+    var socActive = true
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.socReducedMotion) private var fixtureMotion
+    @Environment(\.socFrozen) private var frozen
+    @State private var effectsVisible = true
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.cell == rhs.cell && lhs.compactSoc == rhs.compactSoc && lhs.socActive == rhs.socActive
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            labelRow
+            if cell.figures.isEmpty {
+                valueRow
+                visual.frame(height: 40)
+            } else {
+                if socActive {
+                    figures.frame(maxHeight: .infinity)
+                        .onScrollVisibilityChange(threshold: 0.001) { effectsVisible = $0 }
                 } else {
-                    figures
-                    Spacer(minLength: 0)
+                    figures.frame(maxHeight: .infinity)
                 }
+            }
+            if !cell.foot.isEmpty {
                 Text(cell.foot)
                     .font(.system(size: 12.5))
                     .foregroundStyle(DS3.muted)
@@ -60,40 +107,55 @@ struct HomeNowCellView: View {
                     .truncationMode(.tail)
                     .help(cell.foot)
             }
-            .padding(.vertical, 16)
-            .padding(.horizontal, 18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .modifier(HomeNowTint(tone: cell.tone, kind: cell.kind))
         }
-        .buttonStyle(DS3TileButtonStyle())
-        .accessibilityLabel(cell.accessibilityText)
-        .accessibilityIdentifier("home-now-\(cell.kind.rawValue)")
+        .padding(.vertical, 16)
+        .padding(.horizontal, 18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(HomeNowTint(tone: cell.tone, kind: cell.kind, high: cell.warningMinutes != nil))
     }
 
     /// GPU-UTILIZATION: the SoC cell's two figures. Kicker over value over a 5 pt bar (SOC-DETAILS 4.2, design 7.13),
-    /// two equal columns; the Spacer after it pins the foot to the neighbours' foot line (the Now card's
+    /// two equal columns centered in the space below the title (the Now card's
     /// EqualColumnsLayout proposes the row height to every cell). The bar is a `BarFillLayer`, one Core Animation commit
     /// per tick (`gpu-per-frame`).
     private var figures: some View {
-        EqualColumnsLayout(columns: 2, spacing: 8) {
-            ForEach(Array(cell.figures.enumerated()), id: \.offset) { _, f in
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(f.kicker)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(DS3.muted)
-                        .lineLimit(1)
+        EqualColumnsLayout(columns: 2, spacing: compactSoc ? 15 : 25) {
+            ForEach(Array(cell.figures.enumerated()), id: \.offset) { index, f in
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 3) {
+                        Text(f.kicker)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(DS3.muted)
+                        if index == 0, let minutes = cell.warningMinutes {
+                            HStack(spacing: 1) {
+                                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 15))
+                                Text(L.socMinuteCue(minutes)).font(.system(size: 12.5, weight: .semibold)).monospacedDigit()
+                            }
+                        }
+                    }
+                    .foregroundStyle(DS3.amberInk)
+                    .lineLimit(1)
                     Text(f.value)
-                        .font(.system(size: 34, weight: .heavy))   // 760 in the mockup: heavy is the nearest named weight
-                        .tracking(-1.02)
+                        .font(.system(size: compactSoc ? 24 : 26, weight: .heavy))
+                        .tracking(-0.78)
                         .monospacedDigit()
                         .foregroundStyle(f.dimmed ? DS3.muted : DS3.ink)
                         .lineLimit(1)
+                        .padding(.bottom, 2)
                     Capsule().fill(DS3.track)
                         .frame(height: 5)
                         .overlay {
-                            BarFillLayer(spans: [BarSpan(key: "fill", fraction: CGFloat(f.fraction), color: homeSeriesColor(f.bar))],
-                                         layout: .single(minWidth: 0, cornerRadius: nil), animated: !reduceMotion)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            if socActive {
+                                BarFillLayer(spans: [BarSpan(key: "fill", fraction: CGFloat(f.fraction), color: homeSeriesColor(f.bar))],
+                                             layout: .single(minWidth: 0, cornerRadius: nil),
+                                             animated: effectsVisible && !reduceMotion && !fixtureMotion && !frozen,
+                                             storageStyle: true)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                GeometryReader { geometry in
+                                    Capsule().fill(homeSeriesColor(f.bar)).frame(width: geometry.size.width * CGFloat(f.fraction))
+                                }
+                            }
                         }
                         .opacity(f.dimmed ? 0.5 : 1)
                         .accessibilityHidden(true)
@@ -101,6 +163,7 @@ struct HomeNowCellView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+        .overlay { Rectangle().fill(DS3.line).frame(width: 1).padding(.vertical, 2).accessibilityHidden(true) }
     }
 
     private var labelColor: Color {
@@ -122,6 +185,8 @@ struct HomeNowCellView: View {
             Spacer(minLength: 4)
             if let text = cell.chipText, let tone = cell.chipTone, cell.kind == .cpu, let gauge = cell.chipGauge {
                 socChip(text, tone: tone, gauge: gauge)
+            } else if cell.kind == .cpu {
+                Text("—").foregroundStyle(DS3.muted).help(L.socTemperatureUnavailable)
             } else if let text = cell.chipText, let tone = cell.chipTone {
                 Text(text)
                     .font(.system(size: 12, weight: .semibold))
@@ -134,6 +199,7 @@ struct HomeNowCellView: View {
                     .help(text)
             }
         }
+        .frame(minHeight: cell.kind == .cpu ? 24 : nil)
     }
 
     /// SOC-DETAILS 4.2 (design 7.13): height 24, padding 0 x 10, gauge + value 13 / 700. Calm is a field well with a
@@ -142,7 +208,7 @@ struct HomeNowCellView: View {
     private func socChip(_ text: String, tone: HomeTone, gauge: HomeChipGauge) -> some View {
         let attention = tone == .amber || tone == .hot
         HStack(spacing: 8) {
-            SocTemperatureGauge(zone: gauge.zone, markerX: gauge.markerX, width: 34)
+            SocTemperatureGauge(zone: gauge.zone, markerX: gauge.markerX, width: 30)
             Text(text)
                 .font(.system(size: 13, weight: .bold))
                 .monospacedDigit()
@@ -213,10 +279,12 @@ struct HomeNowCellView: View {
 private struct HomeNowTint: ViewModifier {
     let tone: HomeTone
     let kind: HomeNowKind
+    let high: Bool
 
     func body(content: Content) -> some View {
         if kind == .cpu {
-            content.ds3TintPanel(DS3.accent, from: 0.16, to: 0.06, ring: 0.40, cornerRadius: 20, top: DS3.rimMid)
+            content.ds3TintPanel(high ? DS3.amber : DS3.s1, from: high ? 0.15 : 0.16, to: high ? 0.05 : 0.06,
+                                 ring: high ? 0.38 : 0.36, cornerRadius: 20, top: DS3.rimMid)
         } else {
             toneBody(content)
         }

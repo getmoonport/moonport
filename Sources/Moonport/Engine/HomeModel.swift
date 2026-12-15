@@ -68,6 +68,7 @@ struct HomeSocRow: Equatable {
     enum Kind: Equatable {
         case thermal(step: Int, text: String, help: String)   // text: the word at 1150, the full text at 900
         case highLoad(text: String, help: String)
+        case status(text: String, help: String)
         case empty                                            // height reserved, nothing drawn
     }
     let kind: Kind
@@ -79,7 +80,8 @@ struct HomeSocRow: Equatable {
     /// VoiceOver text: what the row draws, in reading order.
     var accessibilityText: String {
         switch kind {
-        case .thermal(_, let text, _), .highLoad(let text, _): return [text, rightText].compactMap { $0 }.joined(separator: " ")
+        case .thermal(_, let text, _), .status(let text, _): return [text, rightText].compactMap { $0 }.joined(separator: " ")
+        case .highLoad(_, let help): return help
         case .empty: return ""
         }
     }
@@ -136,6 +138,9 @@ struct HomeInput {
     var thermal: ThermalLevel? = nil
     var cpu: CPUUsage? = nil
     var cpuHighSince: Date? = nil
+    var socPhase: BlockPhase? = nil
+    var socWarningMinutes: Int? = nil
+    var socChipName: String? = nil
 }
 
 /// The history-derived figures of the History tile: entry count and the two quarter-window monthly slopes.
@@ -444,23 +449,52 @@ enum HomeModel {
         if case .failed(_, let lastGood) = scan { failedAt = lastGood }
 
         return pages.map { page in
+            let isSoc = page == .cpu
+            let tileSkeleton = skeleton && !isSoc
             let first = tasks.first { $0.section == page }
             let (okTone, okTag, normalSub, rawKVs) = tileParts(page, input, tasks: tasks)
-            let kvs = skeleton ? rawKVs.map { HomeKV(label: $0.label, value: dash, tone: .neutral) } : rawKVs
+            let kvs = tileSkeleton ? rawKVs.map { HomeKV(label: $0.label, value: dash, tone: .neutral) } : rawKVs
             return HomeTile(page: page, name: page.title, symbol: page.symbol,
-                            sub: failedAt.map { L.homeTileLastCheck(hhmm($0)) } ?? normalSub,
-                            subIsFailure: failedAt != nil,
-                            tagTone: skeleton ? .neutral : (first?.tone ?? okTone),
-                            tagText: skeleton ? "" : (first?.tileTag ?? okTag),
-                            skeleton: skeleton, kvs: kvs,
-                            destination: first?.destination ?? Destination(page, focus: page.defaultFocus),
-                            hotRing: first?.tone == .hot && !skeleton,
-                            socRow: page == .cpu ? socRow(for: input, narrow: narrow) : nil)
+                            sub: isSoc ? normalSub : failedAt.map { L.homeTileLastCheck(hhmm($0)) } ?? normalSub,
+                            subIsFailure: !isSoc && failedAt != nil,
+                            tagTone: tileSkeleton ? .neutral : (first?.tone ?? okTone),
+                            tagText: tileSkeleton ? "" : (first?.tileTag ?? okTag),
+                            skeleton: tileSkeleton, kvs: kvs,
+                            destination: isSoc ? Destination(.cpu, focus: .cpu) : first?.destination ?? Destination(page, focus: page.defaultFocus),
+                            hotRing: !isSoc && first?.tone == .hot && !skeleton,
+                            socRow: isSoc ? socRow(for: input, narrow: narrow) : nil)
         }
     }
 
     /// The SoC tile's row for the model values of `input`.
     @MainActor static func socRow(for i: HomeInput, narrow: Bool) -> HomeSocRow {
+        if let phase = i.socPhase {
+            func status(_ text: String, tone: CPUNoteTone, help: String? = nil) -> HomeSocRow {
+                HomeSocRow(kind: .status(text: text, help: help ?? text), rightText: nil,
+                           rowTone: tone, textTone: tone, rightTone: tone)
+            }
+            switch phase {
+            case .loading: return status(L.commonCollectingData, tone: .neutral)
+            case .failed(let failure, _):
+                let reason = failure == .timedOut ? L.cpuFailTimedOut : L.cpuFailNoReading
+                return status(L.cpuTagReadError, tone: .hot, help: reason + " " + L.readRetriesAutomatically)
+            case .ok: break
+            }
+            if let minutes = i.socWarningMinutes {
+                return HomeSocRow(kind: .highLoad(text: L.cpuTagHigh, help: L.socWarningNote(minutes)),
+                                  rightText: nil, rowTone: .amber, textTone: .amber, rightTone: .amber)
+            }
+            if let t = i.socTempC, CPULoad.socLevel(t, thermal: i.thermal) == .warm {
+                return status(L.socWarmChip, tone: .amber, help: L.socTemperatureHelp)
+            }
+            guard let thermal = SocReadout.make(socTempC: nil, thermal: i.thermal, powerW: nil,
+                                                narrow: false, tagVisible: false).thermal else {
+                return status(L.socThermalUnknown, tone: .neutral)
+            }
+            let words = [L.socThermalNormal, L.socThermalElevated, L.socThermalHigh, L.socThermalCritical]
+            return HomeSocRow(kind: .thermal(step: thermal.step, text: words[thermal.step], help: thermal.help),
+                              rightText: nil, rowTone: thermal.tone, textTone: thermal.tone, rightTone: thermal.tone)
+        }
         let high = i.cpu.map { CPULoad.isHigh($0, since: i.cpuHighSince, now: i.now) } ?? false
         return socRow(thermal: i.thermal, socTempC: i.socTempC, cpuHigh: high,
                       highMinutes: CPULoad.highMinutes(since: i.cpuHighSince, now: i.now),
@@ -499,10 +533,11 @@ enum HomeModel {
         }
         switch page {
         case .cpu:
-            let chip = i.system?.chip ?? ""
-            let sub = chip.isEmpty ? L.homeCoresOnly(i.ncpu) : L.homeCPUSub(chip, i.ncpu)
+            let chip = i.socPhase == nil ? i.system?.chip ?? "" : i.socChipName ?? ""
+            let sub = i.socPhase == nil ? (chip.isEmpty ? L.homeCoresOnly(i.ncpu) : L.homeCPUSub(chip, i.ncpu))
+                : chip.isEmpty ? L.socUnavailable : chip
             return (.green, L.homeTagNormal, sub,
-                    [kv(L.homeKVLoad15, i.load.flatMap { $0.count > 2 ? fmtFixed($0[2], decimals: 2) : nil }),
+                    [kv(L.socCoresTitle, i.ncpu > 0 ? fmtFixed(Double(i.ncpu), decimals: 0) : nil),
                      kv(L.homeKVProcesses, i.processCount.map { "\($0)" })])
         case .memory:
             return (.green, L.homeTagNormal, fmtBytes(i.system?.memBytes ?? i.mem?.total),
@@ -622,12 +657,19 @@ struct HomeNowCell: Identifiable, Equatable {
     let destination: Destination
     /// SoC cell only, nil when the temperature is unavailable (no chip then).
     var chipGauge: HomeChipGauge? = nil
+    var warningMinutes: Int? = nil
 }
 
 extension HomeNowCell {
     /// HOME-AX-FIGURES: the cell's VoiceOver label — every string the cell draws: label, value + unit (not while
     /// loading: the "—" placeholder), chip, legend items, the battery threshold in words, foot. Used by `HomeNowCellView`; covered by HomeModelTests.
-    var accessibilityText: String {
+    @MainActor var accessibilityText: String {
+        if kind == .cpu {
+            var values = figures.map(\.spoken)
+            if let warningMinutes { values.insert(L.socWarningNote(warningMinutes), at: min(1, values.count)) }
+            values.append("\(L.socChipTemperature) \(chipText ?? L.socUnavailable)")
+            return ([label] + values).joined(separator: ", ")
+        }
         var parts = [label]
         if !loading {
             if figures.isEmpty { parts.append("\(big) \(of)".trimmingCharacters(in: .whitespaces)) }
@@ -661,7 +703,7 @@ extension HomeModel {
 
         // CPU
         let cpuDest = Destination(.cpu, focus: .cpu)
-        if let cpu {
+        do {
             var chipTone: HomeTone? = nil, chipText: String? = nil, chipGauge: HomeChipGauge? = nil
             if let t = socTempC {
                 chipText = "\(t) °C"
@@ -673,23 +715,19 @@ extension HomeModel {
                 let zone = chipTone == .hot ? 2 : (chipTone == .amber ? 1 : 0)
                 chipGauge = HomeChipGauge(zone: zone, markerX: SocReadout.markerX(celsius: t))
             }
-            let foot: String
-            if let l = input.load, let l0 = l.first { foot = L.homeLoadCores(fmtFixed(l0, decimals: 2), input.ncpu) }
-            else { foot = L.homeCoresOnly(input.ncpu) }
-            let cpuPct = L.homePercent(fmtFixed(cpu.user + cpu.sys, decimals: 0))
-            let cpuFigure = HomeNowFigure(kicker: L.commonCPU, value: cpuPct, spoken: "\(L.commonCPU) \(cpuPct)", dimmed: false,
-                                         fraction: min(1, max(0, CPULoad.usage(cpu) / 100)), bar: cpuHigh ? .amber : .s1)
+            let cpuValue = cpu.map(CPULoad.usage)
+            let cpuPct = cpuValue.map { "\(fmtFixed($0, decimals: 0))%" }
+            let cpuFigure = HomeNowFigure(kicker: L.socCPU, value: cpuPct ?? dash,
+                                         spoken: "\(L.socCPU) \(cpuPct ?? L.socUnavailable)", dimmed: cpu == nil,
+                                         fraction: min(1, max(0, (cpuValue ?? 0) / 100)), bar: cpuHigh ? .amber : .s1)
             let gpuFigure: HomeNowFigure = gpuUtil.map {
-                HomeNowFigure(kicker: L.commonGPU, value: L.homePercent("\($0)"), spoken: "\(L.commonGPU) \(L.homePercent("\($0)"))", dimmed: false,
+                HomeNowFigure(kicker: L.socGPU, value: "\($0)%", spoken: "\(L.socGPU) \($0)%", dimmed: false,
                               fraction: min(1, max(0, Double($0) / 100)), bar: .s6)
-            } ?? HomeNowFigure(kicker: L.commonGPU, value: "—", spoken: "\(L.commonGPU): \(L.gpuNotAvailable)", dimmed: true, bar: .s6)
+            } ?? HomeNowFigure(kicker: L.socGPU, value: dash, spoken: "\(L.socGPU) \(L.socUnavailable)", dimmed: true, bar: .s6)
             cells.append(HomeNowCell(kind: .cpu, label: L.commonSoC, tone: .neutral, chipTone: chipTone, chipText: chipText,
-                                     big: "", of: "", figures: [cpuFigure, gpuFigure], loading: false,
-                                     segments: [], batteryBar: nil, legend: [], foot: foot, destination: cpuDest, chipGauge: chipGauge))
-        } else {
-            cells.append(loadingCell(.cpu, L.commonSoC, cpuDest, figures: [
-                HomeNowFigure(kicker: L.commonCPU, value: "—", spoken: "", dimmed: true),
-                HomeNowFigure(kicker: L.commonGPU, value: "—", spoken: "", dimmed: true, bar: .s6)]))
+                                     big: cpu == nil ? dash : "", of: "", figures: [cpuFigure, gpuFigure], loading: cpu == nil,
+                                     segments: [], batteryBar: nil, legend: [], foot: "", destination: cpuDest,
+                                     chipGauge: chipGauge, warningMinutes: input.socWarningMinutes))
         }
 
         // Memory

@@ -4,6 +4,7 @@
 // window: the chart hover and the core bars exist only while the SoC page is shown.
 import AppKit
 import Foundation
+import Observation
 import SwiftUI
 import Testing
 @testable import Moonport
@@ -13,6 +14,7 @@ private final class FakeSocReaders: @unchecked Sendable {
     private let lock = NSLock()
     private var _calls: [String: Int] = [:]
     private var tickValue: UInt64 = 0
+    var tickSequence: [[CoreTicks]?] = []
     var ticksResult = true
     var clients: [GPUClientSample]? = []
     var power: Double? = 6.8
@@ -35,7 +37,11 @@ private final class FakeSocReaders: @unchecked Sendable {
             ticks: {
                 self.hit("ticks")
                 guard self.ticksResult else { return nil }
-                self.lock.lock(); self.tickValue += 50; let v = self.tickValue; self.lock.unlock()
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                if !self.tickSequence.isEmpty { return self.tickSequence.removeFirst() }
+                self.tickValue += 50
+                let v = self.tickValue
                 return Array(repeating: CoreTicks(user: v, system: 0, idle: v, nice: 0), count: 4)   // 50 % busy per window
             },
             frequency: { self.hit("frequency"); return self.frequency },
@@ -54,13 +60,14 @@ private final class FakeSocReaders: @unchecked Sendable {
 /// A window hosting one view, as `HiddenContentTests` does: the view tree is walked.
 @MainActor
 private final class SocHost {
-    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1150, height: 700), styleMask: .borderless,
-                          backing: .buffered, defer: false)
-    init<V: View>(_ view: V) {
+    let window: NSWindow
+    init<V: View>(_ view: V, height: CGFloat = 700) {
         _ = NSApplication.shared
+        let bounds = NSRect(x: 0, y: 0, width: 1150, height: height)
+        window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        let hosting = NSHostingView(rootView: view.frame(width: 1150, height: 700))
-        hosting.frame = NSRect(x: 0, y: 0, width: 1150, height: 700)
+        let hosting = NSHostingView(rootView: view.frame(width: 1150, height: height))
+        hosting.frame = bounds
         window.contentView = hosting
         settle()
     }
@@ -76,7 +83,58 @@ private final class SocHost {
     /// Every `BarFillLayer` view in the window. The core bars carry `soc-core-bar`, but SwiftUI identifiers are not
     /// reachable through the accessibility tree of a test window (no AX client), so the bars are counted by type.
     var barViews: Int { window.contentView.map { count($0) { $0 is BarFillLayerView } } ?? 0 }
+
+    private func scrollView(in view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView { return scroll }
+        for child in view.subviews {
+            if let scroll = scrollView(in: child) { return scroll }
+        }
+        return nil
+    }
+
+    func scroll(to y: CGFloat) throws {
+        let scroll = try #require(window.contentView.flatMap { scrollView(in: $0) })
+        var bounds = scroll.contentView.bounds
+        bounds.origin.y = y
+        scroll.contentView.scroll(to: scroll.contentView.constrainBoundsRect(bounds).origin)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        settle()
+    }
+
+    var scrollY: CGFloat? { window.contentView.flatMap { scrollView(in: $0)?.contentView.bounds.minY } }
+
+    var barFillWidths: [CGFloat] {
+        func widths(in view: NSView) -> [CGFloat] {
+            let fills = view is BarFillLayerView ? view.layer?.sublayers?.map(\.bounds.width) ?? [] : []
+            return fills + view.subviews.flatMap { widths(in: $0) }
+        }
+        return window.contentView.map { widths(in: $0).sorted() } ?? []
+    }
+
     func close() { window.contentView = nil; window.close(); RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1)) }
+}
+
+@MainActor @Observable
+private final class SocViewportProbe {
+    enum Target { case usage, cores, end }
+    var target: Target = .usage
+    var value = 10
+    var viewportHeight: CGFloat = 420
+    @ObservationIgnored var reads = 0
+    @ObservationIgnored var presented: Int?
+    @ObservationIgnored var contentHeight: CGFloat?
+
+    func read() -> Int {
+        reads += 1
+        return value
+    }
+}
+
+private struct SocViewportFrame<Content: View>: View {
+    let probe: SocViewportProbe
+    @ViewBuilder let content: () -> Content
+
+    var body: some View { content().frame(height: probe.viewportHeight) }
 }
 
 extension SerialTests {
@@ -116,6 +174,95 @@ extension SerialTests {
             #expect(fake.count("topology") == 1 && fake.count("gpuCoreCount") == 1)
             #expect(fake.count("ticks") == 4 && fake.count("frequency") == 4 && fake.count("gpuClients") == 4 && fake.count("power") == 4
                     && fake.count("sensors") == 4)
+        }
+
+        @Test func groupMeansPublishEvenWhenRoundedCellsAreUnchanged() async {
+            let clock = VirtualClock(), fake = FakeSocReaders()
+            func ticks(e: UInt64, p: UInt64, total: UInt64) -> [CoreTicks] {
+                [e, e, p, p].map { CoreTicks(user: $0, system: 0, idle: total - $0, nice: 0) }
+            }
+            fake.tickSequence = [ticks(e: 0, p: 0, total: 0), ticks(e: 499, p: 501, total: 1000),
+                                 ticks(e: 1000, p: 1000, total: 2000), nil]
+            let sampler = make(fake, clock: clock)
+            let runner = Runner()
+            var means: [[[Int]: Double]] = []
+            var rounded: [[[Int?]]?] = []
+            clock.onSleep = { n in
+                means.append(sampler.groupMeans)
+                rounded.append(sampler.cores?.map(\.loads))
+                if n == 4 { runner.task?.cancel() }
+            }
+            runner.task = Task { await sampler.run() }
+            await runner.task?.value
+            #expect(means.count == 4 && means.first?.isEmpty == true && means.last?.isEmpty == true)
+            #expect(rounded.dropFirst().first == rounded.dropFirst(2).first)
+            #expect(abs((means[1][[2, 3]] ?? 0) - 50.1) < 1e-10)
+            #expect(abs((means[2][[2, 3]] ?? 0) - 49.9) < 1e-10)
+            #expect(abs((means[1][[0, 1]] ?? 0) - 49.9) < 1e-10)
+            #expect(sampler.groupMeans.isEmpty)
+        }
+
+        @Test(.enabled(if: ProcessInfo.processInfo.environment["MACDASH_LIVE"] == "1"))
+        func liveCanarySocReadings() async throws {
+            let groups = CoreTopology.read()
+            let active = ProcessInfo.processInfo.activeProcessorCount
+            let start = try CoreLoadReader.readTicksResult().get()
+            let collector = LiveCollector()
+            let first = collector.collectFast(readsDisk: false)
+            let gpuFirst = GPUStats.readDeviceUtilization()
+            try await Task.sleep(for: .seconds(1))
+            let end = try CoreLoadReader.readTicksResult().get()
+            let second = collector.collectFast(readsDisk: false)
+            let gpuSecond = GPUStats.readDeviceUtilization()
+            let loads = CoreLoadReader.preciseUsage(prev: start, cur: end)
+            print("SoC topology active=\(active) groups=\(groups.map(\.coreIndices)) ticksBefore=\(start) ticksAfter=\(end)")
+            #expect(groups.flatMap(\.coreIndices).sorted() == Array(0..<active))
+            #expect(groups.allSatisfy { $0.count == $0.coreIndices.count })
+            #expect(start.count == active && end.count == active)
+            let cpu = [(first.t, first.cpu), (second.t, second.cpu)].compactMap { at, value in value.map { (at, CPULoad.usage($0)) } }
+            let gpu = [(first.t, gpuFirst), (second.t, gpuSecond)]
+            let history = SocHistoryTimeline.points(cpu: cpu, gpu: gpu, now: second.t, interval: 2)
+            print("SoC fast history \(history.map(\.sample))")
+            #expect(first.t < second.t && history.map(\.sample.t) == [first.t, second.t])
+            #expect(first.cpu == nil && second.cpu != nil)
+            for point in history {
+                if let cpu = point.sample.cpu { #expect((0...100.000001).contains(cpu)) }
+                if let gpu = point.sample.gpu { #expect((0...100).contains(gpu)) }
+            }
+            for index in start.indices {
+                let p = start[index], q = end[index]
+                let increments = zip([p.user, p.system, p.nice, p.idle], [q.user, q.system, q.nice, q.idle]).map {
+                    Double(UInt32(truncatingIfNeeded: $1) &- UInt32(truncatingIfNeeded: $0))
+                }
+                let total = increments.reduce(0, +)
+                if total > 0 {
+                    let percentage = try #require(loads[index])
+                    print("SoC core \(index) busy=\(percentage)")
+                    #expect((0...100).contains(percentage))
+                    #expect(abs(percentage - 100 * increments.prefix(3).reduce(0, +) / total) < 1e-10)
+                } else {
+                    #expect(loads[index] == nil)
+                }
+            }
+            for group in groups {
+                let members = group.coreIndices.map { loads.indices.contains($0) ? loads[$0] : nil }
+                let usable = members.compactMap { $0 }
+                let mean = SocGroupSummary.mean(members)
+                print("SoC group \(group.coreIndices) mean=\(String(describing: mean))")
+                if usable.count == members.count, let low = usable.min(), let high = usable.max() {
+                    let value = try #require(mean)
+                    #expect(abs(value - usable.reduce(0, +) / Double(usable.count)) < 1e-10)
+                    #expect((low - 1e-10...high + 1e-10).contains(value))
+                } else {
+                    #expect(mean == nil)
+                }
+            }
+            #expect(SocGroupSummary.mean([50, nil]) == nil)
+            let procs = await collector.sampleProcesses(limit: LiveCollector.topProcessCount)
+            print("SoC slow report sampled=\(procs.processCount) cpuRows=\(procs.topCPU.count) memoryRows=\(procs.topMem.count)")
+            #expect(procs.processCount > 0)
+            #expect(procs.topCPU.count == min(8, procs.processCount))
+            #expect(procs.topMem.count == min(8, procs.processCount))
         }
 
         @Test func intervalSettingIsReadEveryTime() async {
@@ -340,7 +487,6 @@ extension SerialTests {
                 fake.power = 6.83                                                     // 6.8 W either way
                 fake.frequency = [.performance: FrequencyReading(mhz: 3951, activeShare: 0.99),   // 3.95 GHz either way
                                   .efficiency: FrequencyReading(mhz: 1270, activeShare: 0.03)]
-                fake.clientStep = 100_000_100                                         // 5.0 % either way
             }
             #expect(changed.isEmpty, "nothing observed may be written, got \(changed.sorted())")
         }
@@ -352,6 +498,45 @@ extension SerialTests {
                                   .efficiency: FrequencyReading(mhz: 1270, activeShare: 0.03)]
             }
             #expect(changed == ["powerW", "freq:Performance", "cores"], "got \(changed.sorted())")
+        }
+
+        @Test func rawGPUShareChangesWriteOnlyTheAffectedRow() async {
+            let changed = await changesDuringOneReading { $0.clientStep = 100_000_100 }
+            #expect(changed == ["rowSlot", "gpuRows"], "a changed marker keeps the displayed 5.0% and the row shape")
+        }
+
+        @Test(arguments: [0.0, 1.0])
+        func gpuShareCrossesBoundaryWithinTheDisplayedTenth(low: Double) async throws {
+            let high = low + 0.01
+            let clock = VirtualClock(), fake = FakeSocReaders()
+            fake.clients = [GPUClientSample(pid: 5, name16: "Reader", gpuTimeNs: 0)]
+            fake.clientStep = UInt64((low * 20_000_000).rounded())
+            let s = make(fake, clock: clock)
+            let runner = Runner()
+            var before: GPUProcessRow?
+            var after: GPUProcessRow?
+            var slotShare: Double?
+            clock.onSleep = { n in
+                if n == 3 {
+                    if case .rows(let rows) = s.gpuRows { before = rows.first }
+                    fake.clientStep = UInt64((high * 20_000_000).rounded())
+                } else if n == 4 {
+                    if case .rows(let rows) = s.gpuRows { after = rows.first }
+                    slotShare = s.gpuRowSlots[5]?.row.sharePct
+                    runner.task?.cancel()
+                }
+            }
+            runner.task = Task { await s.run() }
+            await runner.task?.value
+            let first = try #require(before)
+            let next = try #require(after)
+            let firstShare = try #require(first.sharePct)
+            let nextShare = try #require(next.sharePct)
+            #expect(abs(firstShare - low) < 1e-9 && abs(nextShare - high) < 1e-9)
+            #expect(slotShare == nextShare && SocDisplay.sameOnScreen(first, next))
+            #expect(SocUsageScale.clients(shares: [firstShare]) == 1)
+            #expect(SocUsageScale.clients(shares: [nextShare]) == (low == 0 ? 1 : 10))
+            if low == 0 { #expect(SocUsageScale.clientMarker(share: nextShare, scale: 1) == nil) }
         }
 
         @Test func failedReadsPublishUnavailableNotTheLastValue() async {
@@ -423,48 +608,462 @@ extension SerialTests {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent("md-soc-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: dir) }
-            let m = AppModel(dataDirectory: dir)
-            m.applyVisualFixture()
+            let model = AppModel(dataDirectory: dir)
+            model.applyVisualFixture()
             let width = LiveWindowWidth(1150)
-            let tier = WidthTier.initial(width: 1150)
-            let r = NavigationRouter()
-            let h = SocHost(MacContentView(model: m, router: r, width: width, tier: tier, breakpoints: PageBreakpoints(width: 1150)))
-            let homeBars = h.barViews
-            #expect(h.hoverViews == 0, "Home: no chart hover view")
-            r.navigate(to: Destination(.cpu))
-            h.settle()
-            #expect(h.hoverViews >= 1, "SoC page: the chart's hover view is mounted")
-            // The fixture has 4P + 4E: eight core bars on top of the heroes, split and GPU rows.
-            #expect(h.barViews >= 8, "SoC page: the core bars are mounted (\(h.barViews) bar views)")
-            // Same page with neither cores nor sensors (the second model leaves sensors at .notYet): the difference is the cores
-            // card's and the Sensors card's bars (fails if they are not mounted).
-            let socBars = h.barViews
-            let m2 = AppModel(dataDirectory: dir)
-            m2.applyVisualFixture()
-            let f = m2.socLive
-            m2.socLive.applyFixture(SocLiveFixture(cores: nil, gpuRows: f.gpuRows, powerW: f.powerW, gpuCoreCount: f.gpuCoreCount))
-            let r2 = NavigationRouter()
-            let h2 = SocHost(MacContentView(model: m2, router: r2, width: width, tier: tier, breakpoints: PageBreakpoints(width: 1150)))
-            r2.navigate(to: Destination(.cpu))
-            h2.settle()
-            #expect(socBars - h2.barViews >= 15, "SoC page: 8 core bars and 7 sensor bars more than without the cores card and sensors (\(socBars) vs \(h2.barViews))")
-            h2.close()
-            // Cores kept, sensors left at .notYet: the difference is the seven sensor bars alone.
-            let m3 = AppModel(dataDirectory: dir)
-            m3.applyVisualFixture()
-            let f3 = m3.socLive
-            m3.socLive.applyFixture(SocLiveFixture(cores: f3.cores, gpuRows: f3.gpuRows, powerW: f3.powerW, gpuCoreCount: f3.gpuCoreCount))
-            let r3 = NavigationRouter()
-            let h3 = SocHost(MacContentView(model: m3, router: r3, width: width, tier: tier, breakpoints: PageBreakpoints(width: 1150)))
-            r3.navigate(to: Destination(.cpu))
-            h3.settle()
-            #expect(socBars - h3.barViews == 7, "SoC page: the 7 sensor bars are mounted (\(socBars) vs \(h3.barViews) without the sensors)")
-            h3.close()
-            r.back()
-            h.settle()
-            #expect(h.hoverViews == 0, "Back at Home: the chart hover view is gone")
-            #expect(h.barViews == homeBars, "Back at Home: no SoC bar is left (\(h.barViews) vs \(homeBars))")
-            h.close()
+            let router = NavigationRouter()
+            let host = SocHost(MacContentView(model: model, router: router, width: width,
+                                            tier: .initial(width: 1150), breakpoints: PageBreakpoints(width: 1150)))
+            defer { host.close() }
+            let homeBars = host.barViews
+            #expect(host.hoverViews == 0)
+            router.isReportShown = true
+            host.settle()
+            #expect(host.barViews == homeBars - 2, "the two SoC tracks stop beneath Report")
+            router.isReportShown = false
+            host.settle()
+            #expect(host.barViews == homeBars)
+            router.navigate(to: Destination(.cpu))
+            host.settle()
+            #expect(host.hoverViews == 1)
+            let collapsedBars = host.barViews
+            #expect(collapsedBars > 0, "the CPU breakdown mounts without individual core tracks")
+            #expect(!model.socLive.isRunning && model.socLive.readCount == 0)
+            router.isReportShown = true
+            host.settle()
+            #expect(host.hoverViews == 0 && host.barViews == 0)
+            #expect(!model.socLive.isRunning && model.socLive.readCount == 0)
+            router.isReportShown = false
+            host.settle()
+            #expect(host.hoverViews == 1 && host.barViews == collapsedBars)
+            router.back()
+            host.settle()
+            #expect(host.hoverViews == 0 && host.barViews == homeBars)
+
+            model.applySocR18Fixture(try #require(SocR18Fixture(state: "per-core")))
+            router.navigate(to: Destination(.cpu))
+            host.settle()
+            #expect(host.hoverViews == 1)
+            router.back()
+            host.settle()
+            #expect(host.hoverViews == 0 && host.barViews == homeBars)
+            #expect(!model.socLive.isRunning && model.socLive.readCount == 0)
+        }
+
+        @Test func offscreenUsageAndCoresRestoreIntrinsicallyWithoutLiveReads() throws {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("md-soc-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let model = AppModel(dataDirectory: dir)
+            model.applySocR18Fixture(try #require(SocR18Fixture(state: "per-core")))
+            let probe = SocViewportProbe()
+            let host = SocHost(ScrollViewReader { proxy in
+                ScrollView {
+                    VStack {
+                        SoCCards(model: model).id(SocViewportProbe.Target.usage)
+                        SocCoresCard(model: model).id(SocViewportProbe.Target.cores)
+                        SocViewportContent(read: probe.read) { value, _ in
+                            Color.clear.frame(height: 20).onChange(of: value, initial: true) { _, value in
+                                probe.presented = value
+                            }
+                        }
+                        Color.clear.frame(height: 950).id(SocViewportProbe.Target.end)
+                    }
+                    .environment(\.socInScrollViewport, true)
+                }
+                .onChange(of: probe.target) { _, target in proxy.scrollTo(target, anchor: .top) }
+                .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, height in
+                    probe.contentHeight = height
+                }
+            })
+            defer { host.close() }
+
+            #expect(host.hoverViews == 1)
+            probe.target = .cores
+            host.settle()
+            #expect(host.hoverViews == 0 && host.barViews >= 8, "visible disclosure mounts its core tracks")
+            #expect(probe.presented == 10 && probe.reads > 0)
+
+            probe.target = .end
+            host.settle()
+            let hiddenReads = probe.reads
+            let height = try #require(probe.contentHeight)
+            #expect(host.hoverViews == 0 && host.barViews == 0)
+            probe.value = 20
+            model.load = [80, 40, 20]
+            model.gpuUtil = nil
+            model.gpuHistory = []
+            model.socLive.applyFixture(SocLiveFixture(cores: nil, gpuRows: .unavailable))
+            host.settle()
+            #expect(probe.reads == hiddenReads && probe.presented == 10)
+            #expect(probe.contentHeight == height && host.hoverViews == 0 && host.barViews == 0)
+
+            probe.target = .cores
+            host.settle()
+            #expect(probe.reads > hiddenReads && probe.presented == 20 && host.barViews == 0)
+            probe.target = .usage
+            host.settle()
+            #expect(host.hoverViews == 1 && host.barViews > 0)
+        }
+
+        @Test func lowerUsageKeepsUpdatingWhileHistoryAccumulatesOffscreen() throws {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("md-soc-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let (defaults, name) = makeIsolatedDefaults()
+            defer { removeIsolatedDefaults(defaults, name) }
+            let settings = AppSettings(defaults: defaults)
+            settings.fastIntervalSeconds = 2
+            let model = AppModel(dataDirectory: dir, settings: settings)
+            let restoration = SocRouteRestoration()
+            model.applySocR18Fixture(try #require(SocR18Fixture(state: "first")), pinLocale: false)
+            let host = SocHost(ScrollView {
+                VStack {
+                    SoCCards(model: model, restoration: restoration)
+                    Color.clear.frame(height: 500)
+                }
+                .environment(\.socInScrollViewport, true)
+            }, height: 175)
+            defer { host.close() }
+            #expect(host.hoverViews == 0 && restoration.usageLayout?.waiting == true)
+
+            model.applySocR18Fixture(try #require(SocR18Fixture(state: "normal")), pinLocale: false)
+            host.settle()
+            #expect(host.hoverViews == 1)
+            let initial = try #require(model.socChartCache.series)
+            let layout = try #require(restoration.usageLayout)
+            try host.scroll(to: SocLoadChart.bodyHeight + 100)
+            #expect(host.hoverViews == 0 && host.barViews > 0)
+            let originalFills = host.barFillWidths
+
+            var expected = initial.hoverSamples
+            for index in 1...3 {
+                let t = initial.windowEnd.addingTimeInterval(Double(2 * index))
+                let cpu = Double(40 + index)
+                let gpu = 50 + index
+                model.fixtureNow = t
+                model.lastSampleAt = t
+                model.cpu = CPUUsage(user: cpu, sys: 0, idle: 100 - cpu)
+                model.load = [Double(index * 10), 4, 2]
+                AppModel.appendTrimmed(&model.cpuHistory, (t, cpu))
+                model.recordGPUSample(gpu, at: t)
+                expected.append(SocChartSample(t: t, cpu: cpu, gpu: Double(gpu)))
+                host.settle()
+                #expect(host.hoverViews == 0 && restoration.usageLayout == layout)
+                #expect(model.socChartCache.series == initial, "publishing fast readings must leave the hidden plot cache untouched")
+            }
+            #expect(host.barFillWidths != originalFills, "visible register fills follow the readings while the plot is hidden")
+            #expect(model.cpuHistory.count == 61 && model.gpuHistory.count == 61)
+            try host.scroll(to: 0)
+            #expect(host.hoverViews == 1)
+            let returned = try #require(model.socChartCache.series)
+            #expect(returned.hoverSamples == Array(expected.suffix(61)))
+            #expect(returned.cpu.count == 1 && returned.gpu.count == 1, "scrolling introduces no gaps")
+        }
+
+        @Test func lowerUsageRecoversGPUAndHoldsItThroughMissingReadings() throws {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("md-soc-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let (defaults, name) = makeIsolatedDefaults()
+            defer { removeIsolatedDefaults(defaults, name) }
+            let settings = AppSettings(defaults: defaults)
+            settings.fastIntervalSeconds = 2
+            let model = AppModel(dataDirectory: dir, settings: settings)
+            model.applySocR18Fixture(try #require(SocR18Fixture(state: "no-gpu")), pinLocale: false)
+            let restoration = SocRouteRestoration()
+            let probe = SocViewportProbe()
+            let host = SocHost(ScrollView {
+                VStack {
+                    SoCCards(model: model, restoration: restoration)
+                    Color.clear.frame(height: 500)
+                }
+                .environment(\.socInScrollViewport, true)
+            }.onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, height in
+                probe.contentHeight = height
+            }, height: 175)
+            defer { host.close() }
+            let initial = try #require(model.socChartCache.series)
+            let layout = try #require(restoration.usageLayout)
+            #expect(!layout.hasGPU && host.hoverViews == 1)
+            try host.scroll(to: SocLoadChart.cpuOnlyHeight + SocLoadChart.stripHeight + 100)
+            #expect(host.hoverViews == 0 && host.barViews > 0 && restoration.usageRegisterHasGPU == false)
+            let cpuOnlyHeight = try #require(probe.contentHeight)
+
+            func tick(after seconds: Double, gpu: Int?) -> SocChartSample {
+                let time = initial.windowEnd.addingTimeInterval(seconds)
+                model.fixtureNow = time
+                model.lastSampleAt = time
+                AppModel.appendTrimmed(&model.cpuHistory, (time, 42))
+                model.recordGPUSample(gpu, at: time)
+                host.settle()
+                #expect(host.hoverViews == 0 && restoration.usageLayout == layout)
+                #expect(model.socChartCache.series == initial)
+                return SocChartSample(t: time, cpu: 42, gpu: gpu.map(Double.init))
+            }
+
+            _ = tick(after: 2, gpu: 0)
+            let gpuHeight = try #require(probe.contentHeight)
+            #expect(restoration.usageRegisterHasGPU == true && gpuHeight > cpuOnlyHeight)
+            _ = tick(after: 4, gpu: nil)
+            #expect(restoration.usageRegisterHasGPU == true && probe.contentHeight == gpuHeight)
+            _ = tick(after: 122, gpu: nil)
+            #expect(restoration.usageRegisterHasGPU == true, "exactly 120 seconds belongs to the window")
+            let expired = tick(after: 124, gpu: nil)
+            #expect(restoration.usageRegisterHasGPU == false && probe.contentHeight == cpuOnlyHeight)
+            let recovery = tick(after: 126, gpu: 39)
+            let gap = tick(after: 128, gpu: nil)
+            let resumed = tick(after: 130, gpu: 41)
+            #expect(restoration.usageRegisterHasGPU == true)
+
+            try host.scroll(to: 0)
+            #expect(host.hoverViews == 1 && restoration.usageLayout?.hasGPU == true)
+            let returned = try #require(model.socChartCache.series)
+            #expect(Array(returned.hoverSamples.suffix(4)) == [expired, recovery, gap, resumed])
+            #expect(returned.gpu.count == 2, "the missing GPU attempt splits the resumed plot")
+        }
+
+        @Test func coverAndRevealRestoresDeepOffsetWithExpandedCores() throws {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("md-soc-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let (defaults, name) = makeIsolatedDefaults()
+            defer { removeIsolatedDefaults(defaults, name) }
+            let model = AppModel(dataDirectory: dir, settings: AppSettings(defaults: defaults))
+            model.applySocR18Fixture(try #require(SocR18Fixture(state: "per-core")), pinLocale: false)
+            let router = NavigationRouter()
+            router.navigate(to: Destination(.cpu))
+            let restoration = router.socRouteRestoration
+            restoration.coresExpanded = true
+            let probe = SocViewportProbe()
+            let host = SocHost(SocViewportFrame(probe: probe) {
+                MacContentView(model: model, router: router, width: LiveWindowWidth(1150),
+                               tier: .initial(width: 1150), breakpoints: PageBreakpoints(width: 1150))
+            }, height: 650)
+            defer { host.close() }
+            try host.scroll(to: 560)
+            let cores = try #require(restoration.coresPresentation)
+            #expect(cores.canDisclose && host.barViews >= 8)
+            try host.scroll(to: 4000)
+            let savedY = try #require(restoration.scrollY)
+            let before = try #require(host.scrollY)
+            #expect(savedY > 800 && host.hoverViews == 0)
+
+            router.isReportShown = true
+            host.settle()
+            #expect(host.barViews == 0 && restoration.appeared)
+            model.gpuUtil = nil
+            model.gpuHistory = []
+            model.load = [80, 40, 20]
+            model.socLive.applyFixture(SocLiveFixture(cores: nil, gpuRows: .unavailable, sensors: model.socLive.sensors))
+            router.isReportShown = false
+            host.settle()
+            #expect(router.socRouteRestoration === restoration && restoration.coresExpanded == true)
+            #expect(restoration.coresPresentation == cores && restoration.usageLayout?.hasGPU == true)
+            let restoredY = try #require(restoration.scrollY)
+            let after = try #require(host.scrollY)
+            #expect(abs(restoredY - savedY) < 1 && abs(after - before) < 1 && host.hoverViews == 0)
+
+            router.isReportShown = true
+            host.settle()
+            probe.viewportHeight = 650
+            router.isReportShown = false
+            host.settle()
+            let tallerViewportY = try #require(host.scrollY)
+            let settledY = try #require(restoration.scrollY)
+            #expect(tallerViewportY > 0 && tallerViewportY < savedY - 1 && abs(settledY - tallerViewportY) < 1)
+            #expect(router.socRouteRestoration === restoration && restoration.coresExpanded == true)
+
+            probe.viewportHeight = 420
+            host.settle()
+            let expandedY = try #require(host.scrollY)
+            #expect(abs(expandedY - tallerViewportY) < 1, "a larger range must not retrigger the original target")
+
+            router.navigate(to: Destination(.cpu, focus: .cpu))
+            host.settle()
+            let usageY = try #require(restoration.scrollY)
+            #expect(usageY < 40 && host.hoverViews == 1)
+            #expect(restoration.usageLayout?.hasGPU == false)
+        }
+
+        @Test func remountRecoversTheSavedOffsetWhenVisibleUsageGrows() throws {
+            struct Landing: Equatable {
+                let offset: CGFloat
+                let limit: CGFloat
+            }
+            var landings: [Landing] = []
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("md-soc-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let (defaults, name) = makeIsolatedDefaults()
+            defer { removeIsolatedDefaults(defaults, name) }
+            let model = AppModel(dataDirectory: dir, settings: AppSettings(defaults: defaults))
+            model.applySocR18Fixture(try #require(SocR18Fixture(state: "no-gpu")), pinLocale: false)
+            let router = NavigationRouter()
+            router.navigate(to: Destination(.cpu))
+            let restoration = router.socRouteRestoration
+            let probe = SocViewportProbe()
+            probe.viewportHeight = 800
+            let host = SocHost(SocViewportFrame(probe: probe) {
+                MacContentView(model: model, router: router, width: LiveWindowWidth(1150),
+                               tier: .initial(width: 1150), breakpoints: PageBreakpoints(width: 1150))
+                    .onScrollGeometryChange(for: Landing.self) { geometry in
+                        Landing(offset: geometry.contentOffset.y + geometry.contentInsets.top,
+                                limit: geometry.contentSize.height + geometry.contentInsets.top
+                                    + geometry.contentInsets.bottom - geometry.containerSize.height)
+                    } action: { _, landing in
+                        landings.append(landing)
+                    }
+            }, height: 2200)
+            defer { host.close() }
+            try host.scroll(to: 120)
+            let target = try #require(restoration.scrollY)
+            let originalLimit = try #require(landings.last?.limit)
+            try #require(originalLimit > target && abs(target - 120) < 1 && restoration.usageLayout?.hasGPU == false)
+
+            router.isReportShown = true
+            host.settle()
+            // The retained CPU-only layout will fall 40 pt short in the taller viewport.
+            // The GPU reading becomes visible only when the page resumes reading live content.
+            probe.viewportHeight += originalLimit - target + 40
+            landings.removeAll()
+            let time = try #require(model.gpuHistory.last?.0).addingTimeInterval(2)
+            model.fixtureNow = time
+            model.lastSampleAt = time
+            model.recordGPUSample(27, at: time)
+            router.isReportShown = false
+            host.settle()
+            let final = try #require(landings.last)
+            #expect(landings.contains { abs($0.limit - (target - 40)) < 1 && abs($0.offset - $0.limit) < 1 })
+            #expect(final.limit > target && restoration.usageLayout?.hasGPU == true)
+            let visible = try #require(host.scrollY)
+            let persisted = try #require(restoration.scrollY)
+            #expect(abs(visible - target) < 1 && abs(persisted - target) < 1,
+                    "landings \(landings), target \(target), visible \(visible), saved \(persisted)")
+        }
+
+        @Test func seededAlertRevealsTheWarningFromALink() throws {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("md-soc-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let (defaults, name) = makeIsolatedDefaults()
+            defer { removeIsolatedDefaults(defaults, name) }
+            let model = AppModel(dataDirectory: dir, settings: AppSettings(defaults: defaults))
+            model.applySocR18Fixture(try #require(SocR18Fixture(state: "alert-target")), pinLocale: false)
+            let router = NavigationRouter()
+            router.navigate(to: Destination(.cpu, focus: .cpu))
+            var events: [SocWarningNoteEvent] = []
+            let host = SocHost(CPUPage(model: model, router: router, onWarningNoteEvent: { events.append($0) }))
+            defer { host.close() }
+            let restoration = router.socRouteRestoration
+            let since = try #require(restoration.usageReadings?.warningSince)
+            #expect(restoration.usageReadings?.warningMinutes != nil)
+            #expect(restoration.pendingFocus(in: router.destination, serial: router.navigationSerial) == nil)
+            let y = try #require(restoration.scrollY)
+            #expect(y > 16, "seeded warning activation reveals the CPU group below the bar")
+            let expected: [SocWarningNoteEvent] = [.keyboardFocusAssigned(since), .accessibilityFocusAssigned(since)]
+            let revealed = try #require(events.firstIndex(of: .visibility(.full, since)))
+            let firstAssignment = try #require(events.firstIndex(of: .keyboardFocusAssigned(since)))
+            #expect(revealed < firstAssignment)
+
+            try host.scroll(to: 4000)
+            try host.scroll(to: y)
+            #expect(events.filter { $0 == .visibility(.full, since) }.count >= 2)
+            let assignments = events.filter { event in
+                switch event {
+                case .visibility: false
+                case .keyboardFocusAssigned, .accessibilityFocusAssigned: true
+                }
+            }
+            #expect(assignments == expected)
+        }
+
+        @Test func visiblePageSamplesAndRestartsAfterReport() async throws {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let suite = "SocLiveSamplerTests.\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let fake = FakeSocReaders()
+            let time = TimeSource(now: { Date() }, sleep: { duration in
+                try? await Task.sleep(for: duration == .seconds(1) ? .milliseconds(10) : .seconds(60))
+            })
+            let model = AppModel(dataDirectory: directory, settings: AppSettings(defaults: defaults), time: time,
+                                 socReaders: fake.readers)
+            _ = model.gate.update(windows: [.init(isPanel: false, isVisible: true, isOnScreen: true)], appActive: true)
+            let router = NavigationRouter()
+            let host = SocHost(MacContentView(model: model, router: router, width: LiveWindowWidth(1150),
+                                            tier: .initial(width: 1150), breakpoints: PageBreakpoints(width: 1150)))
+            defer { host.close() }
+
+            func settle(until reached: () -> Bool) async {
+                let clock = ContinuousClock()
+                let deadline = clock.now + .seconds(2)
+                while !reached() && clock.now < deadline {
+                    host.settle(0.01)
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+            }
+
+            #expect(fake.total == 0 && !model.socLive.isRunning)
+            router.navigate(to: Destination(.cpu))
+            await settle { model.socLive.readCount == 1 }
+            try #require(model.socLive.isRunning && model.socLive.readCount == 1 && fake.count("ticks") == 2)
+
+            router.isReportShown = true
+            await settle { !model.socLive.isRunning }
+            #expect(!model.socLive.isRunning && fake.count("ticks") == 2)
+            router.isReportShown = false
+            await settle { model.socLive.readCount == 2 }
+            try #require(model.socLive.isRunning && model.socLive.readCount == 2 && fake.count("ticks") == 4)
+            #expect(fake.count("gpuCoreCount") == 1, "resume takes a fresh baseline and reuses setup")
+
+            router.back()
+            await settle { !model.socLive.isRunning }
+            #expect(!model.socLive.isRunning && model.socLive.readCount == 2 && fake.count("ticks") == 4)
+        }
+
+        @Test func r18FixtureIsIsolatedAndKeepsOneRankEnvelope() async throws {
+            let fixture = try #require(SocR18Fixture(state: "confirm"))
+            #expect(SocR18Fixture.states.count == 79 && Set(SocR18Fixture.states).count == 79)
+            #expect(SocR18Fixture.launch(["Moonport", "-fixtureSocState", "confirm"]) == nil)
+            let first = try #require(fixture.processRows.first)
+            let protected = try #require(fixture.processRows.dropFirst().first)
+            let transport = fixture.transport
+            let inspection = try #require(transport.inspect(first.id))
+            #expect(fixture.count == 412 && fixture.processRows.count == 8)
+            #expect(transport.mode == .fixture && inspection.target == .fixture(first.token))
+            #expect(transport.inspect(protected.id)?.canForce == false)
+            #expect(await transport.request(.force, original: inspection) == .cancelled)
+            #expect(await transport.request(.force, original: inspection, confirmed: true) == .sent)
+            #expect(transport.verifyExit(of: first.id) == .exited)
+            #expect(throws: (any Error).self) {
+                try SocR18Fixture.Record(["state": "confirm", "processes": [["token": "same", "name": "a"],
+                                                                          ["token": "same", "name": "b"]]])
+            }
+        }
+
+        @Test func r18FixtureVerifiedExitChangesBothPrefixesAndCount() async throws {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("md-soc-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let clock = VirtualClock()
+            let model = AppModel(dataDirectory: dir, time: clock.source)
+            model.applyVisualFixture()
+            model.applySocR18Fixture(try #require(SocR18Fixture(state: "confirm")))
+            let id = try #require(model.topCPU.first?.instance)
+            let transport = try #require(model.socFixtureTransport)
+            let request = try #require(await model.inspectSocProcess(id, transport: transport))
+            #expect(await model.requestSocProcess(.force, inspection: request, transport: transport) == .cancelled)
+            #expect(model.processCount == 412)
+            #expect(await model.requestSocProcess(.force, inspection: request, confirmed: true, transport: transport) == .exited)
+            #expect(model.processCount == 411 && model.topCPU.count == 7 && model.topMem.count == 7)
+            #expect(model.topCPU.allSatisfy { $0.instance != id } && model.topMem.allSatisfy { $0.instance != id })
+            model.removeExitedSocFixtureProcess(id)
+            #expect(model.processCount == 411 && model.topCPU.count == 7 && model.topMem.count == 7)
+            model.advanceSocFixture()
+            #expect(model.processCount == 411 && model.topCPU.allSatisfy { $0.instance != id })
         }
     }
 }

@@ -78,6 +78,245 @@ enum CPULoad {
 enum CPUPagePhase: Equatable { case loading, live, high, failed(BlockFailure, lastGoodAt: Date?) }
 enum CPUTagKind: Equatable { case ok, high, loading, failed }
 
+enum SocWarning {
+    static func resolve(phase: BlockPhase, cpu: CPUUsage?, since: Date?, sampleAt: Date?) -> Int? {
+        guard case .ok = phase, let cpu, let sampleAt, CPULoad.usage(cpu) >= CPULoad.highUsagePct else { return nil }
+        return CPULoad.highMinutes(since: since, now: sampleAt)
+    }
+}
+
+enum SocProcessMetrics {
+    struct MemoryParts: Equatable {
+        enum Unit { case megabytes, gigabytes }
+        let value: Double
+        let decimals: Int
+        let unit: Unit
+    }
+
+    static func memoryParts(_ bytes: Int64?) -> MemoryParts? {
+        guard let bytes, bytes >= 0 else { return nil }
+        let mb = Double(bytes) / 1_048_576
+        if mb >= 1024 { return MemoryParts(value: mb / 1024, decimals: 1, unit: .gigabytes) }
+        return MemoryParts(value: mb, decimals: mb == mb.rounded() ? 0 : 1, unit: .megabytes)
+    }
+
+    static func value(_ row: ProcEntry, metric: Metric) -> Double? {
+        let raw = metric == .cpu ? row.cpu : row.memBytes.map(Double.init)
+        return raw.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+    }
+
+    static func scale(_ rows: [ProcEntry], metric: Metric) -> Double? {
+        rows.compactMap { value($0, metric: metric) }.max()
+    }
+
+    static func fraction(_ row: ProcEntry, metric: Metric, scale: Double?) -> Double? {
+        guard let raw = value(row, metric: metric), raw > 0, let scale, scale >= raw else { return nil }
+        return raw / scale
+    }
+}
+
+/// Page-owned process state. Async effects carry both a row identity and request generation.
+/// A dispatched request retains completion ownership across ranking updates.
+struct SocRankState: Equatable {
+    enum RowID: Hashable, Sendable {
+        case verified(SocProcessID)
+        case sample(UInt64, slot: Int)
+    }
+
+    struct Row: Equatable, Identifiable {
+        let id: RowID
+        let entry: ProcEntry
+    }
+
+    enum Focus: Equatable { case row(RowID), action(SocAction), cancel, more, sort(Metric) }
+
+    struct Request: Equatable, Sendable {
+        let generation: UInt64
+        let row: RowID
+        let action: SocAction
+        let dispatch = SocActionDispatch()
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.generation == rhs.generation && lhs.row == rhs.row && lhs.action == rhs.action
+        }
+    }
+
+    enum Event {
+        case update(cpu: [ProcEntry], memory: [ProcEntry], sampledCount: Int)
+        case open(RowID), close, sort(Metric), more
+        case restore(SocProcessID, held: [SocProcessID])
+        case inspected(RowID, UInt64, SocProcessInspection?)
+        case action(SocAction), confirm, cancel, escape, blur
+        case completion(Request, SocActionOutcome)
+        case hidden, retirement(RowID)
+    }
+
+    enum Effect: Equatable {
+        case inspect(RowID, SocProcessID, UInt64)
+        case request(Request, SocProcessInspection, confirmed: Bool)
+        case cancelWork
+        case retire(RowID)
+        case focus(Focus)
+    }
+
+    private(set) var metric: Metric = .cpu
+    private(set) var showsAll = false
+    private(set) var frozenIdentities: [RowID] = []
+    private(set) var inspectedID: RowID?
+    private(set) var focusIntent: Focus?
+    private(set) var requestGeneration: UInt64 = 0
+    private(set) var inspection: SocProcessInspection?
+    private(set) var confirmsForce = false
+    private(set) var request: Request?
+    private(set) var result: SocActionOutcome?
+    private(set) var processCount: Int?
+    private var cpu: [Row] = []
+    private var memory: [Row] = []
+    private var sample: UInt64 = 0
+
+    var rows: [Row] {
+        let ranked = metric == .cpu ? cpu : memory
+        guard !frozenIdentities.isEmpty else { return ranked }
+        let frozen = Set(frozenIdentities)
+        return frozenIdentities.compactMap { id in ranked.first { $0.id == id } }
+            + ranked.filter { !frozen.contains($0.id) }
+    }
+
+    var visibleRows: [Row] { showsAll ? rows : Array(rows.prefix(4)) }
+    var hasMore: Bool { rows.count > 4 }
+    var scale: Double? { SocProcessMetrics.scale(rows.map(\.entry), metric: metric) }
+
+    static func retainedCount(_ previous: Int?, sampled: Int) -> Int? { sampled > 0 ? sampled : previous }
+
+    mutating func reduce(_ event: Event) -> [Effect] {
+        focusIntent = nil
+        switch event {
+        case let .update(cpu, memory, count):
+            sample &+= 1
+            self.cpu = Self.makeRows(cpu, sample: sample)
+            self.memory = Self.makeRows(memory, sample: sample)
+            processCount = Self.retainedCount(processCount, sampled: count)
+            if let id = inspectedID {
+                guard visibleRows.contains(where: { $0.id == id }) else {
+                    return dismissInspection(rankingChanged: true) + [.retire(id)] + focus(fallbackFocus)
+                }
+                frozenIdentities = rows.map(\.id)
+            }
+            return []
+        case .open(let id):
+            guard visibleRows.contains(where: { $0.id == id }) else { return [] }
+            if inspectedID == id { return reduce(.close) }
+            let held = rows.map(\.id)
+            let effects = dismissInspection()
+            frozenIdentities = held
+            inspectedID = id
+            if case .verified(let instance) = id {
+                return effects + [.inspect(id, instance, requestGeneration)]
+            }
+            return effects
+        case let .restore(instance, held):
+            frozenIdentities = held.map(RowID.verified)
+            let id = RowID.verified(instance)
+            guard visibleRows.contains(where: { $0.id == id }) else {
+                frozenIdentities = []
+                return []
+            }
+            return reduce(.open(id))
+        case .close:
+            guard let id = inspectedID else { return request == nil ? [] : dismissInspection() }
+            let effects = dismissInspection()
+            return effects + focus(visibleRows.contains { $0.id == id } ? .row(id) : fallbackFocus)
+        case .sort(let next):
+            guard next != metric else { return [] }
+            let effects = dismissInspection()
+            metric = next
+            return effects + focus(.sort(next))
+        case .more:
+            guard hasMore else { return [] }
+            showsAll.toggle()
+            if let id = inspectedID, !visibleRows.contains(where: { $0.id == id }) {
+                return dismissInspection() + focus(.more)
+            }
+            return focus(.more)
+        case let .inspected(id, generation, info):
+            guard inspectedID == id, generation == requestGeneration,
+                  let info, id == .verified(info.id) else { return [] }
+            inspection = info
+            return []
+        case .action(let action):
+            guard request == nil, !confirmsForce, let inspection, inspection.capabilities.allows(action) else { return [] }
+            result = nil
+            if action == .force {
+                confirmsForce = true
+                return focus(.cancel)
+            }
+            return beginRequest(action, confirmed: false)
+        case .confirm:
+            guard confirmsForce else { return [] }
+            confirmsForce = false
+            return beginRequest(.force, confirmed: true)
+        case .cancel, .blur:
+            guard confirmsForce else { return [] }
+            confirmsForce = false
+            return focus(.action(.force))
+        case .escape:
+            if confirmsForce { return reduce(.cancel) }
+            if inspectedID != nil { return reduce(.close) }
+            return showsAll && hasMore ? reduce(.more) : []
+        case let .completion(token, outcome):
+            guard request == token else { return [] }
+            if inspectedID == token.row || token.dispatch.wasSent { result = outcome }
+            request = nil
+            return []
+        case .hidden:
+            return dismissInspection()
+        case .retirement(let id):
+            return inspectedID == id ? dismissInspection() + focus(fallbackFocus) : []
+        }
+    }
+
+    private var fallbackFocus: Focus { hasMore ? .more : .sort(metric) }
+
+    func focusAfterUpdate(for row: RowID) -> Focus {
+        visibleRows.contains { $0.id == row } ? .row(row) : fallbackFocus
+    }
+
+    private mutating func focus(_ target: Focus) -> [Effect] {
+        focusIntent = target
+        return [.focus(target)]
+    }
+
+    private mutating func dismissInspection(rankingChanged: Bool = false) -> [Effect] {
+        let hadWork = inspectedID != nil || request != nil
+        let cancelledBeforeSend = request?.dispatch.cancel() ?? true
+        let retainRequest = rankingChanged && !cancelledBeforeSend
+        requestGeneration &+= 1
+        frozenIdentities = []
+        inspectedID = nil
+        inspection = nil
+        confirmsForce = false
+        if !retainRequest { request = nil }
+        result = nil
+        return hadWork && !retainRequest ? [.cancelWork] : []
+    }
+
+    private mutating func beginRequest(_ action: SocAction, confirmed: Bool) -> [Effect] {
+        guard let row = inspectedID, let inspection, inspection.capabilities.allows(action), request == nil else { return [] }
+        requestGeneration &+= 1
+        let token = Request(generation: requestGeneration, row: row, action: action)
+        request = token
+        return [.request(token, inspection, confirmed: confirmed)]
+    }
+
+    private static func makeRows(_ entries: [ProcEntry], sample: UInt64) -> [Row] {
+        let counts = Dictionary(grouping: entries.compactMap(\.instance), by: { $0 }).mapValues(\.count)
+        return entries.enumerated().map { slot, entry in
+            let id = entry.instance.flatMap { counts[$0] == 1 && $0.pid == entry.pid ? RowID.verified($0) : nil }
+            return Row(id: id ?? .sample(sample, slot: slot), entry: entry)
+        }
+    }
+}
+
 struct CPUHeroModel: Equatable { var value: String; var fraction: Double; var note: String; var high: Bool; var dimmed: Bool }
 
 struct CPUPageModel: Equatable {
@@ -102,13 +341,14 @@ struct CPUPageModel: Equatable {
     @MainActor static func make(_ i: Input) -> CPUPageModel {
         let sp = PerfSignposts.begin(PerfSignposts.cpuMake)
         defer { sp.end() }
+        let highMinutes = SocWarning.resolve(phase: i.block, cpu: i.cpu, since: i.highSince, sampleAt: i.now)
         let phase: CPUPagePhase
         switch i.block {
         case .failed(let f, let g): phase = .failed(f, lastGoodAt: g)
         case .loading: phase = .loading
         case .ok:
-            if let cpu = i.cpu {
-                phase = CPULoad.isHigh(cpu, since: i.highSince, now: i.now) ? .high : .live
+            if i.cpu != nil {
+                phase = highMinutes != nil ? .high : .live
             } else {
                 phase = .loading
             }
@@ -158,7 +398,7 @@ struct CPUPageModel: Equatable {
             let high = phase == .high
             // D18: the load average has its own tile; the note is the core count, or the high-load text.
             let note: String
-            if high, let m = CPULoad.highMinutes(since: i.highSince, now: i.now) {
+            if let m = highMinutes {
                 note = L.cpuHighLoadFor(m)
             } else {
                 note = L.homeCoresOnly(i.ncpu)

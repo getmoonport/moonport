@@ -14,8 +14,7 @@ import Foundation
 struct AppMemory: Equatable { var name: String; var bytes: Int64 }
 
 final class ProcessSampler {
-    /// pid -> cumulative CPU seconds at the previous snapshot.
-    private var previousCPUSeconds: [Int32: Double] = [:]
+    private var baseline: CPUBaseline?
     /// Monotonic (awake-time) timestamp of the previous snapshot; nil until primed.
     private var previousAt: TimeInterval?
     /// Window used for the FIRST sample of an instance only (see the file header).
@@ -27,7 +26,58 @@ final class ProcessSampler {
 
     /// SAMPLER-OCCLUSION-GATE D6a: the next sample() primes again (two ps runs, primingWindow apart) instead of
     /// reporting a delta over however long the sampler was parked.
-    func resetBaseline() { previousCPUSeconds = [:]; previousAt = nil }
+    func resetBaseline() { baseline = nil; previousAt = nil }
+
+    /// A single unambiguous row must agree with both generation maps before it can
+    /// carry an actionable instance. Missing snapshots leave the readings view-only.
+    static func matchedGenerations(pids: [Int32], before: [Int32: SocProcessGeneration]?,
+                                   after: [Int32: SocProcessGeneration]?) -> [Int32: SocProcessGeneration] {
+        guard let before, let after else { return [:] }
+        var seen: Set<Int32> = []
+        var result: [Int32: SocProcessGeneration] = [:]
+        for pid in pids {
+            if seen.insert(pid).inserted, let expected = before[pid], expected == after[pid] {
+                result[pid] = expected
+            } else {
+                result[pid] = nil
+            }
+        }
+        return result
+    }
+
+    static func replaced(_ before: SocProcessGeneration?, _ after: SocProcessGeneration?) -> Bool {
+        guard let before, let after else { return false }
+        return before.id != after.id
+    }
+
+    struct CPUBaseline {
+        let generations: [Int32: SocProcessGeneration]
+        private let seconds: [Int32: Double]
+
+        init(rows: [Parsers.PSRow], before: [Int32: SocProcessGeneration]?, after: [Int32: SocProcessGeneration]?) {
+            generations = ProcessSampler.matchedGenerations(pids: rows.map(\.pid), before: before, after: after)
+            var seen: Set<Int32> = []
+            var seconds: [Int32: Double] = [:]
+            for row in rows {
+                let pid = row.pid
+                if seen.insert(pid).inserted, !ProcessSampler.replaced(before?[pid], after?[pid]) {
+                    seconds[pid] = row.cpuSeconds
+                } else {
+                    seconds[pid] = nil
+                }
+            }
+            self.seconds = seconds
+        }
+
+        func percent(for row: Parsers.PSRow, before: SocProcessGeneration?, after: SocProcessGeneration?,
+                     elapsed: TimeInterval) -> Double? {
+            let previous = generations[row.pid]
+            guard !ProcessSampler.replaced(before, after), !ProcessSampler.replaced(previous, before),
+                  !ProcessSampler.replaced(previous, after) else { return nil }
+            return ProcessSampler.cpuPercent(previousSeconds: seconds[row.pid], currentSeconds: row.cpuSeconds,
+                                             elapsed: elapsed)
+        }
+    }
 
     /// One `/bin/ps` invocation, parsed. No sleep, and no per-pid work of any kind: the
     /// memory footprints come from ONE separate `/usr/bin/top` snapshot per tick
@@ -93,18 +143,19 @@ final class ProcessSampler {
         lastParseFailures = []
         lastTopApps = []
         if previousAt == nil {
+            let before = ProcessInspector.bulkGenerations()
             let base = await snapshot()
             guard !base.isEmpty else { return [] }
-            previousCPUSeconds = Dictionary(base.map { ($0.pid, $0.cpuSeconds) },
-                                            uniquingKeysWith: { max($0, $1) })
-            previousAt = ProcessInfo.processInfo.systemUptime
+            let at = ProcessInfo.processInfo.systemUptime
+            baseline = CPUBaseline(rows: base, before: before, after: ProcessInspector.bulkGenerations())
+            previousAt = at
             try? await Task.sleep(for: .seconds(Self.primingWindow))
         }
 
+        let ownBefore = Self.descendantPIDs(of: getpid())
+        let before = ProcessInspector.bulkGenerations()
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = now - (previousAt ?? now)
-
-        let ownBefore = Self.descendantPIDs(of: getpid())
         let rows = await snapshot()
         let own = ownBefore.union(Self.descendantPIDs(of: getpid()))
         guard !rows.isEmpty else { return [] }
@@ -114,15 +165,17 @@ final class ProcessSampler {
         // whole table — the per-pid syscall this replaced could not see foreign uids at all.
         let (footprints, topFailure) = await Self.memoryFootprintsReporting()
         if let topFailure { lastParseFailures.append(topFailure) }
+        let after = ProcessInspector.bulkGenerations()
+        let current = CPUBaseline(rows: rows, before: before, after: after)
 
         let entries = rows.enumerated().map { index, r in
-            ProcEntry(rank: index, name: r.name,
-                      cpu: Self.cpuPercent(previousSeconds: previousCPUSeconds[r.pid],
-                                            currentSeconds: r.cpuSeconds, elapsed: elapsed),
-                      // [M1]: top's footprint for every process; RSS only for a pid top did
-                      // not report (born between the two snapshots, or an unparsable row).
-                      memBytes: footprints[r.pid] ?? r.memBytes,
-                      pid: r.pid)
+            let first = before?[r.pid], last = after?[r.pid]
+            let replacedDuringSample = Self.replaced(first, last)
+            return ProcEntry(rank: index, name: r.name,
+                             cpu: baseline?.percent(for: r, before: first, after: last, elapsed: elapsed),
+                             // Use RSS when top missed the process or the PID changed between reads.
+                             memBytes: replacedDuringSample ? r.memBytes : footprints[r.pid] ?? r.memBytes,
+                             pid: r.pid, instance: current.generations[r.pid]?.id)
         }
 
         let excluded = own.union([getpid()])   // our own app is not advice material
@@ -131,12 +184,7 @@ final class ProcessSampler {
             return (app: app, bytes: footprints[r.pid] ?? r.memBytes)
         }, limit: 3)
 
-        // Freshly built, not mutated in place — exited pids evaporate here instead
-        // of leaking forever. `uniquingKeysWith` rather than `uniqueKeysWithValues`:
-        // a duplicate pid in one snapshot must degrade, not trap the app
-        // (V2-RELEASE re-review [N1]).
-        previousCPUSeconds = Dictionary(rows.map { ($0.pid, $0.cpuSeconds) },
-                                        uniquingKeysWith: { max($0, $1) })
+        baseline = current
         previousAt = now
 
         return entries.filter { !own.contains($0.pid ?? -1) }

@@ -7,6 +7,7 @@
 // sheet is presented over both while `router.isReportShown`.
 
 import SwiftUI
+import AppKit
 import Charts
 
 /// Vertical band the window's traffic-light buttons occupy, measured from the window's
@@ -31,6 +32,8 @@ struct MainWindowView: View {
 
     /// REDESIGN-FOUNDATION: mode, report tab and (later) pages go through the router.
     @State private var router = NavigationRouter()
+    @State private var socWindowVisible = false
+    @State private var socFixtureRouteSeeded = false
     @State private var pointer = DS3PointerTracker()
     /// Window width, measured once at the window root (REDESIGN-HOME D18). RESIZE-WIDTH-STATE: the body never reads
     /// the raw width (it changes every drag frame). It goes to `liveWidth` (read only by the Home attention slot) and to
@@ -69,7 +72,10 @@ struct MainWindowView: View {
                 // Only the content branches; the mode switch lives in `toolbar` outside this branch
                 // (control-identity-branch).
                 if router.mode == .mac {
-                    MacContentView(model: model, router: router, width: liveWidth, tier: tier, breakpoints: breakpoints)
+                    MacContentView(model: model, router: router, width: liveWidth, tier: tier, breakpoints: breakpoints,
+                                   socVisible: socWindowVisible && legacyNotice == nil)
+                        .environment(\.socFrozen, DS3Motion.isFrozen
+                                     && !(socWindowVisible && model.socFixtureDestination != nil))
                 } else {
                     IPhoneModeView(model: iphone, onAskRestart: openRestartConfirm)
                 }
@@ -80,19 +86,37 @@ struct MainWindowView: View {
             }
             // REDESIGN-NOTIFY: a notification click navigates through the view-owned router (R5, D15).
             .onChange(of: model.externalDestinationSerial) { if let d = model.consumeExternalDestination() { router.navigate(to: d) } }
-            .onAppear { if let d = model.consumeExternalDestination() { router.navigate(to: d) } }
+            .onAppear {
+                if let d = model.consumeExternalDestination() {
+                    router.navigate(to: d)
+                } else if !socFixtureRouteSeeded, let route = model.socFixtureDestination {
+                    if model.socFixtureReturnsHome {
+                        router.openSocFromHome(.now, keyboard: true)
+                        _ = router.back()
+                    } else {
+                        router.navigate(to: route)
+                    }
+                }
+                socFixtureRouteSeeded = true
+            }
             .background {
                 if router.mode == .mac {
-                    if router.canGoBack && !router.isInlineConfirmOpen { BackShortcuts { _ = router.back() } }
+                    if router.canGoBack && (!router.isInlineConfirmOpen || router.destination.page == .cpu) {
+                        BackShortcuts(action: { _ = router.keyboardBack(escape: false) },
+                                      escape: { _ = router.keyboardBack(escape: true) })
+                    }
                 } else if iphone.selectedDeviceKey != nil, !iphoneRestartConfirmShown {
-                    BackShortcuts { iphone.selectedDeviceKey = nil }
+                    BackShortcuts(action: { iphone.selectedDeviceKey = nil })
                 }
             }
         }
         .accessibilityHidden(legacyNotice != nil)
         .allowsHitTesting(legacyNotice == nil)
         // One background owner for both modes (REDESIGN-HOME D13): nothing here depends on `router.mode`.
-        .onChange(of: router.mode) { _, _ in iphoneRestartConfirmShown = false }
+        .onChange(of: router.mode) { _, mode in
+            iphoneRestartConfirmShown = false
+            if mode != .mac { socWindowVisible = false }
+        }
         // IPHONE-UNLINK Stage C: the restart confirm, drawn above the toolbar and the page (mockup :56, :68).
         .overlayPreferenceValue(IPhoneActionsAnchorKey.self) { anchor in
             GeometryReader { proxy in
@@ -101,7 +125,8 @@ struct MainWindowView: View {
                 }
             }
         }
-        .ds3Backdrop(orbs: DS3OrbSpec.window)
+        .ds3Backdrop(orbs: model.socFixtureSolid || model.socFixtureReducedMotion ? [] : DS3OrbSpec.window)
+        .preferredColorScheme(model.socFixtureIsDark.map { $0 ? .dark : .light })
         .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { w in
             liveWidth.value = w
             let nextBreakpoints = PageBreakpoints(width: w)
@@ -139,6 +164,17 @@ struct MainWindowView: View {
             legacyNoticeSeeded = false
         }
         .ds3PointerTracking(pointer)
+        .background {
+            if router.mode == .mac {
+                SocWindowVisibility { socWindowVisible = $0 }.allowsHitTesting(false)
+            }
+            if model.socFixtureSteppingAvailable {
+                Button(L.commonSoC) { model.advanceSocFixture() }
+                    .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                    .accessibilityLabel(L.commonSoC)
+                    .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+            }
+        }
     }
 
     /// Once per window (D7); the decision lives in `LegacyNotice.atLaunch` (views never read the fixture flag).
@@ -211,7 +247,10 @@ struct MainWindowView: View {
     /// `DS3GlassBar` (material + `DS3.bar`, following Liquid Glass / Reduce Transparency), a 1 pt inner top rim (`rimMid`, the same
     /// fade-to-clear stroke the card sheen uses), a 1 pt bottom `line` and the `.header` shadow stack.
     private var toolbarChrome: some View {
-        DS3GlassBar()
+        Group {
+            if model.socFixtureSolid { SocPalette.solidBar }
+            else { DS3GlassBar() }
+        }
         .overlay(alignment: .top) {
             DS3StretchSprite(shape: Rectangle(), content: .topRim(stops: [.init(color: DS3.rimMid, location: 0), .init(color: .clear, location: 0.15)], lineWidth: 1))
         }
@@ -380,22 +419,43 @@ struct MacContentView: View {
     let width: LiveWindowWidth
     let tier: WidthTier
     let breakpoints: PageBreakpoints
+    var socVisible = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.socFrozen) private var socFrozen
     /// APPEAR-COST D3: Home's staggered entrance plays once per window. Flipped when Home is left (never while it is
     /// mounted: `homeEntrance` is a `@ViewBuilder` branch, and switching it would remount every card).
     @State private var homeEntrancePlayed = false
+    @State private var socRouteMotion = SocRouteMotion()
 
     var body: some View {
         ZStack {
-            if router.destination.page == .home {
-                HomeView(model: model, router: router, width: width, tier: tier, animatesEntrance: !homeEntrancePlayed)
-                    .zIndex(0)   // default (opacity) transition: fades out under an opening page and in on Back
+            if router.destination.page == .home && socVisible {
+                HomeView(model: model, router: router, width: width, tier: tier, animatesEntrance: !homeEntrancePlayed,
+                         returnDuration: socRouteMotion.returnDuration(serial: router.navigationSerial),
+                         resumesHome: socRouteMotion.shownHomeSerial == router.navigationSerial,
+                         socEntriesActive: !router.isReportShown)
+                    .environment(\.socFrozen, socFrozen || router.isReportShown)
+                    .onAppear {
+                        socRouteMotion.shownHomeSerial = router.navigationSerial
+                        socRouteMotion.clear()
+                    }
+                    .onDisappear { homeEntrancePlayed = true }
+                    .zIndex(0)
             }
             if router.destination.page == .cpu {
-                CPUPage(model: model, router: router, narrow: breakpoints.narrow)
-                    .id(router.destination.page)
-                    .transition(.identity)   // pages have no fade of their own (as before)
-                    .zIndex(1)               // a removing Home stays under the incoming page
+                if socVisible && !router.isReportShown {
+                    CPUPage(model: model, router: router, narrow: breakpoints.narrow, width: width.value, animatesRoute: true)
+                        .id(router.destination.page)
+                        .transition(.identity)
+                        .onAppear {
+                            socRouteMotion.enter(serial: router.navigationSerial,
+                                                 resumes: router.socRouteRestoration.appeared)
+                        }
+                        .onChange(of: router.navigationSerial) { _, serial in
+                            if router.destination.page == .cpu { socRouteMotion.updateSerial(serial) }
+                        }
+                        .zIndex(1)
+                }
             } else if router.destination.page == .memory {
                 MemoryPage(model: model, router: router)
                     .id(router.destination.page)
@@ -437,8 +497,45 @@ struct MacContentView: View {
             if !isHome { homeEntrancePlayed = true }
         }
         // The transaction form this file used before; nil under Reduce Motion / frozen = instant swap.
-        .animation((reduceMotion || DS3Motion.isFrozen) ? nil : .easeOut(duration: 0.25),
+        .animation((reduceMotion || DS3Motion.isFrozen || router.destination.page == .cpu || router.socHomeReturn != nil
+                    || socRouteMotion.returnDuration(serial: router.navigationSerial) != nil)
+                    ? nil : .easeOut(duration: 0.25),
                    value: router.destination.page == .home)
+    }
+}
+
+@MainActor
+private final class SocRouteMotion {
+    var shownHomeSerial: Int?
+    private var serial: Int?
+    private var start: CFTimeInterval?
+
+    func enter(serial: Int, resumes: Bool) {
+        self.serial = serial
+        start = resumes ? nil : CACurrentMediaTime()
+    }
+
+    func updateSerial(_ serial: Int) { self.serial = serial }
+
+    func returnDuration(serial: Int) -> Double? {
+        guard serial - 1 == self.serial else { return nil }
+        guard let start else { return 0.25 }
+        return Self.duration(elapsed: CACurrentMediaTime() - start)
+    }
+
+    nonisolated static func duration(elapsed: Double) -> Double {
+        let damping = 0.75
+        let frequency = 2 * Double.pi / 0.50
+        let damped = frequency * (1 - damping * damping).squareRoot()
+        let residual = exp(-damping * frequency * elapsed)
+            * (cos(damped * elapsed) + damping * frequency / damped * sin(damped * elapsed))
+        let distance = min(1, max(0, 1 - residual))
+        return distance < 0.04 ? 0 : 0.25 * distance
+    }
+
+    func clear() {
+        serial = nil
+        start = nil
     }
 }
 
@@ -450,15 +547,80 @@ private enum SubtitleLevel { case full, mid, short }
 /// (REDESIGN-HOME) carries the label.
 private struct BackShortcuts: View {
     let action: () -> Void
+    var escape: (() -> Void)? = nil
     var body: some View {
         ZStack {
-            Button("", action: action).keyboardShortcut(.escape, modifiers: [])
-            Button("", action: action).keyboardShortcut("[", modifiers: .command)
+            Button(L.homeBackA11y, action: escape ?? action).keyboardShortcut(.escape, modifiers: [])
+                .accessibilityLabel(L.homeBackA11y)
+            Button(L.homeBackA11y, action: action).keyboardShortcut("[", modifiers: .command)
+                .accessibilityLabel(L.homeBackA11y)
         }
         .buttonStyle(.plain)
         .frame(width: 0, height: 0)
         .opacity(0)
         .accessibilityHidden(true)
+    }
+}
+
+/// Window-local visibility. The app's collector has its own independent gate.
+private struct SocWindowVisibility: NSViewRepresentable {
+    let changed: (Bool) -> Void
+
+    func makeNSView(context: Context) -> Observer {
+        let observer = Observer()
+        observer.changed = changed
+        return observer
+    }
+
+    func updateNSView(_ observer: Observer, context: Context) { observer.changed = changed }
+    static func dismantleNSView(_ observer: Observer, coordinator: ()) { observer.stop() }
+
+    final class Observer: NSView {
+        var changed: ((Bool) -> Void)?
+        private var notifications: [NSObjectProtocol] = []
+        private var visible: Bool?
+        private var publish: Task<Void, Never>?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
+            guard let window else { return }
+            let names: [NSNotification.Name] = [NSWindow.didChangeOcclusionStateNotification,
+                                                NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
+                                                NSWindow.willCloseNotification]
+            let center = NotificationCenter.default
+            notifications = names.map { name in
+                center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refresh(closing: name == NSWindow.willCloseNotification) }
+                }
+            }
+            for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+                notifications.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refresh() }
+                })
+            }
+            refresh()
+        }
+
+        private func refresh(closing: Bool = false) {
+            let next = !closing && NSApp.isActive && window?.isVisible == true && window?.isMiniaturized == false
+                && window?.occlusionState.contains(.visible) == true
+            guard next != visible else { return }
+            visible = next
+            publish?.cancel()
+            publish = Task { @MainActor [weak self] in
+                guard !Task.isCancelled else { return }
+                self?.changed?(next)
+            }
+        }
+
+        func stop() {
+            for observer in notifications { NotificationCenter.default.removeObserver(observer) }
+            notifications.removeAll()
+            visible = nil
+            publish?.cancel()
+            publish = nil
+        }
     }
 }
 

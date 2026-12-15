@@ -91,6 +91,7 @@ extension SerialTests {
             // 2. Controls: a Home left mounted must change both metrics.
             #expect(expectedRims[.home]! > 0, "Home registers rims, so a Home left mounted changes the rim count")
             #expect(expectedViews[.home]! >= 50, "Home is about 100 NSViews (findings C5), so a Home left mounted changes the view count")
+            #expect(expectedRims[.cpu]! > 0, "Visible SoC registers rims")
 
             func check(_ h: Host, _ p: Page, _ label: String) {
                 #expect(h.rims == expectedRims[p], "\(label): only the page's rims")
@@ -134,10 +135,17 @@ extension SerialTests {
                 h.settle(0.3)
                 if p == .storage {
                     #expect(h.rims == 0, "The sheet unmounts Storage's interactive content")
+                } else if p == .cpu {
+                    #expect(h.rims == 0, "Report unmounts SoC's interactive content")
+                    #expect(h.views <= expectedViews[p]! + slack, "SoC + report: nothing else mounted")
                 } else {
                     check(h, p, "\(p) + report")
                 }
                 r.isReportShown = false
+                if p == .cpu {
+                    h.settle()
+                    check(h, p, "SoC after Report dismissal")
+                }
                 r.back()
                 h.settle()
                 check(h, .home, "Back from \(p)")
@@ -146,7 +154,11 @@ extension SerialTests {
             // 5. Report over Home: Home stays mounted (N1 = A).
             r.isReportShown = true
             h.settle(0.3)
-            check(h, .home, "home + report")
+            #expect(h.views >= 50 && h.views <= expectedViews[.home]! + slack, "Home stays mounted beneath Report")
+            #expect(h.rims > 0 && h.rims <= expectedRims[.home]!, "neighboring Home rims stay mounted beneath Report")
+            r.isReportShown = false
+            h.settle()
+            check(h, .home, "Home after Report dismissal")
             h.close()
         }
 
@@ -194,17 +206,25 @@ extension SerialTests {
             h.settle(1.0)
             let homeStarts = DS3Appear.entranceStarts - n0
             #expect(homeStarts >= 9, "first Home: attention slot + Now card + 7-8 tiles start an entrance each (got \(homeStarts))")
-            r.navigate(to: Destination(.cpu))
+            r.navigate(to: Destination(.memory))
             h.settle(1.0)
-            let afterPage = DS3Appear.entranceStarts
-            #expect(afterPage > n0 + homeStarts, "the page's own cards and slide start entrances")
+            let afterMemory = DS3Appear.entranceStarts
+            #expect(afterMemory > n0 + homeStarts, "Memory's cards and slide start entrances")
             r.back()
             h.settle(1.0)
-            #expect(DS3Appear.entranceStarts == afterPage, "Back to Home starts no entrance")
+            #expect(DS3Appear.entranceStarts == afterMemory, "Back from Memory starts no Home entrance")
+
+            r.navigate(to: Destination(.cpu))
+            h.settle(1.0)
+            #expect(h.rims > 0, "SoC mounts and registers rims")
+            let afterSoC = DS3Appear.entranceStarts
+            r.back()
+            h.settle(1.0)
+            #expect(DS3Appear.entranceStarts == afterSoC, "Back from SoC starts no Home entrance")
             // A fresh window starts fresh.
             let h2 = Host(MacContentView(model: m, router: NavigationRouter(), width: width, tier: tier, breakpoints: breakpoints))
             h2.settle(1.0)
-            #expect(DS3Appear.entranceStarts - afterPage >= 9, "a new window plays the first-open entrance again")
+            #expect(DS3Appear.entranceStarts - afterSoC >= 9, "a new window plays the first-open entrance again")
             h.close(); h2.close()
         }
     }

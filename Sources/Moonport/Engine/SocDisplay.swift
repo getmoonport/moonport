@@ -33,7 +33,7 @@ enum SocDisplay {
         return a == b
     }
 
-    /// pid, name and the shown share.
+    /// Compare the row identity and displayed text. GPU geometry uses the raw share separately.
     static func sameOnScreen(_ a: GPUProcessRow, _ b: GPUProcessRow) -> Bool {
         a.id == b.id && a.name == b.name && sameOnScreen(a.sharePct, b.sharePct, decimals: shareDecimals)
     }

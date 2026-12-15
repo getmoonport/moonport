@@ -377,9 +377,11 @@ private extension Array where Element == ProcEntry {
     // stays unique after re-sorting; pid is preserved unchanged (it, not rank, is
     // what ProcessListCard tracks across live ticks for expansion/detail fetch).
     func reranked() -> [ProcEntry] {
-        enumerated().map { ProcEntry(rank: $0.offset, name: $0.element.name,
-                                     cpu: $0.element.cpu, memBytes: $0.element.memBytes,
-                                     pid: $0.element.pid) }
+        enumerated().map { rank, entry in
+            var row = entry
+            row.rank = rank
+            return row
+        }
     }
 }
 
@@ -416,10 +418,14 @@ extension Array where Element == ProcEntry {
     /// for differences it doesn't.
     func rankedByCPU() -> [ProcEntry] {
         sorted { a, b in
-            let ka = ((a.cpu ?? 0) * 10).rounded()
-            let kb = ((b.cpu ?? 0) * 10).rounded()
-            if ka != kb { return ka > kb }
-            return procTieBreak(a, b)
+            let ka = a.cpu.flatMap { $0.isFinite && $0 >= 0 ? ($0 * 10).rounded() : nil }
+            let kb = b.cpu.flatMap { $0.isFinite && $0 >= 0 ? ($0 * 10).rounded() : nil }
+            switch (ka, kb) {
+            case let (x?, y?) where x != y: return x > y
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return procTieBreak(a, b)
+            }
         }
     }
 
@@ -429,10 +435,12 @@ extension Array where Element == ProcEntry {
     /// so bucketing would be scope this block didn't measure a need for.
     func rankedByMem() -> [ProcEntry] {
         sorted { a, b in
-            let ma = a.memBytes ?? 0
-            let mb = b.memBytes ?? 0
-            if ma != mb { return ma > mb }
-            return procTieBreak(a, b)
+            switch (a.memBytes, b.memBytes) {
+            case let (x?, y?) where x != y: return x > y
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return procTieBreak(a, b)
+            }
         }
     }
 
