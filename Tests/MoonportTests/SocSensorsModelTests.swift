@@ -30,6 +30,46 @@ extension SerialTests {
             #expect(SocSensorsModel.cardRows(allReadings.reversed()) == SocSensorsModel.cardRows(allReadings))
         }
 
+        @Test func primaryGPUUsesTheSoCNameInBothLanguages() {
+            let previous = L10nStore.shared.language
+            defer { L10nStore.shared.language = previous }
+            for language in AppLanguage.allCases {
+                L10nStore.shared.language = language
+                #expect(SocSensorsModel.presentationName(.gpu) == "GPU")
+                #expect(SocSensorsModel.name(.gpu) == (language == .en ? "GPU" : "Графика"))
+                #expect(SocSensorsModel.presentationName(.cpu) == language.strings.socSensorCombined)
+            }
+        }
+
+        @Test func presentationRequiresVerifiedCPUMappingAndSeparateIdleEvidence() {
+            let ambiguous = SocSensorsModel.presentationRows(allReadings, verifiedGroupNames: [nil])
+            #expect(ambiguous.chip.map(\.id) == [.cpu, .gpu])
+            #expect(ambiguous.chip.map(\.celsius) == [58, 46])
+            let typed = SocSensorsModel.presentationRows(allReadings, verifiedGroupNames: ["Super", "Performance", "Efficiency"])
+            #expect(typed.chip.map(\.id) == [.performance, .efficiency, .gpu])
+            #expect(typed.other.map(\.id) == [.battery, .wireless, .ssd, .charger])
+            let invalid = [SensorReading(kind: .pCores, celsius: nil), SensorReading(kind: .gpu, celsius: nil)]
+            let missing = SocSensorsModel.presentationRows(invalid, verifiedGroupNames: [])
+            #expect(missing.chip.map(\.id) == [.cpu, .gpu])
+            #expect(missing.chip.map(\.celsius) == [nil, nil])
+            #expect(missing.chip.map(\.isIdle) == [false, false])
+            let explicit = SocSensorsModel.presentationRows(invalid, verifiedGroupNames: [], gpuIsIdle: true)
+            #expect(explicit.chip.map(\.isIdle) == [false, true])
+            let absent = SocSensorsModel.presentationRows([], verifiedGroupNames: [], gpuIsIdle: true)
+            #expect(absent.chip.isEmpty && absent.other.isEmpty)
+        }
+
+        @Test func presentationUsesRetainedSensorWithoutInferringIdle() {
+            let initial = Date(timeIntervalSince1970: 0)
+            let last: [SensorKind: (celsius: Int, at: Date)] = [.gpu: (46, initial)]
+            let gap = [SensorReading(kind: .gpu, celsius: nil)]
+            for (seconds, expected) in [(30.0, 46), (30.01, nil)] {
+                let held = TemperatureSensors.holding(gap, last: last, now: initial.addingTimeInterval(seconds))
+                let row = SocSensorsModel.presentationRows(held.readings, verifiedGroupNames: []).chip.first
+                #expect(row?.celsius == expected && row?.isIdle == false)
+            }
+        }
+
         @Test func missingSensorsLeaveColumnsUnchanged() {
             let noBatteryCharger = SocSensorsModel.cardRows(allReadings.filter { $0.kind != .battery && $0.kind != .charger })
             #expect(noBatteryCharger.other.map(\.name) == ["Wi-Fi and Bluetooth", "SSD"])

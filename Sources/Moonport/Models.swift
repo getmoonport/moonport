@@ -8,6 +8,12 @@ import Foundation
 enum Severity: String, Codable { case good, info, warn, serious, crit }
 
 struct CPUUsage: Equatable { var user: Double; var sys: Double; var idle: Double }
+struct SocProcessID: Hashable, Sendable {
+    let pid: Int32
+    let startSeconds: Int64
+    let startMicroseconds: Int32
+}
+
 struct ProcEntry: Identifiable, Equatable {
     // "p<pid>" when a pid is known (stable across re-sorts/ticks — lets a card
     // track "this same process" across live updates); falls back to the old
@@ -19,6 +25,7 @@ struct ProcEntry: Identifiable, Equatable {
     var cpu: Double?            // percent
     var memBytes: Int64?
     var pid: Int32? = nil       // new; default keeps existing initializers compiling
+    var instance: SocProcessID? = nil
 }
 struct MemSnapshot: Equatable {
     var total: Int64            // sysctl hw.memsize

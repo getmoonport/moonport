@@ -48,6 +48,141 @@ extension SerialTests {
 
         // MARK: make
 
+        @Test func warningUsesOnlySuccessfulSampleTime() {
+            let high = CPUUsage(user: 80, sys: 5, idle: 15)
+            let low = CPUUsage(user: 79.99, sys: 5, idle: 15.01)
+            for (elapsed, minute) in [(59.0, nil), (60.0, 1), (119.0, 1), (120.0, 2)] {
+                let at = t0.addingTimeInterval(elapsed)
+                #expect(SocWarning.resolve(phase: .ok(at: at), cpu: high, since: t0, sampleAt: at) == minute)
+                #expect(SocWarning.resolve(phase: .ok(at: at), cpu: low, since: t0, sampleAt: at) == nil)
+                #expect(SocWarning.resolve(phase: .failed(.noReading, lastGoodAt: at), cpu: high, since: t0, sampleAt: at) == nil)
+                #expect(SocWarning.resolve(phase: .loading(since: at), cpu: high, since: t0, sampleAt: at) == nil)
+            }
+        }
+
+        @Test func rankUsesHiddenMaximumAndPositiveSampledCount() {
+            let rows = (2...6).map { pid in
+                ProcEntry(name: "App", cpu: Double(pid * 25), memBytes: Int64(pid), pid: Int32(pid))
+            }
+            var rank = SocRankState()
+            _ = rank.reduce(.update(cpu: rows, memory: rows, sampledCount: 125))
+            #expect(rank.visibleRows.count == 4 && rank.hasMore && rank.scale == 150)
+            #expect(rank.processCount == 125)
+            _ = rank.reduce(.update(cpu: [], memory: [], sampledCount: 0))
+            #expect(rank.processCount == 125 && rank.scale == nil)
+            #expect(SocRankState.retainedCount(nil, sampled: 0) == nil)
+            let mb = SocProcessMetrics.memoryParts(1023 * 1_048_576)
+            let gb = SocProcessMetrics.memoryParts(1024 * 1_048_576)
+            #expect(mb?.value == 1023 && mb?.decimals == 0 && mb?.unit == .megabytes)
+            #expect(gb?.value == 1 && gb?.decimals == 1 && gb?.unit == .gigabytes)
+            #expect(SocProcessMetrics.memoryParts(104_857)?.decimals == 1)
+            #expect(SocProcessMetrics.fraction(ProcEntry(name: "Idle", cpu: 0, memBytes: 0), metric: .cpu, scale: 0) == nil)
+        }
+
+        @Test func rankHoldsLiveRowsAndRejectsStaleActionCompletion() {
+            func entry(_ pid: Int32, _ usec: Int32 = 0, _ cpu: Double = 20) -> ProcEntry {
+                ProcEntry(name: "App", cpu: cpu, memBytes: 10, pid: pid,
+                          instance: SocProcessID(pid: pid, startSeconds: 10, startMicroseconds: usec))
+            }
+            let a = entry(2), b = entry(3), c = entry(4)
+            var rank = SocRankState()
+            _ = rank.reduce(.update(cpu: [a, b], memory: [b, a], sampledCount: 20))
+            let id = rank.rows[0].id
+            let instance = a.instance!
+            #expect(rank.reduce(.open(id)) == [.inspect(id, instance, rank.requestGeneration)])
+            _ = rank.reduce(.update(cpu: [b, c, entry(2, 0, 150)], memory: [a, b, c], sampledCount: 21))
+            #expect(rank.rows.map(\.entry.pid) == [2, 3, 4])
+            #expect(rank.rows.first?.entry.cpu == 150)
+            let info = SocProcessInspection(
+                id: instance, detail: ProcDetail(path: "/examples/app", owner: "501"), verifiedPath: "/examples/app",
+                generation: SocProcessGeneration(id: instance, realUID: 501, effectiveUID: 501, isSystem: false),
+                capabilities: SocActionCapabilities(canForce: true), target: .fixture(UUID()))
+            _ = rank.reduce(.inspected(id, rank.requestGeneration, info))
+            #expect(rank.reduce(.action(.quit)).isEmpty)
+            #expect(rank.reduce(.action(.force)) == [.focus(.cancel)])
+            #expect(rank.reduce(.action(.force)).isEmpty)
+            #expect(rank.reduce(.escape) == [.focus(.action(.force))])
+            _ = rank.reduce(.action(.force))
+            let effects = rank.reduce(.confirm)
+            guard case let .request(token, captured, confirmed)? = effects.first else {
+                Issue.record("confirmed force did not produce a request")
+                return
+            }
+            #expect(captured == info && confirmed)
+            #expect(rank.reduce(.confirm).isEmpty)
+            var live = rank
+            #expect(live.reduce(.update(cpu: [b, c, a], memory: [a, b, c], sampledCount: 22)).isEmpty)
+            #expect(live.request == token && live.processCount == 22 && live.rows.first?.entry.cpu == a.cpu)
+            #expect(live.reduce(.update(cpu: [b, c], memory: [a, b, c], sampledCount: 23)) ==
+                    [.cancelWork, .retire(id), .focus(.sort(.cpu))])
+            #expect(live.reduce(.completion(token, .exited)).isEmpty)
+            #expect(live.request == nil && live.result == nil && live.processCount == 23)
+            #expect(rank.reduce(.sort(.mem)) == [.cancelWork, .focus(.sort(.mem))])
+            _ = rank.reduce(.completion(token, .exited))
+            #expect(rank.result == nil && rank.inspectedID == nil && rank.frozenIdentities.isEmpty)
+            _ = rank.reduce(.open(id))
+            let replaced = entry(2, 1)
+            #expect(rank.reduce(.update(cpu: [replaced, b], memory: [replaced, b], sampledCount: 21))
+                    == [.cancelWork, .retire(id), .focus(.sort(.mem))])
+            #expect(rank.reduce(.retirement(id)).isEmpty)
+        }
+
+        @Test func rankTransfersAndRestoresVerifiedHeldOrder() {
+            let rows = (2...7).map { number in
+                let pid = Int32(number)
+                return ProcEntry(name: "App", cpu: Double(number), memBytes: 10, pid: pid,
+                                 instance: SocProcessID(pid: pid, startSeconds: 10, startMicroseconds: 0))
+            }
+            var state = SocRankState()
+            _ = state.reduce(.update(cpu: rows, memory: rows, sampledCount: 20))
+            let first = state.rows[0].id, second = state.rows[1].id
+            _ = state.reduce(.open(first))
+            let reranked = [rows[0], rows[2], rows[3], rows[4], rows[5], rows[1]]
+            _ = state.reduce(.update(cpu: reranked, memory: rows, sampledCount: 22))
+            _ = state.reduce(.open(second))
+            #expect(state.inspectedID == second && state.visibleRows[1].id == second)
+            let held = state.rows.compactMap(\.entry.instance)
+            var restored = SocRankState()
+            _ = restored.reduce(.update(cpu: reranked, memory: rows, sampledCount: 22))
+            let instance = rows[1].instance!
+            #expect(restored.reduce(.restore(instance, held: held)) ==
+                    [.inspect(second, instance, restored.requestGeneration)])
+            #expect(restored.visibleRows[1].id == second)
+            #expect(restored.reduce(.close) == [.cancelWork, .focus(.more)])
+            #expect(restored.reduce(.escape).isEmpty)
+            #expect(restored.focusAfterUpdate(for: first) == .row(first))
+        }
+
+        @Test func eligibleNativeInspectionOffersBothRequestPaths() {
+            struct VerifiedApplication: SocNativeApplicationHandle {
+                func matches(_ other: any SocNativeApplicationHandle) -> Bool { other is Self }
+            }
+            let instance = SocProcessID(pid: 42, startSeconds: 10, startMicroseconds: 0)
+            let generation = SocProcessGeneration(id: instance, realUID: 501, effectiveUID: 501, isSystem: false)
+            let info = SocActionPolicy.nativeInspection(
+                sample: instance, current: generation, caller: .init(pid: 99, realUID: 501, effectiveUID: 501),
+                detail: ProcDetail(path: "/examples/app", owner: "fixture"), application: VerifiedApplication())
+            let entry = ProcEntry(name: "App", cpu: 10, memBytes: 100, pid: instance.pid, instance: instance)
+            var ready = SocRankState()
+            _ = ready.reduce(.update(cpu: [entry], memory: [entry], sampledCount: 10))
+            let row = SocRankState.RowID.verified(instance)
+            _ = ready.reduce(.open(row))
+            _ = ready.reduce(.inspected(row, ready.requestGeneration, info))
+            #expect(ready.inspection?.canQuit == true && ready.inspection?.canForce == true)
+            let quit = ready.reduce(.action(.quit))
+            #expect(quit == [.request(.init(generation: ready.requestGeneration, row: row, action: .quit),
+                                     info, confirmed: false)])
+            _ = ready.reduce(.completion(.init(generation: ready.requestGeneration, row: row, action: .quit), .refused))
+            #expect(ready.reduce(.confirm).isEmpty)
+            #expect(ready.reduce(.action(.force)) == [.focus(.cancel)])
+            #expect(ready.reduce(.cancel) == [.focus(.action(.force))])
+            #expect(ready.reduce(.confirm).isEmpty)
+            _ = ready.reduce(.action(.force))
+            let force = ready.reduce(.confirm)
+            #expect(force == [.request(.init(generation: ready.requestGeneration, row: row, action: .force),
+                                      info, confirmed: true)])
+        }
+
         @Test func loadingBlock() {
             withLanguage(.en) {
                 let m = CPUPageModel.make(cpuInput(block: .loading(since: t0)))
@@ -247,6 +382,26 @@ extension SerialTests {
         }
 
         // MARK: Processes card
+
+        @Test func foldRejectsCompletionAfterReversalOrTeardown() {
+            var fold = SocFoldState()
+            let opening = fold.begin()
+            let closing = fold.begin()
+            let acceptedOpening = fold.settle(opening)
+            #expect(!acceptedOpening && !fold.isSettled)
+            let acceptedClosing = fold.settle(closing)
+            #expect(acceptedClosing && fold.isSettled)
+            let acceptedDuplicate = fold.settle(closing)
+            #expect(!acceptedDuplicate)
+
+            let interrupted = fold.begin()
+            fold.cancel()
+            let resumed = fold.begin()
+            let acceptedInterrupted = fold.settle(interrupted)
+            #expect(!acceptedInterrupted && !fold.isSettled)
+            let acceptedResumed = fold.settle(resumed)
+            #expect(acceptedResumed && fold.isSettled)
+        }
 
         @Test func procsCaption() {
             withLanguage(.en) {

@@ -8,6 +8,384 @@
 
 import Foundation
 import Synchronization
+import CoreFoundation
+
+/// One deterministic store for the SoC fixture. Synthetic tokens and
+/// generations are independent of all native process identities.
+struct SocR18Fixture {
+    enum Outcome: String { case exited, present, denied, refused, unknown, replaced }
+
+    static let states = """
+        light dark ic-light ic-dark solid still en ru narrow middle regular wide home-now home-tile detail return
+        variable normal high compact-alert alert-target warm elevated serious critical unknown first reading failure
+        separate together inspect pin expired no-gpu gpu-empty tiny-zero dominant m3 m5 pro desktop many untyped
+        segment-drag per-core offline missing-core idle-core missing-clock sensors chip parts sensors-pending few-parts
+        no-reading no-sensors idle-gpu list all short long partial busy-process list-wait empty sort live open view-only
+        confirm exit stale hover press focus click disabled hidden
+        """.split(whereSeparator: \.isWhitespace).map(String.init)
+    private static let models = ["m3", "m5", "pro", "desktop", "m6", "many", "untyped", "unknown"]
+
+    let state: String
+    var step: Int
+    let model: String
+    let locale: String?
+    let result: Outcome
+    let record: Record?
+    let interactive: Bool
+    let session = UUID()
+    var departed: Set<SocProcessID> = []
+
+    init?(state: String, step: Int = 0, model: String? = nil, locale: String? = nil,
+          result: Outcome = .exited, record: Record? = nil, interactive: Bool = false) {
+        guard Self.states.contains(state), record?.state == nil || record?.state == state,
+              step >= 0, step <= 100_000 else { return nil }
+        let chip = record?.model ?? model ?? (Self.models.contains(state) ? state : "m3")
+        let language = record?.locale ?? locale ?? (state == "en" || state == "ru" ? state : nil)
+        guard Self.models.contains(chip), language == nil || language == "en" || language == "ru" else { return nil }
+        self.state = state
+        self.step = record?.step ?? step
+        self.model = chip
+        self.locale = language
+        self.result = result
+        self.record = record
+        self.interactive = interactive
+    }
+
+    static func launch(_ arguments: [String] = ProcessInfo.processInfo.arguments) -> SocR18Fixture? {
+        guard arguments.contains("-visualFixture") else { return nil }
+        func value(_ flag: String) -> String? {
+            guard let index = arguments.firstIndex(of: flag), arguments.indices.contains(index + 1) else { return nil }
+            return arguments[index + 1]
+        }
+        guard let state = value("-fixtureSocState"), states.contains(state) else { return nil }
+        let record = value("-fixtureSocRecord").flatMap(Record.load)
+        if arguments.contains("-fixtureSocRecord"), record == nil { return nil }
+        let step = value("-fixtureSocStep").flatMap(Int.init)
+        if arguments.contains("-fixtureSocStep"), step == nil { return nil }
+        let outcome = value("-fixtureSocResult").flatMap(Outcome.init(rawValue:))
+        if arguments.contains("-fixtureSocResult"), outcome == nil { return nil }
+        if arguments.contains("-fixtureSocModel"), value("-fixtureSocModel") == nil { return nil }
+        if arguments.contains("-fixtureSocLocale"), value("-fixtureSocLocale") == nil { return nil }
+        return SocR18Fixture(state: state, step: step ?? 0, model: value("-fixtureSocModel"),
+                             locale: value("-fixtureSocLocale"), result: outcome ?? .exited, record: record,
+                             interactive: arguments.contains("-fixtureSocInteractive"))
+    }
+
+    var startsOnHome: Bool { ["home-now", "home-tile", "return"].contains(state) }
+    var desktop: Bool { model == "m6" || model == "desktop" }
+    var canStep: Bool {
+        record == nil && !["first", "reading", "list-wait", "empty", "disabled"].contains(state)
+            && (state != "failure" || interactive)
+    }
+    var high: Bool { ["high", "compact-alert", "alert-target"].contains(state) }
+    var seedsExit: Bool { !interactive && state == "exit" }
+    var now: Date { record?.sampleTime ?? VisualFixture.referenceDate.addingTimeInterval(Double(step) * 2) }
+    var chip: String? {
+        if let name = record?.chip { return name }
+        return switch model {
+        case "m3": "Apple M3"
+        case "m5": "Apple M5"
+        case "pro": "Apple M5 Pro"
+        case "m6", "desktop": "Apple M6"
+        default: nil
+        }
+    }
+
+    var processRows: [Process] {
+        processPopulation.filter {
+            !departed.contains($0.id) && !(state == "stale" && step > 0 && $0.id == Self.processID(0))
+        }
+    }
+
+    mutating func recordDeparture(_ id: SocProcessID) -> Bool {
+        guard processPopulation.contains(where: { $0.id == id }) else { return false }
+        return departed.insert(id).inserted
+    }
+
+    private var processPopulation: [Process] {
+        let names = ["Xcode", "WindowServer", "Safari", "Mail", "Finder", "Simulator", "Terminal", "Preview"]
+        let count = state == "short" ? 3 : ["empty", "list-wait", "first"].contains(state) ? 0 : names.count
+        let reference = names.prefix(count).enumerated().map { index, name in
+            let id = Self.processID(index)
+            let title = state == "long" && index == 0 ? "Google Chrome Helper (Renderer)" : name
+            let eligible = index == 0 && state != "long"
+            let ordinary = [16.8, 12.1, 8.6, 5.4, 3.8, 2.6, 1.1, 0.0][index]
+            let cpu: Double?
+            if state == "partial" && index == 2 { cpu = nil }
+            else if state == "busy-process" && index == 0 { cpu = 134.7 }
+            else if step > 0 && index == 0 { cpu = 7.4 }
+            else if step > 0 && index == 3 { cpu = 20.6 }
+            else { cpu = ordinary }
+            let bytes: Int64? = state == "partial" && index == 3 ? nil : Int64(2650 / (index + 1)) * 1_048_576
+            let detail = ProcDetail(path: "/fixture/Applications/\(title).app/Contents/MacOS/\(title)",
+                                    owner: state == "long" && index == 0 ? nil : "fixture")
+            return Process(id: id, token: Self.token(index), name: title, cpu: cpu, bytes: bytes, detail: detail,
+                           capabilities: SocActionCapabilities(canQuit: eligible, canForce: eligible))
+        }
+        let rows = record?.has("processes") == true ? record?.processes ?? [] : reference
+        return rows.filter { !(seedsExit && result == .exited && $0.id == Self.processID(0)) }
+    }
+
+    var count: Int? {
+        if let record, record.has("count") { return record.count.map { max(1, $0 - departed.count) } }
+        if state == "first" || state == "list-wait" { return nil }
+        return max(1, 412 - departed.count - (seedsExit && result == .exited ? 1 : 0))
+    }
+
+    var transport: SocActionTransport {
+        let processes = processRows
+        let result = result
+        @Sendable func generation(_ process: Process) -> SocProcessGeneration {
+            SocProcessGeneration(id: process.id, realUID: 501, effectiveUID: 501, isSystem: false)
+        }
+        return SocActionTransport(mode: .fixture, inspect: { id in
+            guard let process = processes.first(where: { $0.id == id }) else { return nil }
+            let actionable = process.detail.path != nil && (process.capabilities.canQuit || process.capabilities.canForce)
+            return SocProcessInspection(id: id, detail: process.detail, verifiedPath: process.detail.path,
+                                        generation: generation(process), capabilities: actionable ? process.capabilities : .init(),
+                                        target: actionable ? .fixture(process.token) : nil)
+        }, send: { action, target in
+            guard case .fixture(let token) = target,
+                  let process = processes.first(where: { $0.token == token }),
+                  process.capabilities.allows(action) else { return .permissionDenied }
+            if result == .denied { return .permissionDenied }
+            if result == .refused { return .refused }
+            if result == .replaced { return .stale }
+            return .sent
+        }, verify: { pid in
+            guard let process = processes.first(where: { $0.id.pid == pid }) else { return .indeterminate(nil) }
+            switch result {
+            case .exited: return .absent
+            case .present: return .known(generation(process))
+            default: return .indeterminate(nil)
+            }
+        })
+    }
+
+    private static func processID(_ index: Int) -> SocProcessID {
+        SocProcessID(pid: Int32(31001 + index), startSeconds: 1_768_470_000, startMicroseconds: Int32(index))
+    }
+
+    private static func token(_ index: Int) -> UUID {
+        UUID(uuidString: String(format: "00000000-0000-4000-8000-%012d", index + 1))!
+    }
+
+    struct Process: Sendable {
+        let id: SocProcessID
+        let token: UUID
+        let name: String
+        let cpu: Double?
+        let bytes: Int64?
+        let detail: ProcDetail
+        let capabilities: SocActionCapabilities
+
+        var entry: ProcEntry { ProcEntry(name: name, cpu: cpu, memBytes: bytes, pid: id.pid, instance: id) }
+    }
+
+    struct Record {
+        fileprivate let fields: [String: Any]
+        let state: String
+        let step: Int?
+        let locale: String?
+        let model: String?
+        let sampleTime: Date?
+        let cpu: CPUUsage?
+        let gpu: Int?
+        let history: [(TimeInterval, Double?, Int?)]?
+        let averages: [Double]?
+        let clients: [GPUProcessRow]?
+        let groups: [CoreGroupLoad]?
+        let groupMeans: [[Int]: Double]
+        let sensors: [SensorReading]?
+        let chip: String?
+        let chipTemperature: Int?
+        let thermal: ThermalLevel?
+        let watts: Double?
+        let count: Int?
+        let processes: [Process]?
+
+        func has(_ key: String) -> Bool { fields.keys.contains(key) }
+        var presentsCombinedCPU: Bool { (fields["sensors"] as? [String: Any])?.keys.contains("cpu") == true }
+
+        fileprivate static func load(_ path: String) -> Record? {
+            func protected(_ url: URL) -> Bool {
+                let path = url.path + "/"
+                return path.contains("/Library/Application Support/Moonport/") ||
+                       path.contains("/Library/Application Support/MacDashboard/")
+            }
+            let requested = URL(fileURLWithPath: path).standardizedFileURL
+            guard !protected(requested) else { return nil }
+            let url = requested.resolvingSymlinksInPath().standardizedFileURL
+            guard !protected(url), let values = try? url.resourceValues(forKeys: [.isRegularFileKey]), values.isRegularFile == true,
+               let file = try? FileHandle(forReadingFrom: url) else { return nil }
+            defer { try? file.close() }
+            guard let data = try? file.read(upToCount: 131_073), data.count <= 131_072,
+                  let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+            return try? Record(fields)
+        }
+
+        private enum Invalid: Error { case data }
+
+        init(_ fields: [String: Any]) throws {
+            let known = Set(["state", "step", "locale", "model", "sampleTime", "cpu", "gpu", "history",
+                             "averages", "clients", "groups", "sensors", "chip", "thermal", "watts", "count", "processes"])
+            guard fields.keys.allSatisfy(known.contains) else { throw Invalid.data }
+            self.fields = fields
+            guard let state = fields["state"] as? String, SocR18Fixture.states.contains(state) else { throw Invalid.data }
+            self.state = state
+            step = try Self.optional(fields["step"], Self.integer(0...100_000))
+            locale = try Self.optional(fields["locale"], Self.string)
+            model = try Self.optional(fields["model"], Self.string)
+            sampleTime = try Self.optional(fields["sampleTime"]) { value in
+                if let text = value as? String {
+                    let format = ISO8601DateFormatter()
+                    if let date = format.date(from: text) { return date }
+                    format.formatOptions.insert(.withFractionalSeconds)
+                    return format.date(from: text)
+                }
+                return Self.number(value).flatMap { abs($0) < 10_000_000_000 ? Date(timeIntervalSince1970: $0) : nil }
+            }
+            if let values = try Self.sequence(fields["cpu"], count: 3, fn: Self.number) {
+                guard values.allSatisfy({ $0.map { (0...100).contains($0) } == true }) else { throw Invalid.data }
+                cpu = CPUUsage(user: values[0]!, sys: values[1]!, idle: values[2]!)
+            } else { cpu = nil }
+            gpu = try Self.optional(fields["gpu"], Self.integer(0...100))
+            history = try Self.optional(fields["history"]) { value in
+                guard let series = value as? [[Any]], series.count <= 61 else { throw Invalid.data }
+                var seen = Set<Double>()
+                return try series.map { row in
+                    guard row.count == 3, let instant = Self.number(row[0]), (-120...0).contains(instant),
+                          seen.insert(instant).inserted else { throw Invalid.data }
+                    return (instant, try Self.optional(row[1], Self.percentage), try Self.optional(row[2], Self.integer(0...100)))
+                }.sorted { $0.0 < $1.0 }
+            }
+            averages = try Self.sequence(fields["averages"], count: 3, fn: Self.number)?.map { $0 ?? -1 }
+            clients = try Self.optional(fields["clients"]) { value in
+                guard let rows = value as? [[Any]], rows.count <= 5 else { throw Invalid.data }
+                return try rows.enumerated().map { index, row in
+                    guard row.count == 2, let label = Self.string(row[0]) else { throw Invalid.data }
+                    let share = try Self.optional(row[1]) { Self.number($0).flatMap { (0...101).contains($0) ? $0 : nil } }
+                    return GPUProcessRow(id: Int32(index + 1), name: label, sharePct: share)
+                }
+            }
+            let coreValues = try Self.optional(fields["groups"], Self.coreGroups)
+            groups = coreValues?.map(\.0)
+            groupMeans = Dictionary(uniqueKeysWithValues: (coreValues ?? []).compactMap { group, mean in
+                mean.map { (group.group.coreIndices, $0) }
+            })
+            sensors = try Self.optional(fields["sensors"], Self.sensorRows)
+            if let value = fields["chip"] as? String { chip = Self.string(value); chipTemperature = nil }
+            else { chip = nil; chipTemperature = try Self.optional(fields["chip"], Self.integer(0...150)) }
+            thermal = try Self.optional(fields["thermal"]) { value in
+                switch value as? String {
+                case "normal", "nominal": return .nominal
+                case "elevated", "fair": return .fair
+                case "serious", "high": return .serious
+                case "critical": return .critical
+                default: return nil
+                }
+            }
+            watts = try Self.optional(fields["watts"]) { Self.number($0).flatMap { $0 >= 0 ? $0 : nil } }
+            count = try Self.optional(fields["count"], Self.integer(1...1_000_000))
+            processes = try Self.optional(fields["processes"], Self.processRows)
+        }
+
+        private static func optional<T>(_ raw: Any?, _ decode: (Any) throws -> T?) throws -> T? {
+            guard let raw, !(raw is NSNull) else { return nil }
+            guard let decoded = try decode(raw) else { throw Invalid.data }
+            return decoded
+        }
+
+        private static func sequence<T>(_ raw: Any?, count: Int, fn: (Any) -> T?) throws -> [T?]? {
+            try optional(raw) { value in
+                guard let rows = value as? [Any], rows.count == count else { throw Invalid.data }
+                return try rows.map { try optional($0, fn) }
+            }
+        }
+
+        private static func number(_ value: Any) -> Double? {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite else { return nil }
+            return number.doubleValue
+        }
+
+        private static func percentage(_ value: Any) -> Double? {
+            number(value).flatMap { (0...100).contains($0) ? $0 : nil }
+        }
+
+        private static func integer(_ range: ClosedRange<Int>) -> (Any) -> Int? {
+            { number($0).flatMap(Int.init(exactly:)).flatMap { range.contains($0) ? $0 : nil } }
+        }
+
+        private static func string(_ value: Any) -> String? {
+            guard let text = value as? String, !text.isEmpty, text.utf8.count <= 2048,
+                  !text.utf8.contains(0) else { return nil }
+            return text
+        }
+
+        private static func coreGroups(_ value: Any) throws -> [(CoreGroupLoad, Double?)]? {
+            guard let rows = value as? [[String: Any]], rows.count <= 3 else { throw Invalid.data }
+            var first = 0
+            var names = Set<String>()
+            return try rows.map { row in
+                guard let loads = row["loads"] as? [Any], !loads.isEmpty, first + loads.count <= 64 else { throw Invalid.data }
+                let name = try optional(row["name"], string)
+                if let name, !["Super", "Performance", "Efficiency"].contains(name) || !names.insert(name).inserted {
+                    throw Invalid.data
+                }
+                let indexes = Array(first..<(first + loads.count))
+                first += loads.count
+                let frequency = try optional(row["mhz"]) { number($0).flatMap { (0...10_000).contains($0) ? $0 : nil } }
+                let state: FrequencyState = frequency.map { $0 == 0 ? .idle : .mhz($0) } ?? .unavailable
+                let precise = try loads.map { try optional($0, percentage) }
+                let item = CoreGroupLoad(group: CoreGroup(name: name, count: loads.count, coreIndices: indexes),
+                                         loads: precise.map { $0.map { Int($0.rounded()) } }, frequency: state)
+                return (item, SocGroupSummary.mean(precise))
+            }
+        }
+
+        private static func sensorRows(_ value: Any) throws -> [SensorReading]? {
+            guard let rows = value as? [String: Any] else { throw Invalid.data }
+            let keys: [String: SensorKind] = ["cpu": .pCores, "p": .pCores, "performance": .pCores,
+                                              "e": .eCores, "efficiency": .eCores, "gpu": .gpu, "bat": .battery,
+                                              "battery": .battery, "wifi": .wireless, "wireless": .wireless,
+                                              "ssd": .ssd, "chg": .charger, "charger": .charger]
+            var domains = Set<SensorKind>()
+            return try rows.keys.sorted().map { key in
+                guard let kind = keys[key], domains.insert(kind).inserted else { throw Invalid.data }
+                return SensorReading(kind: kind, celsius: try optional(rows[key], integer(0...150)))
+            }
+        }
+
+        private static func processRows(_ value: Any) throws -> [Process]? {
+            guard let rows = value as? [[String: Any]], rows.count <= 8 else { throw Invalid.data }
+            var tokens = Set<String>()
+            return try rows.enumerated().map { index, row in
+                guard let token = row["token"].flatMap(string), tokens.insert(token).inserted,
+                      let name = row["name"].flatMap(string) else { throw Invalid.data }
+                func enabled(_ key: String) throws -> Bool {
+                    try optional(row[key]) { value in
+                        guard let bool = value as? NSNumber, CFGetTypeID(bool) == CFBooleanGetTypeID() else { return nil }
+                        return bool.boolValue
+                    } ?? false
+                }
+                let path = try optional(row["path"], string)
+                let owner = try optional(row["owner"], string)
+                let cpu = try optional(row["cpu"]) { number($0).flatMap { $0 >= 0 ? $0 : nil } }
+                let bytes = try optional(row["bytes"]) { number($0).flatMap(Int64.init(exactly:)).flatMap { $0 >= 0 ? $0 : nil } }
+                return Process(id: processID(index), token: Self.recordToken(token), name: name, cpu: cpu, bytes: bytes,
+                               detail: ProcDetail(path: path, owner: owner),
+                               capabilities: try SocActionCapabilities(canQuit: enabled("normal"), canForce: enabled("force")))
+            }
+        }
+
+        private static func recordToken(_ string: String) -> UUID {
+            let hash = string.utf8.reduce(UInt64(0xcbf29ce484222325)) { ($0 ^ UInt64($1)) &* 0x100000001b3 }
+            let text = String(format: "%016llx", hash)
+            return UUID(uuidString: "00000000-0000-4000-\(text.prefix(4))-\(text.suffix(12))")!
+        }
+    }
+}
 
 enum VisualFixture {
     /// HARNESS-REDESIGN-RETARGET: test hook. The offscreen snapshot suite cannot add a launch argument to its

@@ -24,7 +24,7 @@ extension AppModel {
         // SOC-DETAILS: GPU history of the same 61 instants and the reference page-tick state (the page's `.task` must
         // not overwrite it: `applyFixture` locks the sampler).
         gpuHistory = d.gpuHistory.map { ($0.0, VisualFixture.gpuUnavailableRequested ? nil : $0.1) }
-        socLive.applyFixture(d.socLive)
+        socLive.applyFixture(Self.withFixtureMeans(d.socLive))
         report = d.report
         assessment = d.assessment
         history.applyFixture(d.history)
@@ -98,7 +98,13 @@ extension AppModel {
         } else {
             installStorageFakes(state: "", sizes: VisualFixture.folderSizes())
         }
+        if let fixture = SocR18Fixture.launch() { applySocR18Fixture(fixture) }
     }
+    var socFixtureRevealSections: Bool { socR18Fixture?.state == "home-tile" }
+    var socFixtureReturnsHome: Bool { socR18Fixture?.state == "return" }
+    var socInitialProcessHover: Bool { socR18Fixture?.state == "hover" && socR18Fixture?.interactive == false }
+    var socInitialProcessPress: Bool { socR18Fixture?.state == "press" && socR18Fixture?.interactive == false }
+    var socInitialProcessFocus: Bool { socR18Fixture?.state == "focus" && socR18Fixture?.interactive == false }
 
     /// SOC-DETAILS §2.7: one SoC page variant on top of the reference fixture (`applyVisualFixture` first). Each option
     /// maps to a `socLive.applyFixture`, `applyFixtureCPU` or `applyFixtureThermal` call, so the launch arguments and
@@ -121,7 +127,244 @@ extension AppModel {
         let history = VisualFixture.socHistory(o, cpu: cpuHistory, gpu: gpuHistory)
         cpuHistory = history.cpu
         gpuHistory = history.gpu
-        socLive.applyFixture(VisualFixture.socLive(o))
+        socLive.applyFixture(Self.withFixtureMeans(VisualFixture.socLive(o)))
+    }
+
+    var socFixtureDestination: Destination? {
+        guard let fixture = socR18Fixture else { return nil }
+        if fixture.startsOnHome { return .home }
+        let processStates = ["list", "all", "short", "long", "partial", "busy-process", "list-wait", "empty", "sort",
+                             "live", "open", "view-only", "confirm", "exit", "stale", "hover", "press", "focus", "click"]
+        return Destination(.cpu, focus: processStates.contains(fixture.state) ? .procs : nil)
+    }
+
+    var socFixtureTransport: SocActionTransport? { socR18Fixture?.transport }
+    var socFixtureSteppingAvailable: Bool { socR18Fixture?.canStep == true }
+    var socGPUIsExplicitlyIdle: Bool { socR18Fixture?.state == "idle-gpu" }
+    var socFixtureHasCombinedCPU: Bool { socR18Fixture?.record?.presentsCombinedCPU == true }
+    var socInitialCoreDisclosure: Bool { ["per-core", "m3", "m5", "pro", "desktop", "many", "untyped", "idle-core",
+                                         "missing-core"].contains(socR18Fixture?.state ?? "") }
+    var socInitialMemorySort: Bool { socR18Fixture?.state == "sort" && socR18Fixture?.interactive == false }
+    var socInitialAllProcesses: Bool { socR18Fixture?.state == "all" && socR18Fixture?.interactive == false }
+    var socInitialConfirmation: Bool { socR18Fixture?.state == "confirm" && socR18Fixture?.interactive == false }
+    var socInitialChartTogether: Bool { socR18Fixture?.state == "together" }
+    var socInitialChartSample: Bool { ["pin", "inspect"].contains(socR18Fixture?.state ?? "") }
+    var socInitialChartPin: Bool { socR18Fixture?.state == "pin" }
+    var socInitialCompactWarning: Bool { socR18Fixture?.state == "compact-alert" }
+    var socInitialAlertFocus: Bool { socR18Fixture?.state == "alert-target" }
+    var socFixtureSolid: Bool { socR18Fixture?.state == "solid" }
+    var socFixtureReducedMotion: Bool { socR18Fixture?.state == "still" }
+    var socFixtureIncreasedContrast: Bool { ["ic-light", "ic-dark"].contains(socR18Fixture?.state ?? "") }
+    var socFixtureIsDark: Bool? {
+        switch socR18Fixture?.state {
+        case "dark", "ic-dark": return true
+        case "light", "ic-light": return false
+        default: return nil
+        }
+    }
+    var socInitialProcessResult: (String, SocActionOutcome)? {
+        guard let fixture = socR18Fixture, fixture.seedsExit else { return nil }
+        let outcome: SocActionOutcome = switch fixture.result {
+        case .exited: .exited
+        case .present: .stillPresent
+        case .denied: .permissionDenied
+        case .refused: .refused
+        case .unknown: .unreadable(nil)
+        case .replaced: .stale
+        }
+        return ("Xcode", outcome)
+    }
+
+    var socInitialProcessPID: Int32? {
+        guard let fixture = socR18Fixture else { return nil }
+        if fixture.interactive && ["open", "stale"].contains(fixture.state) { return nil }
+        switch fixture.state {
+        case "exit" where fixture.interactive: return fixture.processRows.first?.id.pid
+        case "long", "open", "confirm", "stale": return fixture.processRows.first?.id.pid
+        case "view-only": return fixture.processRows.first(where: { !$0.capabilities.canQuit && !$0.capabilities.canForce })?.id.pid
+        default: return nil
+        }
+    }
+
+    func advanceSocFixture() {
+        guard var fixture = socR18Fixture, fixture.canStep, fixture.step < 100_000 else { return }
+        fixture.step += 1
+        applySocR18Fixture(fixture, pinLocale: false)
+    }
+
+    @discardableResult
+    func removeExitedSocFixtureProcess(_ id: SocProcessID) -> Bool {
+        guard var fixture = socR18Fixture, fixture.recordDeparture(id) else { return false }
+        publishFixtureProcesses(fixture)
+        socR18Fixture = fixture
+        return true
+    }
+
+    func applySocR18Fixture(_ fixture: SocR18Fixture, pinLocale: Bool = true) {
+        socR18Fixture = fixture
+        if pinLocale, let locale = fixture.locale { L10nStore.shared.language = locale == "ru" ? .ru : .en }
+        let state = fixture.state
+        let record = fixture.record
+        let now = fixture.now
+        fixtureNow = now
+        lastSampleAt = now
+        let reading = ["first", "reading", "disabled"].contains(state)
+        let noGPU = state == "no-gpu" || reading
+        let busyRun = fixture.high && fixture.step != 1
+        let temp: Int? = switch state {
+        case "warm": 102
+        case "serious": 103
+        case "critical": 104
+        case "unknown", "first", "reading", "disabled": nil
+        default: 48
+        }
+        var options = VisualFixture.SocFixtureOptions()
+        let thermal: ThermalLevel? = switch state {
+        case "elevated": .fair
+        case "serious": .serious
+        case "critical": .critical
+        case "unknown", "first", "disabled": nil
+        default: .nominal
+        }
+        options.sensors = switch state {
+        case "first", "sensors-pending": .notYet
+        case "chip": .chipOnly
+        case "parts": .otherOnly
+        case "few-parts": .partial
+        case "no-reading": .noData
+        case "no-sensors": .unavailable
+        case "idle-gpu": .gpuIdle
+        default: .reference
+        }
+        var live = VisualFixture.socLive(options)
+        if fixture.desktop {
+            report.battery = nil
+            battery = nil
+            live.powerW = nil
+            if case .rows(let sensors) = live.sensors { live.sensors = .rows(sensors.filter { $0.kind != .battery }) }
+        }
+        if state == "unknown" || state == "first" { live.powerW = nil }
+        if state == "few-parts", case .rows(let sensors) = live.sensors {
+            live.sensors = .rows(sensors.filter { $0.kind == .wireless || $0.kind == .ssd })
+        }
+        if let record, record.has("sensors") {
+            live.sensors = record.sensors.map(SensorsState.rows) ?? .unavailable
+        }
+        if let record, record.has("watts") { live.powerW = record.watts }
+        if let record, record.has("clients") {
+            live.gpuRows = record.clients.map { $0.isEmpty ? .empty : .rows($0) } ?? .unavailable
+        } else {
+            if noGPU { live.gpuRows = .unavailable; live.gpuCoreCount = nil }
+            if state == "gpu-empty" { live.gpuRows = .empty }
+            if state == "tiny-zero" {
+                live.gpuRows = .rows([GPUProcessRow(id: 1, name: "Renderer", sharePct: 0.2),
+                                      GPUProcessRow(id: 2, name: "WindowServer", sharePct: 0)])
+            }
+            if state == "dominant" {
+                live.gpuRows = .rows([GPUProcessRow(id: 1, name: "Renderer", sharePct: 64.8),
+                                      GPUProcessRow(id: 2, name: "WindowServer", sharePct: 8.2)])
+            }
+        }
+        live.cores = coreFixture(fixture, fallback: live.cores ?? [], busy: busyRun)
+        live.coreLoadsFailed = state == "offline"
+        live.hasCoreReading = !reading
+        live = Self.withFixtureMeans(live)
+        if let record, record.has("groups") { live.groupMeans = record.groupMeans }
+        socLive.applyFixture(live)
+        socTempC = record?.has("chip") == true && record?.chip == nil ? record?.chipTemperature : temp
+        applyFixtureThermal(record?.has("thermal") == true ? record?.thermal : thermal)
+        load = record?.has("averages") == true ? record?.averages : reading ? nil : [1.27, 1.64, 1.08]
+
+        func cpuFraction(at index: Int) -> Double? {
+            if reading { return nil }
+            if state == "failure" {
+                if index == (fixture.interactive ? 1 : 0) { return nil }
+                if fixture.interactive && index == 2 { return 0 }
+            }
+            if fixture.high && index != 1 { return 86.3 }
+            if state == "normal" { return 14.3 }
+            return 20 + sin(Double(index) * 0.31) * 8 + Double(abs(index % 9))
+        }
+        func gpuShare(at index: Int) -> Int? {
+            if noGPU { return nil }
+            if state == "dominant" && index >= 0 { return 92 }
+            return 24 + index % 9
+        }
+        let total = cpuFraction(at: fixture.step)
+        cpu = record?.has("cpu") == true ? record?.cpu : total.map {
+            CPUUsage(user: $0 * 0.78, sys: $0 * 0.22, idle: 100 - $0)
+        }
+        gpuUtil = record?.has("gpu") == true ? record?.gpu : gpuShare(at: fixture.step)
+        let timeline = record?.has("history") == true ? record?.history ?? [] :
+            (reading ? [0] : Array(-60...0)).map { relative -> (TimeInterval, Double?, Int?) in
+                let instant = fixture.step + relative
+                return (Double(relative) * 2, cpuFraction(at: instant), gpuShare(at: instant))
+            }
+        cpuHistory = timeline.compactMap { relative, cpu, _ in cpu.map { (now.addingTimeInterval(relative), $0) } }
+        gpuHistory = timeline.map { relative, _, gpu in (now.addingTimeInterval(relative), gpu) }
+
+        var stateBlock = BlockState(.cpu, createdAt: now.addingTimeInterval(-6))
+        if !reading {
+            stateBlock.begin(at: now.addingTimeInterval(-3), showsLoading: true)
+            if total == nil { stateBlock.fail(.noReading) }
+            else { stateBlock.succeed(at: now) }
+        }
+        let since: Date? = busyRun ? now.addingTimeInterval(fixture.step == 0 ? -120 : -Double(fixture.step - 2) * 2) : nil
+        applyFixtureCPU(stateBlock, highSince: since)
+        publishFixtureProcesses(fixture)
+    }
+
+    private func coreFixture(_ fixture: SocR18Fixture, fallback: [CoreGroupLoad], busy: Bool) -> [CoreGroupLoad] {
+        if let record = fixture.record, record.has("groups") { return record.groups ?? [] }
+        let shapes: [(String?, Int)] = switch fixture.model {
+        case "m5": [("Super", 4), ("Efficiency", 6)]
+        case "pro": [("Super", 6), ("Performance", 12)]
+        case "m6", "desktop": [("Super", 2), ("Performance", 4), ("Efficiency", 6)]
+        case "many": [("Performance", 16), ("Efficiency", 4)]
+        case "untyped", "unknown": [(nil, 8)]
+        default: []
+        }
+        var first = 0
+        let coreGroups = shapes.isEmpty ? fallback.map(\.group) : shapes.map { name, count in
+            defer { first += count }
+            return CoreGroup(name: name, count: count, coreIndices: Array(first..<(first + count)))
+        }
+        return coreGroups.enumerated().map { groupIndex, group in
+            let clock: FrequencyState
+            if group.name == "Super" || group.name == nil || fixture.state == "missing-clock" { clock = .unavailable }
+            else if fixture.state == "idle-core" && groupIndex == 0 { clock = .idle }
+            else { clock = .mhz(group.name == "Efficiency" ? 1270 : 3950) }
+            let loads: [Int?] = group.coreIndices.enumerated().map { offset, core in
+                if ["offline", "reading", "first", "disabled"].contains(fixture.state) { return nil }
+                if fixture.state == "missing-core" && groupIndex == 0 && offset == 0 { return nil }
+                if fixture.state == "idle-core" && groupIndex == 0 { return 0 }
+                return busy ? 82 + (core * 7) % 16 : 3 + (core * 7 + fixture.step) % 27
+            }
+            return CoreGroupLoad(group: group, loads: loads, frequency: clock)
+        }
+    }
+
+    private func publishFixtureProcesses(_ fixture: SocR18Fixture) {
+        let rows = fixture.processRows.map(\.entry)
+        func withRanks(_ ordered: [ProcEntry]) -> [ProcEntry] {
+            ordered.enumerated().map { index, entry in
+                var row = entry
+                row.rank = index + 1
+                return row
+            }
+        }
+        topCPU = withRanks(rows.rankedByCPU())
+        topMem = withRanks(rows.rankedByMem())
+        processCount = fixture.count
+        processesSampled = fixture.state != "first" && fixture.state != "list-wait"
+    }
+
+    private static func withFixtureMeans(_ input: SocLiveFixture) -> SocLiveFixture {
+        var fixture = input
+        for group in input.cores ?? [] {
+            fixture.groupMeans[group.group.coreIndices] = SocGroupSummary.mean(group.loads.map { $0.map(Double.init) })
+        }
+        return fixture
     }
 
     /// A CPU block that answered at the reference time, or one that failed 8 s later than its last good reading

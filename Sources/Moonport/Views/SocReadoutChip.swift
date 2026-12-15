@@ -45,22 +45,26 @@ struct SocReadoutChip: View {
     /// The page-bar state tag is showing (it is hidden in the OK state).
     let tagVisible: Bool
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     var body: some View {
         let r = SocReadout.make(socTempC: model.socTempC, thermal: model.thermal, powerW: model.socLive.powerW,
                                 narrow: narrow, tagVisible: tagVisible)
         let tempTone: CPUNoteTone = r.temperature.map { $0.zone == 2 ? .hot : ($0.zone == 1 ? .amber : .green) } ?? .green
         HStack(spacing: 0) {
             temperature(r.temperature, tone: tempTone)
+            divider
             if let th = r.thermal {
-                divider
                 thermal(th)
+            } else {
+                HStack(spacing: narrow ? 6 : 8) {
+                    SocThermalRail(step: -1, tone: DS3.muted, stepWidth: 7)
+                    Text("—").foregroundStyle(DS3.muted)
+                }
+                .segmentText().padding(.horizontal, narrow ? 10 : 12).help(L.socThermalUnknown)
             }
             divider
             power(r.power)
         }
-        .frame(height: 30)
+        .frame(height: 34)
         .background(Capsule().fill(DS3.field))
         .clipShape(Capsule())
         .ds3InsetRims(Capsule(), ring: DS3.line, ringWidth: 1)
@@ -80,18 +84,15 @@ struct SocReadoutChip: View {
     static let segmentWordLift = wordLift(size: 13, weight: .semibold)
 
     private var divider: some View {
-        Rectangle().fill(DS3.lineStrong).frame(width: 1)
+        Rectangle().fill(DS3.lineStrong).frame(width: 1, height: 17)
     }
-
-    private var tintAnimation: Animation? { .easeOut(duration: reduceMotion ? 0.12 : 0.2) }
 
     /// Calm segments have no fill. An attention segment gets the status-tag tint (26 % to 11 %); only its colour
     /// is animated, on a background that cannot change the segment's size.
     private func tint(_ tone: CPUNoteTone) -> some View {
         Color.clear
-            .ds3TintPanel(tone.fill, from: 0.26, to: 0.11, ring: nil, cornerRadius: 0)
+            .ds3TintPanel(tone.fill, from: 0.14, to: 0.14, ring: nil, cornerRadius: 0)
             .opacity(tone.isAttention ? 1 : 0)
-            .animation(tintAnimation, value: tone)
     }
 
     /// The value, then the word raised so its x-height middle is level with the digits' middle, as one Text.
@@ -101,43 +102,47 @@ struct SocReadoutChip: View {
     }
 
     private func temperature(_ t: SocReadout.Temperature?, tone: CPUNoteTone) -> some View {
-        HStack(spacing: 7) {
+        HStack(spacing: narrow ? 6 : 8) {
+            Text(L.socSensorChip).fontWeight(.medium).foregroundStyle(DS3.muted).offset(y: -0.75)
             if let t {
                 SocTemperatureGauge(zone: t.zone, markerX: t.markerX, width: 30)
                 temperatureText(t)
-                    .foregroundStyle(tone.ink)
+                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(tone.ink).offset(y: -0.75)
             } else {
                 Text("—").foregroundStyle(DS3.muted)
             }
         }
         .segmentText()
-        .padding(.horizontal, 12)
+        .padding(.horizontal, narrow ? 10 : 12)
         .frame(maxHeight: .infinity)
         .background { tint(tone) }
         .hoverTip(t == nil ? L.socTemperatureUnavailable : L.socTemperatureHelp)
     }
 
     private func thermal(_ th: SocReadout.Thermal) -> some View {
-        HStack(spacing: 7) {
+        HStack(spacing: narrow ? 6 : 8) {
             SocThermalRail(step: th.step, tone: th.tone.fill, stepWidth: 7)
-            Text(th.text).baselineOffset(Self.segmentWordLift).foregroundStyle(th.tone.ink)
+            Text(narrow ? th.word : L.socThermalPrefix + th.word).offset(y: -1.25).foregroundStyle(th.tone.ink)
         }
         .segmentText()
-        .padding(.horizontal, 12)
+        .padding(.horizontal, narrow ? 10 : 12)
         .frame(maxHeight: .infinity)
         .background { tint(th.tone) }
         .hoverTip(th.help)
     }
 
     private func power(_ p: SocReadout.Power) -> some View {
-        HStack(spacing: 7) {
+        HStack(spacing: narrow ? 6 : 8) {
+            Image(systemName: "bolt.fill").foregroundStyle(DS3.muted).accessibilityHidden(true)
             if let prefix = p.prefix {
                 Text(prefix).fontWeight(.medium).baselineOffset(Self.wordLift(size: 13, weight: .medium)).foregroundStyle(DS3.muted)
+                    .offset(y: -0.75)
             }
-            Text(p.value).foregroundStyle(p.available ? DS3.ink : DS3.muted)
+            Text(p.value).font(.system(size: 14, weight: .semibold)).foregroundStyle(p.available ? DS3.ink : DS3.muted)
+                .offset(y: -0.75)
         }
         .segmentText()
-        .padding(.horizontal, 12)
+        .padding(.horizontal, narrow ? 10 : 12)
         .frame(maxHeight: .infinity)
         .hoverTip(p.help)
     }
@@ -150,7 +155,8 @@ struct SocReadoutChip: View {
         } else {
             parts.append(L.socTemperatureUnavailable)
         }
-        if let th = r.thermal { parts.append(th.full) }
+        if let th = r.thermal { parts.append(L.socThermalPrefix + th.word) }
+        else { parts.append(L.socThermalUnknown) }
         parts.append(r.power.available ? "\(L.socPowerLabel) \(r.power.value)" : L.socPowerUnavailable)
         return parts.joined(separator: ", ")
     }
@@ -178,8 +184,9 @@ struct SocTemperatureGauge: View {
     let zone: Int
     let markerX: Double
     let width: CGFloat
-
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.socReducedMotion) private var fixtureMotion
+    @Environment(\.socFrozen) private var frozen
 
     private static let gap: CGFloat = 2
     private static let zoneColors: [Color] = [DS3.green, DS3.amber]
@@ -208,11 +215,14 @@ struct SocTemperatureGauge: View {
     var body: some View {
         let seg = Self.segmentWidths(width: width)
         let lit = Self.segment(markerX: markerX)
+        let moves = !reduceMotion && !fixtureMotion && !frozen
         HStack(spacing: Self.gap) {
             ForEach(0..<2, id: \.self) { i in
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
                     .fill(i == lit && zone == 2 ? DS3.hot : Self.zoneColors[i])
                     .opacity(i == lit ? 1 : 0.28)
+                    .animation(frozen ? nil : SocMotion.hover, value: lit)
+                    .animation(frozen ? nil : SocMotion.hover, value: zone)
                     .frame(width: i == 0 ? seg.normal : seg.warm, height: 4)
             }
         }
@@ -221,9 +231,9 @@ struct SocTemperatureGauge: View {
             RoundedRectangle(cornerRadius: 1)
                 .fill(DS3.ink)
                 .frame(width: 2, height: 10)
-                .background(RoundedRectangle(cornerRadius: 2.5).fill(DS3.glassStrong).frame(width: 5, height: 13))
+                .background(RoundedRectangle(cornerRadius: 2).fill(DS3.glassStrong).frame(width: 4, height: 12))
                 .offset(x: Self.markerCenter(markerX: markerX, width: width) - 1, y: -3)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: markerX)
+                .animation(moves ? SocMotion.data : nil, value: markerX)
         }
         .accessibilityHidden(true)
     }
@@ -237,12 +247,14 @@ struct SocThermalRail: View {
     let step: Int
     let tone: Color
     let stepWidth: CGFloat
+    @Environment(\.socFrozen) private var frozen
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(0..<4, id: \.self) { i in
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
                     .fill(i <= step ? tone : DS3.track)
+                    .animation(frozen ? nil : SocMotion.hover, value: step)
                     .frame(width: stepWidth, height: 4)
             }
         }

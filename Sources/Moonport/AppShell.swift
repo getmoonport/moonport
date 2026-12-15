@@ -4,6 +4,7 @@
 // apply. This file may read `VisualFixture.isRequested`; views may not (EngineBoundaryTests).
 import AppKit
 import Observation
+import Security
 
 extension AppActions {
     /// The real actions, wired once in `MoonportApp.init`.
@@ -13,6 +14,90 @@ extension AppActions {
             let hasWindow = NSApp.windows.contains { !($0 is NSPanel) && $0.isVisible }
             if !hasWindow { NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: .init()) }
         })
+}
+
+/// Keeps the actual application object across inspection and dispatch. A new
+/// lookup of the same PID cannot substitute a different launch.
+private final class SocRunningApplication: SocNativeApplicationHandle, @unchecked Sendable {
+    let application: NSRunningApplication
+    let identity: SocNativeLaunchIdentity
+
+    init(application: NSRunningApplication, identity: SocNativeLaunchIdentity) {
+        self.application = application
+        self.identity = identity
+    }
+
+    func matches(_ other: any SocNativeApplicationHandle) -> Bool {
+        guard let other = other as? SocRunningApplication else { return false }
+        return application == other.application && identity == other.identity
+    }
+}
+
+enum SocNativeActions {
+    static let transport = SocActionTransport(mode: .native, inspect: { id in
+        ProcessInspector.inspect(id, applicationEvidence: evidence)
+    }, send: { action, target in
+        guard case .native(let native) = target, let handle = native as? SocRunningApplication else {
+            return .permissionDenied
+        }
+        let application = handle.application
+        // The transport revalidates and enters the sender synchronously. Use the captured launch handle.
+        let accepted = action == .quit ? application.terminate() : application.forceTerminate()
+        return accepted ? .sent : .refused
+    }, verify: { ProcessInspector.lookup($0) })
+
+    private static func evidence(_ id: SocProcessID, _ executable: String) -> (any SocNativeApplicationHandle)? {
+        guard let application = NSRunningApplication(processIdentifier: id.pid), application.processIdentifier == id.pid,
+              !application.isTerminated,
+              application.isFinishedLaunching, application.activationPolicy == .regular,
+              NSWorkspace.shared.runningApplications.contains(application),
+              let identifier = application.bundleIdentifier, !identifier.isEmpty, !identifier.hasPrefix("com.apple."),
+              let bundle = application.bundleURL?.resolvingSymlinksInPath().standardizedFileURL,
+              let path = executablePath(application.executableURL), let launchedAt = application.launchDate else { return nil }
+        let userApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
+        let startedAt = Double(id.startSeconds) + Double(id.startMicroseconds) / 1_000_000
+        guard executablePath(URL(fileURLWithPath: executable)) == path,
+              path.hasPrefix(bundle.path + "/Contents/MacOS/"), bundle.pathExtension == "app",
+              bundle.path.hasPrefix("/Applications/") || bundle.path.hasPrefix(userApps + "/"),
+              abs(launchedAt.timeIntervalSince1970 - startedAt) < 1,
+              isUnsandboxedCaller(), let signature = thirdPartySignature(pid: id.pid),
+              application.processIdentifier == id.pid else { return nil }
+        let identity = SocNativeLaunchIdentity(executable: path, launchedAt: launchedAt, bundle: bundle,
+                                               bundleIdentifier: identifier, signingIdentifier: signature.identifier,
+                                               codeHash: signature.hash)
+        return SocRunningApplication(application: application, identity: identity)
+    }
+
+    private static func executablePath(_ url: URL?) -> String? {
+        url?.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    static func isUnsandboxedCaller() -> Bool {
+        guard let task = SecTaskCreateFromSelf(nil) else { return false }
+        var error: Unmanaged<CFError>?
+        let setting = SecTaskCopyValueForEntitlement(task, "com.apple.security.app-sandbox" as CFString, &error)
+        guard error?.takeRetainedValue() == nil else { return false }
+        return setting == nil || (setting as? Bool) == false
+    }
+
+    private static func thirdPartySignature(pid: Int32) -> (identifier: String, hash: Data)? {
+        var code: SecCode?
+        var staticCode: SecStaticCode?
+        var apple: SecRequirement?
+        var information: CFDictionary?
+        let attributes = [kSecGuestAttributePid as String: pid] as CFDictionary
+        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess, let code,
+              SecCodeCheckValidity(code, [], nil) == errSecSuccess,
+              SecRequirementCreateWithString("anchor apple" as CFString, [], &apple) == errSecSuccess,
+              let apple, SecCodeCheckValidity(code, [], apple) == errSecCSReqFailed,
+              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
+              SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation),
+                                            &information) == errSecSuccess,
+              let signing = information as? [String: Any],
+              let identifier = signing[kSecCodeInfoIdentifier as String] as? String, !identifier.isEmpty,
+              let hash = signing[kSecCodeInfoUnique as String] as? Data, !hash.isEmpty else { return nil }
+        return (identifier, hash)
+    }
 }
 
 /// The AppKit side of AppModel's pause/resume (SPEC §1.4). Observes app activate/resign and window

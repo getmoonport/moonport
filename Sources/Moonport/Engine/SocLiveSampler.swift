@@ -143,6 +143,7 @@ struct SocReaders: Sendable {
 /// Fixture-only values for `SocLiveSampler.applyFixture(_:)` (the visual fixture defines the dataset).
 struct SocLiveFixture {
     var cores: [CoreGroupLoad]?
+    var groupMeans: [[Int]: Double] = [:]
     var coreLoadsFailed = false
     /// False = the page just opened and no reading has been published (cells show no value).
     var hasCoreReading = true
@@ -158,6 +159,8 @@ final class SocLiveSampler {
     /// Core groups with loads and frequency. nil until the setup (topology) has run: a few milliseconds after the
     /// page opens, before the first baseline.
     private(set) var cores: [CoreGroupLoad]? = nil
+    /// Unrounded group means, keyed by the group's ordered hardware indices.
+    private(set) var groupMeans: [[Int]: Double] = [:]
     /// True when the tick call failed: the card shows the group headings with empty tracks and the note (3.1).
     private(set) var coreLoadsFailed = false
     /// True once a reading has been published since the page opened (a baseline pass does not count): tells "no reading
@@ -211,32 +214,41 @@ final class SocLiveSampler {
 
     /// The page tick. Run it from the page's `.task`; cancelling it (page unmount) ends it and drops the baselines.
     func run() async {
-        guard !isFixtureLocked else { return }
+        guard !isFixtureLocked, !isRunning else { return }
         isRunning = true
         // D1: a reopened page never shows one frame of the previous visit (resetToNotYet in the exit path).
-        defer { isRunning = false; baseline = nil; resetToNotYet() }
+        defer {
+            isRunning = false
+            baseline = nil
+            if !isFixtureLocked { resetToNotYet() }
+        }
         await setup()
+        guard !Task.isCancelled, !isFixtureLocked else { return }
         resetToNotYet()
-        while !Task.isCancelled {
+        while !Task.isCancelled, !isFixtureLocked {
             if isPaused() {
                 // D1: the last values stay on screen until the fresh reading; the baselines do not.
                 baseline = nil
+                if !groupMeans.isEmpty { groupMeans = [:] }
                 await time.sleep(.seconds(1))
                 continue
             }
             if baseline == nil {
                 let pass = await readPass()
+                guard !Task.isCancelled, !isFixtureLocked else { break }
+                if isPaused() { continue }
                 baseline = (pass, time.now())
                 publishBaseline(pass)
                 await time.sleep(.seconds(1))
             } else {
                 await time.sleep(.seconds(max(1, interval())))
             }
-            guard !Task.isCancelled else { break }
+            guard !Task.isCancelled, !isFixtureLocked else { break }
             if isPaused() { continue }   // the top of the loop drops the baseline
             let pass = await readPass()
             let at = time.now()
-            guard !Task.isCancelled else { break }
+            guard !Task.isCancelled, !isFixtureLocked else { break }
+            if isPaused() { continue }
             if let base = baseline { publish(pass, since: base.pass, dt: at.timeIntervalSince(base.at)) }
             baseline = (pass, at)
         }
@@ -252,10 +264,11 @@ final class SocLiveSampler {
         guard !didSetup else { return }
         let readers = self.readers
         let (topology, coreCount) = await offMain { (readers.topology(), readers.gpuCoreCount()) }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !isFixtureLocked else { return }
         didSetup = true
         groups = topology
-        if gpuCoreCount != coreCount { gpuCoreCount = coreCount }
+        let positiveCount = coreCount.flatMap { $0 > 0 ? $0 : nil }
+        if gpuCoreCount != positiveCount { gpuCoreCount = positiveCount }
     }
 
     /// What the cores card draws. While `cores` is nil (the off-main setup has not finished) it is the not-yet shape
@@ -296,6 +309,7 @@ final class SocLiveSampler {
     /// A reopened page starts from the not-yet state, never from numbers of an earlier visit (D1).
     private func resetToNotYet() {
         lastSensorValues = [:]
+        if !groupMeans.isEmpty { groupMeans = [:] }
         if sensors != .notYet { sensors = .notYet }
         guard let groups else { return }
         let initial = Self.notYetGroups(groups)
@@ -334,7 +348,7 @@ final class SocLiveSampler {
         if case .rows(let rows) = next {
             for r in rows {
                 if let slot = gpuRowSlots[r.id] {
-                    if !SocDisplay.sameOnScreen(slot.row, r) { slot.row = r }
+                    if slot.row != r { slot.row = r }
                 } else {
                     gpuRowSlots[r.id] = SocGPURowSlot(row: r)
                 }
@@ -361,19 +375,23 @@ final class SocLiveSampler {
 
         // Per-core load. A failed call on either side is a failed call (3.1), shown as empty tracks.
         var failed = false
-        var loads: [Int?] = []
+        var loads: [Double?] = []
         if let prev = base.ticks, let cur = pass.ticks {
-            loads = CoreLoadReader.usage(prev: prev, cur: cur)
+            loads = CoreLoadReader.preciseUsage(prev: prev, cur: cur)
+            failed = prev.count != cur.count
         } else {
             failed = true
         }
+        var means: [[Int]: Double] = [:]
         let next: [CoreGroupLoad]? = groups.map { groups in
             groups.map { group in
-                CoreGroupLoad(group: group,
-                              loads: group.coreIndices.map { $0 < loads.count ? loads[$0] : nil },
-                              frequency: frequencyState(for: group, in: pass.frequency))
+                let members = group.coreIndices.map { loads.indices.contains($0) ? loads[$0] : nil }
+                means[group.coreIndices] = SocGroupSummary.mean(members)
+                return CoreGroupLoad(group: group, loads: members.map { $0.map { Int($0.rounded()) } },
+                                     frequency: frequencyState(for: group, in: pass.frequency))
             }
         }
+        if groupMeans != means { groupMeans = means }
         if coreLoadsFailed != failed { coreLoadsFailed = failed }
         if !hasCoreReading { hasCoreReading = true }
         if !SocDisplay.sameOnScreen(cores, next) { setCores(next) }
@@ -389,7 +407,8 @@ final class SocLiveSampler {
         } else {
             rows = .unavailable
         }
-        if !SocDisplay.sameOnScreen(gpuRows, rows) { setGPURows(rows) }
+        // The raw share can move a marker or change the scale while the displayed tenth is unchanged.
+        if gpuRows != rows { setGPURows(rows) }
 
         // Power: a failed read is "—" on this update, not the last value (D16).
         if !SocDisplay.sameOnScreen(powerW, pass.power, decimals: SocDisplay.powerDecimals) { powerW = pass.power }
@@ -416,7 +435,9 @@ final class SocLiveSampler {
     /// Fixture only (`-visualFixture`): publishes the given state without running the tick.
     func applyFixture(_ f: SocLiveFixture) {
         isFixtureLocked = true
+        baseline = nil
         setCores(f.cores)
+        groupMeans = f.groupMeans
         coreLoadsFailed = f.coreLoadsFailed
         hasCoreReading = f.hasCoreReading
         setGPURows(f.gpuRows)

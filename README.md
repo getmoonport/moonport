@@ -290,6 +290,10 @@ MIT — see [`LICENSE`](LICENSE).
 
 ## Acknowledgments
 
+For the SoC redesign, rdskcm directed the work and reviewed the running app.
+ChatGPT (Moonport Design) contributed the design. OpenAI Codex assisted with
+implementation, review and verification.
+
 Nearly all of the code was written from scratch for this project — nothing
 else was copied from elsewhere. One narrow technical technique was adapted
 from open-source prior art:

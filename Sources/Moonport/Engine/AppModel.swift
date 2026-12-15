@@ -42,10 +42,52 @@ final class AppModel {
     var socTempC: Int? = nil
     /// GPU-UTILIZATION: whole-machine GPU load %, `Device Utilization %` of the IOAccelerator entry (undocumented key),
     /// sampled by the fast task next to socTempC. nil = unavailable — the SoC page and the Home SoC cell show «—».
-    var gpuUtil: Int? = nil
+    var gpuUtil: Int? = nil {
+        didSet {
+            if (oldValue == nil) != (gpuUtil == nil) { updateSocGPUAvailability() }
+        }
+    }
     /// SOC-DETAILS D6: the GPU load kept next to `cpuHistory` for the SoC page's 2-minute chart. Appended on every fast
     /// tick (nil allowed: a nil reading breaks only the GPU line), trimmed to 61 samples (D5).
-    var gpuHistory: [(Date, Int?)] = []
+    var gpuHistory: [(Date, Int?)] {
+        get { gpuSamples }
+        set {
+            gpuSamples = newValue
+            // Fixture and bulk replacements may include repeated timestamps. Keep the last attempt at each instant.
+            let end = now(or: newValue.last?.0 ?? lastSampleAt)
+            let window = end.addingTimeInterval(-SocChartModel.windowSeconds)...end
+            var seen = Set<Date>()
+            lastGPUReadingOffset = newValue.reversed().enumerated().first { _, sample in
+                window.contains(sample.0) && seen.insert(sample.0).inserted && sample.1 != nil
+            }?.offset
+            updateSocGPUAvailability()
+        }
+    }
+    private var gpuSamples: [(Date, Int?)] = []
+    @ObservationIgnored private var lastGPUReadingOffset: Int?
+    private(set) var socGPUAvailable = false
+    @ObservationIgnored let socChartCache = SocChartCache()
+
+    /// The fast pass appends one current attempt. Its register signal changes only at availability edges.
+    func recordGPUSample(_ reading: Int?, at time: Date) {
+        Self.appendTrimmed(&gpuSamples, (time, reading))
+        if reading != nil { lastGPUReadingOffset = 0 }
+        else if let offset = lastGPUReadingOffset {
+            lastGPUReadingOffset = offset + 1 < gpuSamples.count ? offset + 1 : nil
+        }
+        if gpuUtil != reading { gpuUtil = reading }
+        updateSocGPUAvailability()
+    }
+
+    private func updateSocGPUAvailability() {
+        let hasRecentReading = lastGPUReadingOffset.map { offset in
+            let end = now(or: gpuSamples.last?.0 ?? lastSampleAt)
+            let age = end.timeIntervalSince(gpuSamples[gpuSamples.count - offset - 1].0)
+            return (0...SocChartModel.windowSeconds).contains(age)
+        } ?? false
+        let available = gpuUtil != nil || hasRecentReading
+        if socGPUAvailable != available { socGPUAvailable = available }
+    }
     /// THERMAL-STATE: macOS thermal state from ProcessInfo, updated by thermalStateDidChangeNotification (no polling).
     private(set) var thermal: ThermalLevel? = nil
     var topCPU: [ProcEntry] = []
@@ -56,7 +98,41 @@ final class AppModel {
     var processesSampled = false
     /// REDESIGN-CPU: start of the current run of CPU samples >= CPULoad.highUsagePct; nil when the latest sample is below it.
     private(set) var cpuHighSince: Date? = nil
-    @ObservationIgnored private var lastCPUSampleAt: Date? = nil
+    private(set) var lastCPUSampleAt: Date? = nil
+    var socReadingAt: Date { fixtureNow ?? lastCPUSampleAt ?? .distantPast }
+    var socR18Fixture: SocR18Fixture?
+    @ObservationIgnored private var socPageOwners: Set<UUID> = []
+    @ObservationIgnored private var socPageSamplerTask: Task<Void, Never>?
+    var socUsesFixture: Bool { socActionMode == .fixture }
+    var socChipName: String? { socR18Fixture == nil ? headerSystem?.chip : socR18Fixture?.chip }
+    var socActiveCPUCount: Int {
+        if socUsesFixture { return socLive.coreSlots?.reduce(0) { $0 + $1.group.count } ?? 8 }
+        return ncpu
+    }
+
+    /// A rapid re-entry waits for the previous sampler to relinquish its
+    /// baseline. Multiple visible windows share that one sampler.
+    func attachSocPage(_ owner: UUID) {
+        guard socPageOwners.insert(owner).inserted, socPageOwners.count == 1 else { return }
+        let closing = socPageSamplerTask
+        socPageSamplerTask = Task { [weak self] in
+            await closing?.value
+            guard !Task.isCancelled, let self else { return }
+            await self.socLive.run()
+        }
+    }
+
+    func detachSocPage(_ owner: UUID) {
+        guard socPageOwners.remove(owner) != nil, socPageOwners.isEmpty else { return }
+        socPageSamplerTask?.cancel()
+    }
+    var socCurrentCPU: CPUUsage? {
+        guard case .ok = cpuBlock.phase else { return nil }
+        return cpu
+    }
+    var socWarningMinutes: Int? {
+        SocWarning.resolve(phase: cpuBlock.phase, cpu: socCurrentCPU, since: cpuHighSince, sampleAt: socReadingAt)
+    }
     var lastSampleAt: Date = .init()
     /// REDESIGN-FOUNDATION: per-block loading / ok / failed state (Engine/BlockState.swift), read
     /// through `blockState(_:)`. One property per block so a view observing one is not
@@ -87,6 +163,9 @@ final class AppModel {
     /// Re-entrancy guard for `refreshProcessesNow()`, true while a manual process-list
     /// refresh is in flight — mirrors `smart.refreshNow()`'s guard.
     var processesRefreshing = false
+    @ObservationIgnored private var processRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var processSampleSequence: UInt64 = 0
+    @ObservationIgnored private var publishedProcessSample: UInt64 = 0
 
     /// HIDDEN-CONTENT-WORK: Home's attention-card action state (`AdviceActionDispatch`, a Views type) must outlive the
     /// card, because Home is unmounted while a page is open and an empty-Trash may still be running in Finder; the model
@@ -305,8 +384,9 @@ final class AppModel {
     /// `dataDirectory`: tests pass a temporary folder so the model never touches the real Application Support folder; the app passes nothing.
     /// `passCollect`: tests pass a fake pass; the app passes nothing.
     /// `readClaudeStatus`: tests pass a fake Claude log reader; the app passes nothing.
+    /// `socReaders`: tests can supply deterministic collectors for the visible SoC page.
     init(dataDirectory: URL? = nil, actions: AppActions = .none, settings: AppSettings? = nil, time: TimeSource = .live,
-         passCollect: PassCollect? = nil, readClaudeStatus: ClaudeStatusRead? = nil) {
+         passCollect: PassCollect? = nil, readClaudeStatus: ClaudeStatusRead? = nil, socReaders: SocReaders = .live) {
         let settings = settings ?? .shared
         self.settings = settings
         self.actions = actions
@@ -366,7 +446,7 @@ final class AppModel {
         history = HistoryController(host: reportHost, time: time,
                                     deps: .live(directory: url.deletingLastPathComponent(), settings: settings))
         socLive = SocLiveSampler(interval: { settings.fastIntervalSeconds },
-                                 isPaused: { link.model?.isPaused ?? true }, time: time)
+                                 isPaused: { link.model?.isPaused ?? true }, time: time, readers: socReaders)
         if let countedAt = st.folderSizesCountedAt { foldersBlock.succeed(at: countedAt) }   // cached count = last good
         // ARCH-SETTINGS-PATH: the one write path — any change of an assessment setting re-assesses this model.
         settings.onAssessmentSettingsChange = { [weak self] old in self?.assessmentSettingsChanged(from: old) }
@@ -513,6 +593,10 @@ final class AppModel {
         lastCPUSampleAt = t
     }
 
+    func beginFastCPUSample(priming: Bool) {
+        beginBlock(.cpu, showsLoading: priming)
+    }
+
     @ObservationIgnored private var thermalObserver: NSObjectProtocol?
 
     // MARK: - Lifecycle (SPEC §4 contract)
@@ -563,7 +647,7 @@ final class AppModel {
                 // it, then resume back on the main actor (this Task inherited MainActor
                 // isolation from start(), so resuming the continuation lands here).
                 let readsDisk = self.diskSchedule.shouldRead(now: self.time.now())
-                self.beginBlock(.cpu)
+                self.beginFastCPUSample(priming: !self.fastSamplePrimed)
                 self.beginBlock(.memory)
                 let (snap, socTempC, gpuUtil, pressure): (LiveSnapshot, Int?, Int?, MemoryPressureLevel?) = await withCheckedContinuation { continuation in
                     DispatchQueue.global(qos: .userInitiated).async {
@@ -603,7 +687,6 @@ final class AppModel {
                 if readsDisk { self.diskSampledAt = snap.t; if self.gate.logsTransitions { print("disk: read at \(snap.t)") } }
                 if self.battery != snap.battery { self.battery = snap.battery }
                 if self.socTempC != socTempC { self.socTempC = socTempC }
-                if self.gpuUtil != gpuUtil { self.gpuUtil = gpuUtil }
                 if self.memPressure != pressure { self.memPressure = pressure }
                 self.lastSampleAt = snap.t
                 if let cpu = snap.cpu {
@@ -611,7 +694,7 @@ final class AppModel {
                     Self.appendTrimmed(&self.cpuHistory, (snap.t, cpu.user + cpu.sys))
                 }
                 // SOC-DETAILS D6: one memory append, no new system call. A failed GPU read is kept as nil (a gap).
-                Self.appendTrimmed(&self.gpuHistory, (snap.t, gpuUtil))
+                self.recordGPUSample(gpuUtil, at: snap.t)
                 apply.end()
                 // `self.report` is a partial during a collect and a partial must never be
                 // assessed — it would resurrect the header churn (V2-HEADER-CHURN). But the
@@ -648,6 +731,7 @@ final class AppModel {
                 // sampleProcesses() is async and suspends while `/bin/ps` and `/usr/bin/top`
                 // run (and, on the FIRST tick only, while it sleeps 0.6 s to prime its CPU
                 // baseline) — it runs on the global executor, not the main thread.
+                let sequence = self.nextProcessSampleSequence()
                 let procsSp = PerfSignposts.begin(PerfSignposts.liveSlowProcs)
                 let procs = await CommandRunner.$qos.withValue(.utility) {
                     if reprime { procBox.value.resetDeltaBaselines() }
@@ -661,12 +745,7 @@ final class AppModel {
                 guard !Task.isCancelled else { return }
 
                 let apply = PerfSignposts.begin(PerfSignposts.liveSlowApply)
-                if self.topCPU != procs.topCPU { self.topCPU = procs.topCPU }
-                if self.topMem != procs.topMem { self.topMem = procs.topMem }
-                if procs.processCount > 0, self.processCount != procs.processCount { self.processCount = procs.processCount }
-                if !self.processesSampled { self.processesSampled = true }
-                if self.topApps != procs.topApps { self.topApps = procs.topApps }
-                if self.procParseFailures != procs.parseFailures { self.procParseFailures = procs.parseFailures }
+                self.publishProcesses(procs, sequence: sequence)
                 if self.wakeHolders != wake.holders { self.wakeHolders = wake.holders }
                 if self.systemWakeHolders != wake.system { self.systemWakeHolders = wake.system }
                 if !self.wakeSampled { self.wakeSampled = true }
@@ -985,24 +1064,46 @@ final class AppModel {
     /// must not make the user wait 6 s) and is the only place where the window is
     /// not the display cadence.
     func refreshProcessesNow() {
-        guard !processesRefreshing else { return }
+        guard processRefreshTask == nil else { return }
+        processRefreshTask = startProcessRefresh()
+    }
+
+    private func startProcessRefresh() -> Task<Void, Never> {
         processesRefreshing = true
 
-        Task { [weak self] in
+        return Task { [weak self] in
             guard let self else { return }
-            defer { self.processesRefreshing = false }
+            defer {
+                self.processesRefreshing = false
+                self.processRefreshTask = nil
+            }
 
+            let sequence = self.nextProcessSampleSequence()
             let collectorBox = UncheckedSendableBox(LiveCollector())
             let procs = await collectorBox.value.sampleProcesses(limit: LiveCollector.topProcessCount)
             guard !Task.isCancelled else { return }
 
-            if self.topCPU != procs.topCPU { self.topCPU = procs.topCPU }
-            if self.topMem != procs.topMem { self.topMem = procs.topMem }
-            if procs.processCount > 0, self.processCount != procs.processCount { self.processCount = procs.processCount }
-            if !self.processesSampled { self.processesSampled = true }
-            if self.topApps != procs.topApps { self.topApps = procs.topApps }
-            if self.procParseFailures != procs.parseFailures { self.procParseFailures = procs.parseFailures }
+            self.publishProcesses(procs, sequence: sequence)
         }
+    }
+
+    func nextProcessSampleSequence() -> UInt64 {
+        processSampleSequence += 1
+        return processSampleSequence
+    }
+
+    func publishProcesses(_ procs: (topCPU: [ProcEntry], topMem: [ProcEntry], topApps: [AppMemory],
+                                    parseFailures: [ParseFailure], processCount: Int), sequence: UInt64) {
+        // Both collectors reserve their order before suspending, then commit the entire process result.
+        guard sequence > publishedProcessSample else { return }
+        publishedProcessSample = sequence
+        if topCPU != procs.topCPU { topCPU = procs.topCPU }
+        if topMem != procs.topMem { topMem = procs.topMem }
+        let count = SocRankState.retainedCount(processCount, sampled: procs.processCount)
+        if processCount != count { processCount = count }
+        if !processesSampled { processesSampled = true }
+        if topApps != procs.topApps { topApps = procs.topApps }
+        if procParseFailures != procs.parseFailures { procParseFailures = procs.parseFailures }
     }
 
     // MARK: - Window visibility (SAMPLER-OCCLUSION-GATE) — fed by AppActivityMonitor (AppShell.swift)
@@ -1031,6 +1132,42 @@ final class AppModel {
     /// proc_pidpath and the owner sysctl are cheap syscalls, but nothing here may ever block the UI.
     func processDetail(pid: Int32) async -> ProcDetail {
         await Task.detached { ProcessInspector.detail(pid: pid) }.value
+    }
+
+    private var socActionMode: SocActionTransport.Mode {
+        VisualFixture.isRequested || fixtureNow != nil ? .fixture : .native
+    }
+
+    func inspectSocProcess(_ id: SocProcessID, transport: SocActionTransport) async -> SocProcessInspection? {
+        guard transport.mode == socActionMode, !Task.isCancelled else { return nil }
+        let inspection = await Task.detached { transport.inspect(id) }.value
+        return Task.isCancelled ? nil : inspection
+    }
+
+    func requestSocProcess(_ action: SocAction, inspection: SocProcessInspection,
+                           confirmed: Bool = false, transport: SocActionTransport,
+                           dispatch: SocActionDispatch = SocActionDispatch(),
+                           onFixtureDeparture: (() -> Void)? = nil) async -> SocActionOutcome {
+        guard transport.mode == socActionMode, !Task.isCancelled else { return .cancelled }
+        let session = socR18Fixture?.session
+        let outcome = await transport.request(action, original: inspection, confirmed: confirmed, dispatch: dispatch)
+        guard outcome == .sent else { return outcome }
+
+        // Once sent, finish the independent check even if navigation discards the UI request.
+        let result = await Task {
+            await time.sleep(.seconds(1))
+            if transport.mode == .native, socActionMode == .native {
+                if let active = processRefreshTask { await active.value }
+                refreshProcessesNow()
+                await processRefreshTask?.value
+            }
+            return await Task.detached { transport.verifyExit(of: inspection.id) }.value
+        }.value
+        if result == .exited, transport.mode == .fixture, session == socR18Fixture?.session {
+            let removed = removeExitedSocFixtureProcess(inspection.id)
+            if removed && !Task.isCancelled { onFixtureDeparture?() }
+        }
+        return result
     }
 
     // MARK: - Report path

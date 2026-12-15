@@ -1,251 +1,268 @@
 // Views/SocChartCard.swift
-// SOC-DETAILS Stage 3 (3.1, 3.2; mockups/SoC.dc.html chart card, design 7.6): the 2-minute CPU and GPU chart in the
-// History chart family. The Swift Charts body depends on the two histories only and is rebuilt once per tick (D8,
-// gpu-per-frame): no hover state, no TimelineView, no animation. Hover is `SocChartHoverLayer` (Core Animation layers).
-
+// The fixed history lanes and their shared AppKit inspection overlay.
 import SwiftUI
 import Charts
 
-/// Full-width card: title, legend (CPU / GPU), then the chart (160 plot + 26 axis strip).
+enum SocChartMode: Hashable, CaseIterable {
+    case separate, together
+    @MainActor var title: String { self == .separate ? L.socChartSeparate : L.socChartTogether }
+}
+
 @MainActor
 struct SocChartCard: View {
     let model: AppModel
-    /// Pins the hover on a sample for the visual fixture (`HistoryHoverLayer` has the same parameter).
     var initialHover: Int? = nil
 
-    /// Reads `socChartSeries` here, so a tick evaluates it once; the page itself reads no live field.
     var body: some View {
-        let series = model.socChartSeries
-        DS3Card(title: L.socChartTitle, trailing: { SocChartLegend(gpuMissing: series.state == .gpuMissing) }) {
-            SocLoadChart(series: series, initialHover: initialHover)
-                .frame(height: 186)
+        let hasGPU = model.gpuUtil != nil || model.socChartReadiness.hasGPU
+        SocCard(title: hasGPU ? L.socChartTitle : L.socChartCPU) {
+            SocChartRegion(model: model, initialHover: initialHover, includeGPU: hasGPU)
         }
     }
 }
 
-/// Two items: a 14 × 3 swatch and the name (13 / 550). With no GPU value the GPU item is dimmed, reads "GPU —" and
-/// carries the "Not available" tip.
-struct SocChartLegend: View {
-    let gpuMissing: Bool
+/// An offscreen lane preserves the scroll geometry without observing or preparing the series.
+struct SocChartRegion: View {
+    let model: AppModel
+    var initialHover: Int? = nil
+    var seedTopCPU = false
+    var pinInitialHover = true
+    var mode: SocChartMode = .separate
+    let includeGPU: Bool
+    var interactions: SocPageInteractions? = nil
+    var enabled = true
 
-    var body: some View {
-        HStack(spacing: 16) {
-            item(color: DS3.s1, name: L.commonCPU)
-            if gpuMissing {
-                item(color: DS3.s6, name: L.commonGPU + " —")
-                    .opacity(0.45)
-                    .hoverTip(L.gpuNotAvailable)
-            } else {
-                item(color: DS3.s6, name: L.commonGPU)
-            }
-        }
-    }
-
-    private func item(color: Color, name: String) -> some View {
-        HStack(spacing: 7) {
-            RoundedRectangle(cornerRadius: 2, style: .continuous).fill(color).frame(width: 14, height: 3)
-            Text(name)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(DS3.inkSoft)
-                .lineLimit(1)
-        }
-    }
-}
-
-/// The three time labels under the plot, placed as in `mockups/SoC.dc.html:138,432`: left edge at 0, centred at the
-/// plot's middle, right edge at the plot's end. Static text: `Equatable`, so a sample tick does not run this body. The
-/// strip spans the plot, not the Y axis gutter: the Y labels are hard-sized to `gutter`, so the plot ends exactly there.
-private struct SocChartTimeLabels: View, Equatable {
-    let labels: [String]
+    @Environment(\.socInScrollViewport) private var scrollViewport
+    @State private var onScreen: Bool?
+    @State private var seeded = false
 
     var body: some View {
         Group {
-            if labels.count == 3 {
-                CentredToolbarLayout(spacing: 8) {
-                    label(labels[0])
-                    label(labels[1])
-                    label(labels[2])
-                }
-                .padding(.top, SocLoadChart.timeLabelTop)
-                .padding(.trailing, SocLoadChart.gutter)
-            }
-        }
-        .frame(height: SocLoadChart.stripHeight, alignment: .top)
-    }
-
-    private func label(_ text: String) -> some View {
-        Text(text).font(.system(size: 11.5)).foregroundStyle(DS3.muted).lineLimit(1)
-    }
-}
-
-/// The chart itself. Takes the already computed series; nothing in the `Chart` depends on the pointer.
-struct SocLoadChart: View {
-    let series: SocChartSeries
-    var initialHover: Int? = nil
-
-    /// Right gutter for the y labels, design 7.6.
-    static let gutter: CGFloat = 40
-    static let plotHeight: CGFloat = 160
-    /// The axis strip under the plot (design 7.6: plot 160 + strip 26).
-    static let stripHeight: CGFloat = 26
-    /// The top of the time labels below the plot (`mockups/SoC.dc.html:138`: top 166 on a 160 plot).
-    static let timeLabelTop: CGFloat = 6
-    /// How far the hover view reaches below the plot, so the pointer keeps hovering over the labels.
-    static let hoverReachBelowPlot: CGFloat = 18
-    private static let gridValues: [Double] = [0, 25, 50, 75, 100]
-    private static let labelledValues: Set<Double> = [0, 50, 100]
-
-    private var drawsMarks: Bool { series.state != .collecting && series.state != .unavailable }
-    private var gpuLines: [SocChartSegment] { drawsMarks ? series.gpu.filter { !$0.isDot } : [] }
-    private var cpuLines: [SocChartSegment] { drawsMarks ? series.cpu.filter { !$0.isDot } : [] }
-    private var dots: [(id: String, point: SocChartPoint, color: Color)] {
-        guard drawsMarks else { return [] }
-        return series.gpu.filter(\.isDot).map { ($0.id, $0.points[0], DS3.s6) }
-            + series.cpu.filter(\.isDot).map { ($0.id, $0.points[0], DS3.s1) }
-    }
-
-    /// Total chart body height: 160 plot + 26 axis strip.
-    static let bodyHeight: CGFloat = plotHeight + stripHeight
-
-    /// Fade between the wait / unavailable line and the drawn chart. Fires only when `drawsMarks` flips (the value
-    /// below), never on a data tick (D8). Opacity only; Reduce Motion keeps it (`reduce-motion`).
-    private var swapAnimation: Animation? { DS3Motion.isFrozen ? nil : .easeOut(duration: 0.25) }
-
-    var body: some View {
-        ZStack {
-            if drawsMarks {
-                chart.transition(.opacity)
+            if enabled && (onScreen ?? !scrollViewport) {
+                plot
             } else {
-                message.transition(.opacity)
+                Color.clear.accessibilityHidden(true)
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: Self.bodyHeight)
-        .animation(swapAnimation, value: drawsMarks)
+        .frame(height: (includeGPU ? SocLoadChart.plotHeight : SocLoadChart.cpuOnlyHeight) + SocLoadChart.stripHeight)
+        .onScrollVisibilityChange(threshold: 0.001) { onScreen = $0 }
+    }
+
+    private var plot: some View {
+        let series = model.socChartSeries
+        let seed = seeded ? nil : initialHover ?? (seedTopCPU ? SocChartModel.topCPUIndex(series.hoverSamples) : nil)
+        return SocLoadChart(series: series, initialHover: seed, pinInitialHover: pinInitialHover,
+                            mode: mode, includeGPU: includeGPU, interactions: interactions,
+                            onInitialHover: { seeded = true })
+    }
+}
+
+struct SocLoadChart: View {
+    let series: SocChartSeries
+    var initialHover: Int? = nil
+    var pinInitialHover = true
+    var mode: SocChartMode = .separate
+    var includeGPU = true
+    var interactions: SocPageInteractions? = nil
+    var onInitialHover: () -> Void = {}
+
+    static let gutter: CGFloat = 44
+    static let laneHeight: CGFloat = 87
+    static let laneGap: CGFloat = 18
+    static let cpuOnlyHeight: CGFloat = 135
+    static let plotHeight: CGFloat = 192
+    static let stripHeight: CGFloat = 26
+    static let bodyHeight = plotHeight + stripHeight
+    private var chartHeight: CGFloat { includeGPU ? Self.plotHeight : Self.cpuOnlyHeight }
+    private var combined: Bool { includeGPU && mode == .together }
+
+    /// Keep isolated samples visible and mark the latest point of each series.
+    static func markedPoints(in segments: [SocChartSegment]) -> [SocChartPoint] {
+        segments.compactMap { segment in
+            guard segment.isDot || segment.id == segments.last?.id else { return nil }
+            return segment.points.last
+        }
+    }
+
+    @Environment(\.colorSchemeContrast) private var systemContrast
+    @Environment(\.ds3ContrastOverride) private var contrastOverride
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.socReducedMotion) private var fixtureMotion
+    @Environment(\.socFrozen) private var frozen
+    private var contrast: ColorSchemeContrast { contrastOverride ?? systemContrast }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if series.state == .collecting {
+                SocWait().frame(height: chartHeight)
+            } else if series.state == .unavailable {
+                Text(L.socUnavailable).foregroundStyle(DS3.muted)
+                    .frame(maxWidth: .infinity).frame(height: chartHeight)
+            } else {
+                plots
+            }
+            if series.state != .collecting && series.state != .unavailable {
+                timeLabels
+            } else {
+                Color.clear.frame(height: Self.stripHeight).accessibilityHidden(true)
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("soc-chart")
     }
 
-    private var chart: some View {
-        VStack(spacing: 0) {
-            plot
-            SocChartTimeLabels(labels: series.xLabels).equatable()
+    private var timeLabels: some View {
+        CentredToolbarLayout(spacing: 8) {
+            ForEach(series.xLabels, id: \.self) { label in
+                Text(label).font(.system(size: 11.5)).foregroundStyle(DS3.muted).monospacedDigit().lineLimit(1)
+            }
+        }
+        .padding(.trailing, Self.gutter)
+        .padding(.top, 9)
+        .frame(height: Self.stripHeight, alignment: .top)
+        .accessibilityHidden(true)
+    }
+
+    private var plots: some View {
+        let moves = !reduceMotion && !fixtureMotion && !frozen
+        let plot = SocChartPlot(series: series, combined: combined, includeGPU: includeGPU, contrast: contrast).equatable()
+        return Group {
+            if moves {
+                plot.keyframeAnimator(initialValue: 1.0, trigger: combined) { content, opacity in
+                    content.opacity(opacity)
+                } keyframes: { _ in
+                    MoveKeyframe(0.65)
+                    LinearKeyframe(1.0, duration: 0.17, timingCurve: .easeOut)
+                }
+            } else {
+                plot
+            }
+        }
+        .overlay(alignment: .leading) {
+            GeometryReader { geometry in
+                let frame = CGRect(x: 0, y: 0, width: geometry.size.width, height: chartHeight)
+                SocChartHoverLayer(frame: hoverFrame(in: frame), samples: series.hoverSamples,
+                                   reduceMotion: true, initialHover: initialHover,
+                                   pinInitialHover: pinInitialHover, now: series.windowEnd,
+                                   includeGPU: includeGPU, interactions: interactions)
+                    .onAppear { if initialHover != nil { onInitialHover() } }
+            }
+            .padding(.trailing, Self.gutter)
         }
     }
 
-    private var plot: some View {
-        Chart {
-            // Areas first, then lines, GPU under CPU in each (mockup order).
-            ForEach(gpuLines) { seg in area(seg, DS3.s6) }
-            ForEach(cpuLines) { seg in area(seg, DS3.s1) }
-            ForEach(gpuLines) { seg in line(seg, DS3.s6) }
-            ForEach(cpuLines) { seg in line(seg, DS3.s1) }
-            ForEach(dots, id: \.id) { d in
-                PointMark(x: .value("t", d.point.t), y: .value("v", d.point.v))
-                    .symbol(Circle())
-                    .symbolSize(CGSize(width: 5, height: 5))
-                    .foregroundStyle(d.color)
+    private func hoverFrame(in plot: CGRect) -> SocChartHoverFrame {
+        let points = series.hoverSamples
+        let separate = includeGPU && !combined
+        let cpuHeight = separate ? Self.laneHeight : chartHeight
+        let gpuOffset = separate ? Self.laneHeight + Self.laneGap : 0
+        return SocChartHoverFrame(plot: plot,
+            xs: points.map { plot.width * $0.t.timeIntervalSince(series.windowStart) / SocChartModel.windowSeconds },
+            cpuYs: points.map { $0.cpu.map { cpuHeight * (1 - $0 / 100) } },
+            gpuYs: points.map { sample in includeGPU ? sample.gpu.map { gpuOffset + cpuHeight * (1 - $0 / 100) } : nil },
+            laneGap: separate ? Self.laneHeight...gpuOffset : nil)
+    }
+}
+
+/// Opacity motion leaves the marks and lane scales at their current inputs.
+private struct SocChartPlot: View, Equatable {
+    let series: SocChartSeries
+    let combined: Bool
+    let includeGPU: Bool
+    let contrast: ColorSchemeContrast
+
+    var body: some View {
+        VStack(spacing: SocLoadChart.laneGap) {
+            if combined {
+                lane(cpu: series.cpu, gpu: series.gpu, height: SocLoadChart.plotHeight)
+            } else {
+                lane(cpu: series.cpu, gpu: [], height: includeGPU ? SocLoadChart.laneHeight : SocLoadChart.cpuOnlyHeight)
+                if includeGPU { lane(cpu: [], gpu: series.gpu, height: SocLoadChart.laneHeight) }
             }
         }
-        .chartXScale(domain: series.windowStart...series.windowEnd)
-        .chartYScale(domain: 0...100)
-        .chartLegend(.hidden)
-        .chartYAxis {
-            AxisMarks(position: .trailing, values: Self.gridValues) { v in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 1)).foregroundStyle(DS3.line)
-                AxisValueLabel(horizontalSpacing: 0) {
-                    if let d = v.as(Double.self), Self.labelledValues.contains(d) {
-                        Text(L.homePercent(String(Int(d))))
-                            .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(DS3.muted)
-                            .frame(width: Self.gutter, alignment: .trailing)
+    }
+
+    private func lane(cpu: [SocChartSegment], gpu: [SocChartSegment], height: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            Chart {
+                ForEach([0, 50, 100], id: \.self) { level in
+                    RuleMark(y: .value("%", level)).foregroundStyle(contrast == .increased ? DS3.lineStrong : DS3.line)
+                }
+                if combined {
+                    ForEach([25, 75], id: \.self) { level in
+                        RuleMark(y: .value("%", level)).foregroundStyle(DS3.line)
                     }
                 }
+                ForEach([30.0, 60.0, 90.0], id: \.self) { step in
+                    RuleMark(x: .value("t", series.windowStart.addingTimeInterval(step)))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 4]))
+                        .foregroundStyle(contrast == .increased ? DS3.lineStrong : DS3.line)
+                }
+                ForEach(gpu) { area($0, DS3.s6) }
+                ForEach(cpu) { area($0, DS3.s1) }
+                ForEach(gpu) { signal($0, SocPalette.gpuStroke, dashed: combined) }
+                ForEach(cpu) { signal($0, DS3.s1, dashed: false) }
+                endpoints(SocLoadChart.markedPoints(in: gpu), color: SocPalette.gpuStroke)
+                endpoints(SocLoadChart.markedPoints(in: cpu), color: DS3.s1)
             }
-        }
-        // No Swift Charts X axis on purpose. The tick dates here change with every sample, and Charts kept the objects of
-        // every old tick until the app quit (about 30 KB/s while the page was open). The labels are `SocChartTimeLabels`.
-        .chartXAxis(.hidden)
-        .chartOverlay { proxy in Hover(proxy: proxy, samples: series.hoverSamples, initialHover: initialHover) }
-        .frame(height: Self.plotHeight)
-    }
+            .chartXScale(domain: series.windowStart...series.windowEnd, range: .plotDimension(padding: 0))
+            .chartYScale(domain: 0...100, range: .plotDimension(padding: 0))
+            .chartLegend(.hidden)
+            .chartXAxis(.hidden)
+            .chartYAxis(.hidden)
+            .accessibilityHidden(true)
 
-    // MARK: Marks
+            GeometryReader { geometry in
+                ForEach([100, 50, 0], id: \.self) { level in
+                    Text("\(level)%")
+                        .font(.system(size: 11.5)).foregroundStyle(DS3.muted).monospacedDigit()
+                        .frame(width: SocLoadChart.gutter, alignment: .trailing)
+                        .position(x: SocLoadChart.gutter / 2, y: geometry.size.height * (1 - CGFloat(level) / 100))
+                }
+            }
+            .frame(width: SocLoadChart.gutter)
+            .accessibilityHidden(true)
+        }
+        .frame(height: height)
+    }
 
     @ChartContentBuilder
-    private func area(_ seg: SocChartSegment, _ color: Color) -> some ChartContent {
-        ForEach(seg.points, id: \.t) { p in
-            // The fill ends at the domain floor (`chart-tooltip-facts`), which is 0 here.
-            AreaMark(x: .value("t", p.t), yStart: .value("v", 0), yEnd: .value("v", p.v),
-                     series: .value("segment", seg.id))
-                .interpolationMethod(.monotone)
-                .foregroundStyle(LinearGradient(
-                    stops: [.init(color: color.opacity(0.42), location: 0), .init(color: color.opacity(0.02), location: 1)],
-                    startPoint: .top, endPoint: .bottom))
+    private func area(_ segment: SocChartSegment, _ color: Color) -> some ChartContent {
+        if !segment.isDot {
+            ForEach(segment.points, id: \.t) { point in
+                AreaMark(x: .value("t", point.t), yStart: .value("%", 0), yEnd: .value("%", point.v),
+                         series: .value("segment", segment.id))
+                    .interpolationMethod(.monotone)
+                    .foregroundStyle(LinearGradient(colors: [color.opacity(combined ? 0.27 : 0.46), color.opacity(0.045)],
+                                                    startPoint: .top, endPoint: .bottom))
+            }
         }
     }
 
     @ChartContentBuilder
-    private func line(_ seg: SocChartSegment, _ color: Color) -> some ChartContent {
-        ForEach(seg.points, id: \.t) { p in
-            LineMark(x: .value("t", p.t), y: .value("v", p.v), series: .value("segment", seg.id))
-                .interpolationMethod(.monotone)
-                .foregroundStyle(color)
-                .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+    private func signal(_ segment: SocChartSegment, _ color: Color, dashed: Bool) -> some ChartContent {
+        if !segment.isDot {
+            ForEach(segment.points, id: \.t) { point in
+                LineMark(x: .value("t", point.t), y: .value("%", point.v), series: .value("segment", segment.id))
+                    .interpolationMethod(.monotone)
+                    .foregroundStyle(color)
+                    .lineStyle(StrokeStyle(lineWidth: contrast == .increased ? 2.6 : 2, lineCap: .round,
+                                           lineJoin: .round, dash: dashed ? [5, 4] : []))
+            }
         }
     }
 
-    // MARK: Empty states
-
-    /// Centred in the whole chart body (gutter and axis strip included): the wait line while collecting, "Not
-    /// available on this Mac" when neither series has a value. No grid, axes or marks (design 7.6).
-    @ViewBuilder
-    private var message: some View {
-        switch series.state {
-        case .collecting:
-            HStack(spacing: 10) {
-                DS3Spinner(role: .track, size: 14)
-                Text(L.commonCollectingData).font(.system(size: 13.5)).foregroundStyle(DS3.muted)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .unavailable:
-            Text(L.gpuNotAvailable).font(.system(size: 13.5)).foregroundStyle(DS3.muted)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .partial, .full, .gpuMissing:
-            EmptyView()
-        }
-    }
-
-    // MARK: Hover
-
-    /// Owns no state: converts the proxy into pixel positions once per layout and hands them to the Core Animation
-    /// overlay, so neither the Chart's marks nor any SwiftUI view update on hover (HISTORY-HOVER-COST pattern).
-    private struct Hover: View {
-        let proxy: ChartProxy
-        let samples: [SocChartSample]
-        let initialHover: Int?
-        @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-        var body: some View {
-            GeometryReader { geo in
-                // The label strip is a sibling below the Chart, so the view reaches past the Chart: the pointer keeps hovering there.
-                SocChartHoverLayer(frame: frame(geo), samples: samples, reduceMotion: reduceMotion, initialHover: initialHover)
-                    .padding(.bottom, -SocLoadChart.hoverReachBelowPlot)
-            }
-        }
-
-        /// nil when the plot frame or any sample position is unknown; then nothing is shown and hover ends.
-        private func frame(_ geo: GeometryProxy) -> SocChartHoverFrame? {
-            guard let a = proxy.plotFrame else { return nil }
-            let plot = geo[a]
-            var xs: [CGFloat] = [], cpuYs: [CGFloat?] = [], gpuYs: [CGFloat?] = []
-            xs.reserveCapacity(samples.count); cpuYs.reserveCapacity(samples.count); gpuYs.reserveCapacity(samples.count)
-            for s in samples {
-                guard let px = proxy.position(forX: s.t) else { return nil }
-                xs.append(plot.minX + px)
-                cpuYs.append(s.cpu.flatMap { proxy.position(forY: $0) }.map { plot.minY + $0 })
-                gpuYs.append(s.gpu.flatMap { proxy.position(forY: $0) }.map { plot.minY + $0 })
-            }
-            return SocChartHoverFrame(plot: plot, xs: xs, cpuYs: cpuYs, gpuYs: gpuYs)
+    @ChartContentBuilder
+    private func endpoints(_ points: [SocChartPoint], color: Color) -> some ChartContent {
+        ForEach(points, id: \.t) { point in
+            PointMark(x: .value("t", point.t), y: .value("%", point.v))
+                .symbol {
+                    Circle().fill(color)
+                        .overlay { Circle().strokeBorder(DS3.ink.opacity(contrast == .increased ? 1 : 0.42), lineWidth: 1.4) }
+                        .frame(width: 9, height: 9)
+                        .background { Circle().fill(contrast == .increased ? DS3.ink : DS3.glassStrong).padding(-1.8) }
+                }
         }
     }
 }

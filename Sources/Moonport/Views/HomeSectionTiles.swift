@@ -3,6 +3,7 @@
 // Every label, tag and figure comes from `HomeModel.tiles` (`shared-vocabulary`).
 
 import SwiftUI
+import AppKit
 
 @MainActor
 struct HomeSectionsHeader: View {
@@ -28,16 +29,43 @@ struct HomeSectionsGrid: View {
     let tier: WidthTier
     /// `false` only in the offscreen visual harness (see `homeEntrance`).
     var animatesEntrance = true
+    var socFocus: FocusState<SocHomeReturn.Origin?>.Binding? = nil
+    var socAccessibilityFocus: AccessibilityFocusState<SocHomeReturn.Origin?>.Binding? = nil
+    var socActive = true
+    @State private var lastSoc: HomeTile?
+    @State private var socOnScreen: Bool?
+    @Environment(\.ds3PointerTracker) private var tracker
+    @Environment(\.socInScrollViewport) private var scrollViewport
 
     var body: some View {
-        let tiles = HomeInput.tiles(model, narrow: tier.isNarrow)
+        let tiles = HomeInput.tiles(model, narrow: tier.isNarrow, includeSoc: socActive)
         // Equal columns (`equal-split-columns`) from a non-lazy layout: eight static tiles gain nothing from
         // laziness, and a lazy grid leaves the tiles below the fold out of the accessibility tree (the visual
         // and perf harnesses press `home-tile-*` by AX identifier without scrolling).
         EqualColumnsLayout(columns: tier.isNarrow ? 2 : 4, spacing: 16) {
             ForEach(Array(tiles.enumerated()), id: \.element.id) { i, tile in
-                HomeSectionTile(tile: tile) { router.navigate(to: tile.destination) }
-                    .homeEntrance(delay: 0.18 + 0.05 * Double(i), enabled: animatesEntrance)
+                Group {
+                    if tile.page == .cpu {
+                        if socActive {
+                            HomeSectionTile(tile: tile) {
+                                router.openSocFromHome(.sections, keyboard: NSApp.currentEvent?.type == .keyDown)
+                            }
+                            .homeSocFocus(.sections, focus: socFocus, accessibility: socAccessibilityFocus)
+                            .environment(\.ds3PointerTracker, (socOnScreen ?? !scrollViewport) ? tracker : nil)
+                            .onScrollVisibilityChange(threshold: 0.001) { socOnScreen = $0 }
+                            .onChange(of: tile, initial: true) { _, tile in lastSoc = tile }
+                        } else {
+                            HomeSectionTileBody(tile: lastSoc ?? tile, active: false)
+                                .environment(\.ds3PointerTracker, nil)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    } else {
+                        HomeSectionTile(tile: tile) { router.navigate(to: tile.destination) }
+                    }
+                }
+                .homeEntrance(delay: 0.18 + 0.05 * Double(i),
+                              enabled: animatesEntrance && (tile.page != .cpu || socActive))
             }
         }
     }
@@ -49,27 +77,41 @@ struct HomeSectionTile: View {
 
     var body: some View {
         Button(action: onOpen) {
-            VStack(alignment: .leading, spacing: 12) {
-                top
-                if tile.skeleton {
-                    HomeShimmerCapsule()
-                } else if let row = tile.socRow {
-                    HomeSocStatusRow(row: row)
-                } else {
-                    DS3Tag(tone: tile.tagTone.ds3Tag, text: tile.tagText).help(tile.tagText)
-                }
-                Spacer(minLength: 0)
-                kvGrid
-            }
-            .padding(18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 188)
-            .ds3GlassCard(cornerRadius: 30)
-            .homeHotRing(tile.hotRing)
+            HomeSectionTileBody(tile: tile).equatable()
+                .contentShape(Rectangle())
         }
-        .buttonStyle(DS3TileButtonStyle())
+        .homeEntryPress(soc: tile.page == .cpu)
         .accessibilityLabel(tile.accessibilityText)
         .accessibilityIdentifier("home-tile-\(tile.page.rawValue)")
+    }
+}
+
+private struct HomeSectionTileBody: View, Equatable {
+    let tile: HomeTile
+    var active = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            top
+            if tile.skeleton {
+                if active {
+                    HomeShimmerCapsule()
+                } else {
+                    Capsule().fill(DS3.track).frame(width: 96, height: 24).accessibilityHidden(true)
+                }
+            } else if let row = tile.socRow {
+                HomeSocStatusRow(row: row, active: active)
+            } else {
+                DS3Tag(tone: tile.tagTone.ds3Tag, text: tile.tagText).socHelp(tile.tagText, active: active)
+            }
+            Spacer(minLength: 0)
+            kvGrid
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: 188)
+        .ds3GlassCard(cornerRadius: 30)
+        .homeHotRing(tile.hotRing)
     }
 
     private var top: some View {
@@ -79,13 +121,13 @@ struct HomeSectionTile: View {
                 Text(tile.name)
                     .font(.system(size: 16, weight: .bold))
                     .lineLimit(1)
-                    .help(tile.name)
+                    .socHelp(tile.name, active: active)
                 Text(tile.sub)
                     .font(.system(size: 12.5))
                     .foregroundStyle(tile.subIsFailure ? DS3.hotInk : DS3.muted)
                     .monospacedDigit()
                     .lineLimit(1)
-                    .help(tile.sub)
+                    .socHelp(tile.sub, active: active)
             }
         }
     }
@@ -93,59 +135,45 @@ struct HomeSectionTile: View {
     private var kvGrid: some View {
         EqualColumnsLayout(columns: 2, spacing: 8) {
             ForEach(Array(tile.kvs.enumerated()), id: \.offset) { _, kv in
-                HomeMiniKV(kv: kv)
+                HomeMiniKV(kv: kv, helpEnabled: active)
             }
         }
     }
 }
 
-/// SOC-DETAILS 4.3 (design 7.13): the SoC tile's status row. Full width, height 30, radius 12, padding 0 x 12, gap 9:
-/// rail (or an 8 pt dot for high load), text 12.5 / 650, the right value 12.5 / 700. Calm is a field well with a 1 pt
-/// line ring, attention a 26 to 11 % tint with a 0.5 pt 45 % ring.
+/// The SoC tile's leading status capsule.
 struct HomeSocStatusRow: View {
     let row: HomeSocRow
+    var active = true
 
     var body: some View {
         switch row.kind {
         case .empty:
-            Color.clear.frame(height: 30)
-        case .thermal(let step, let text, let help):
-            content(help: help) { SocThermalRail(step: step, tone: row.textTone.fill, stepWidth: 9) } label: {
-                Text(text).baselineOffset(SocReadoutChip.wordLift(size: 12.5, weight: .semibold))
-            }
-        case .highLoad(let text, let help):
-            content(help: help) { Circle().fill(row.textTone.fill).frame(width: 7, height: 7) } label: { Text(text) }
+            Color.clear.frame(height: 23)
+        case .thermal(_, let text, let help), .highLoad(let text, let help), .status(let text, let help):
+            content(text, help: help)
         }
     }
 
-    private func content<Lead: View>(help: String, @ViewBuilder lead: () -> Lead, @ViewBuilder label: () -> Text) -> some View {
-        HStack(spacing: 9) {
-            lead()
-            label()
+    private func content(_ text: String, help: String) -> some View {
+        let capsule = HStack(spacing: 7) {
+            Circle().fill(row.rowTone.fill).frame(width: 7, height: 7)
+            Text(text)
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(row.textTone.ink)
                 .lineLimit(1)
-            Spacer(minLength: 0)
-            if let right = row.rightText {
-                Text(right)
-                    .font(.system(size: 12.5, weight: .bold))
-                    .monospacedDigit()
-                    .foregroundStyle(row.rightTone.ink)
-                    .lineLimit(1)
-            }
+                .offset(y: -1)
         }
-        .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity)
-        .frame(height: 30)
+        .padding(.horizontal, 11)
+        .frame(height: 23)
         .background {
-            if row.rowTone.isAttention {
-                Color.clear.ds3TintPanel(row.rowTone.fill, from: 0.26, to: 0.11, ring: 0.45, cornerRadius: 12)
-            } else {
-                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(DS3.field)
-                    .ds3InsetRims(RoundedRectangle(cornerRadius: 12, style: .continuous), ring: DS3.line, ringWidth: 1)
-            }
+            Capsule().fill(DS3.field)
+                .overlay { Capsule().fill(row.rowTone.fill.opacity(0.13)) }
         }
-        .hoverTip(help)
+        return Group {
+            if active { capsule.hoverTip(help) }
+            else { capsule }
+        }
     }
 }
 
@@ -225,6 +253,7 @@ struct HomeIconTile: View {
 /// Mini key/value cell of a tile (00 §4.5).
 struct HomeMiniKV: View {
     let kv: HomeKV
+    var helpEnabled = true
 
     private var valueColor: Color {
         switch kv.tone {
@@ -239,9 +268,9 @@ struct HomeMiniKV: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(kv.label).font(.system(size: 12, weight: .medium)).foregroundStyle(DS3.inkSoft)
-                .lineLimit(1).frame(height: 17.5).help(kv.label)
+                .lineLimit(1).frame(height: 17.5).socHelp(kv.label, active: helpEnabled)
             Text(kv.value).font(.system(size: 14.5, weight: .bold)).monospacedDigit()
-                .foregroundStyle(valueColor).lineLimit(1).frame(height: 21).help(kv.value)
+                .foregroundStyle(valueColor).lineLimit(1).frame(height: 21).socHelp(kv.value, active: helpEnabled)
         }
         .padding(.vertical, 8)
         .padding(.horizontal, 12)

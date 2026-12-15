@@ -19,6 +19,212 @@ private let eff = CoreGroup(name: "Efficiency", count: 4, coreIndices: [0, 1, 2,
 
 extension SerialTests {
     @MainActor struct SocPageModelTests {
+        private func withFixtureModel(time: TimeSource = .live,
+                                      _ body: (AppModel) async throws -> Void) async throws {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let suite = "SocPageModelTests.\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let model = AppModel(dataDirectory: directory, settings: AppSettings(defaults: defaults), time: time)
+            defer { model.stop() }
+            try await body(model)
+        }
+
+        @Test func staleProcessPublicationCannotReplaceANewerReport() async throws {
+            try await withFixtureModel { model in
+                let scheduled = model.nextProcessSampleSequence()
+                let manual = model.nextProcessSampleSequence()
+                let cpu = [ProcEntry(name: "CPU", cpu: 45, memBytes: 10, pid: 12)]
+                let memory = [ProcEntry(name: "Memory", cpu: 3, memBytes: 50, pid: 13)]
+                model.publishProcesses((cpu, memory, [], [], 412), sequence: manual)
+                model.publishProcesses(([], [], [], [], 413), sequence: scheduled)
+                #expect(model.topCPU == cpu && model.topMem == memory)
+                #expect(model.processCount == 412 && model.processesSampled)
+                model.publishProcesses(([], [], [], [], 0), sequence: model.nextProcessSampleSequence())
+                #expect(model.topCPU.isEmpty && model.topMem.isEmpty && model.processCount == 412)
+            }
+        }
+
+        @Test func cpuReprimeSuppressesTheLastSuccessAndWarning() async throws {
+            try await withFixtureModel { model in
+                model.applySocR18Fixture(try #require(SocR18Fixture(state: "high")))
+                #expect(model.socCurrentCPU != nil && model.socWarningMinutes == 2)
+                model.beginFastCPUSample(priming: true)
+                #expect(model.socCurrentCPU == nil && model.socWarningMinutes == nil)
+                #expect(model.cpuBlock.lastGoodAt != nil && model.cpuHighSince != nil)
+            }
+        }
+
+        @Test func fixturePlaybackPreservesReadingsForEveryOverlappingInstant() async throws {
+            try await withFixtureModel { model in
+                model.applySocR18Fixture(try #require(SocR18Fixture(state: "tiny-zero")))
+                guard case .rows(let clients) = model.socLive.gpuRows else {
+                    Issue.record("missing tiny and zero GPU clients")
+                    return
+                }
+                #expect(clients.map(\.sharePct) == [0.2, 0])
+                model.applySocR18Fixture(try #require(SocR18Fixture(state: "dominant")))
+                #expect(model.gpuUtil == 92 && model.gpuHistory.last?.1 == 92)
+                for state in ["high", "failure", "dominant"] {
+                    model.applySocR18Fixture(try #require(SocR18Fixture(state: state, interactive: true)))
+                    for step in 1...3 {
+                        let cpu = Dictionary(uniqueKeysWithValues: model.cpuHistory)
+                        let gpu = Dictionary(uniqueKeysWithValues: model.gpuHistory)
+                        let previous = model.socReadingAt
+                        model.advanceSocFixture()
+                        for (at, value) in model.cpuHistory where at <= previous { #expect(cpu[at] == value) }
+                        for (at, value) in model.gpuHistory where at <= previous { #expect(gpu[at] == .some(value)) }
+                        #expect(model.gpuUtil == model.gpuHistory.last?.1)
+                        if state == "failure", step == 1 { #expect(model.socCurrentCPU == nil) }
+                        if state == "failure", step == 2 { #expect(model.socCurrentCPU?.idle == 100) }
+                        if state == "failure", step == 3 { #expect(model.socCurrentCPU != nil) }
+                    }
+                }
+            }
+        }
+
+        @Test(arguments: ["exit", "stale"])
+        func fixtureExitCommitsAfterPresentationCancellation(state: String) async throws {
+            let (sent, markSent) = AsyncStream<Void>.makeStream()
+            var resume: CheckedContinuation<Void, Never>?
+            let time = TimeSource(now: { t0 }, sleep: { _ in
+                await withCheckedContinuation {
+                    resume = $0
+                    markSent.yield(())
+                }
+            })
+            try await withFixtureModel(time: time) { model in
+                let snapshot = try #require(SocR18Fixture(state: "exit"))
+                model.applySocR18Fixture(snapshot)
+                #expect(model.socInitialProcessResult?.1 == .exited && model.processCount == 411)
+                let arguments = ["-visualFixture", "-fixtureSocState", state, "-fixtureSocInteractive"]
+                let fixture = try #require(SocR18Fixture.launch(arguments))
+                model.applySocR18Fixture(fixture)
+                let id = try #require(fixture.processRows.first?.id)
+                #expect(model.socInitialProcessResult == nil && model.processCount == 412)
+                let transport = fixture.transport
+                let original = try #require(transport.inspect(id))
+                let request = Task {
+                    await model.requestSocProcess(.quit, inspection: original, transport: transport) {
+                        Issue.record("cancelled presentation received the verified departure")
+                    }
+                }
+                var iterator = sent.makeAsyncIterator()
+                _ = await iterator.next()
+                if state == "stale" {
+                    model.advanceSocFixture()
+                    #expect(model.processCount == 412 && !model.topCPU.contains { $0.instance == id })
+                }
+                request.cancel()
+                resume?.resume()
+                #expect(await request.value == .exited)
+                #expect(model.processCount == 411 && !model.topCPU.contains { $0.instance == id })
+                #expect(!model.topMem.contains { $0.instance == id } && !model.removeExitedSocFixtureProcess(id))
+                markSent.finish()
+            }
+        }
+
+        @Test func fixtureConfirmationAndRefusalHaveDistinctInputStarts() async throws {
+            try await withFixtureModel { model in
+                let snapshot = try #require(SocR18Fixture(state: "confirm"))
+                model.applySocR18Fixture(snapshot)
+                #expect(model.socInitialConfirmation && model.socInitialProcessPID != nil)
+                let interactive = try #require(SocR18Fixture(state: "confirm", result: .refused, interactive: true))
+                model.applySocR18Fixture(interactive)
+                #expect(!model.socInitialConfirmation && model.socInitialProcessPID != nil)
+                let id = try #require(interactive.processRows.first?.id)
+                let original = try #require(interactive.transport.inspect(id))
+                #expect(await interactive.transport.request(.force, original: original, confirmed: true) == .refused)
+                #expect(model.processCount == 412)
+            }
+        }
+
+        @Test(arguments: ["retain", "replace", "sort", "leave"])
+        func sentRequestOwnsItsCompletionAcrossProcessPublications(interaction: String) async throws {
+            let (sending, markSending) = AsyncStream<Void>.makeStream()
+            let (verifying, markVerifying) = AsyncStream<Void>.makeStream()
+            let release = DispatchSemaphore(value: 0)
+            var resume: CheckedContinuation<Void, Never>?
+            let time = TimeSource(now: { t0 }, sleep: { _ in
+                await withCheckedContinuation {
+                    resume = $0
+                    markVerifying.yield(())
+                }
+            })
+            try await withFixtureModel(time: time) { model in
+                let fixture = try #require(SocR18Fixture(state: "exit", interactive: true))
+                model.applySocR18Fixture(fixture)
+                let id = try #require(fixture.processRows.first?.id)
+                let original = try #require(fixture.transport.inspect(id))
+                let row = SocRankState.RowID.verified(id)
+                let replacement = SocProcessID(pid: id.pid, startSeconds: id.startSeconds + 1, startMicroseconds: 0)
+                let rankReplacement = ProcEntry(name: "Replacement", cpu: 40, memBytes: 90, pid: id.pid, instance: replacement)
+                let unrelated = ProcEntry(name: "Other", cpu: 18, memBytes: 30, pid: 99)
+                let transport = SocActionTransport(mode: .fixture, inspect: { _ in original }, send: { _, _ in
+                    markSending.yield(())
+                    guard release.wait(timeout: .now() + 5) == .success else {
+                        Issue.record("Timed out waiting for the process publication")
+                        markVerifying.finish()
+                        return .refused
+                    }
+                    return .sent
+                }, verify: { pid in
+                    #expect(pid == id.pid)
+                    return .known(.init(id: replacement, realUID: 501, effectiveUID: 501, isSystem: false))
+                })
+                var rank = SocRankState()
+                @MainActor func updateRank() {
+                    _ = rank.reduce(.update(cpu: model.topCPU, memory: model.topMem, sampledCount: model.processCount ?? 0))
+                }
+                updateRank()
+                _ = rank.reduce(.open(row))
+                _ = rank.reduce(.inspected(row, rank.requestGeneration, original))
+                _ = rank.reduce(.action(.quit))
+                let token = try #require(rank.request)
+                let task = Task {
+                    defer {
+                        markSending.finish()
+                        markVerifying.finish()
+                    }
+                    return await model.requestSocProcess(.quit, inspection: original, transport: transport,
+                                                         dispatch: token.dispatch)
+                }
+                var sends = sending.makeAsyncIterator()
+                _ = await sends.next()
+                model.publishProcesses(([unrelated], [unrelated], [], [], 414), sequence: model.nextProcessSampleSequence())
+                updateRank()
+                #expect(rank.inspectedID == nil && rank.request == token && !token.dispatch.wasSent)
+                #expect(rank.processCount == 414 && rank.rows.map(\.entry) == [unrelated])
+                release.signal()
+
+                var checks = verifying.makeAsyncIterator()
+                _ = await checks.next()
+                model.publishProcesses(([rankReplacement, unrelated], [unrelated, rankReplacement], [], [], 413),
+                                       sequence: model.nextProcessSampleSequence())
+                updateRank()
+                #expect(rank.request == token && token.dispatch.wasSent && rank.processCount == 413)
+                switch interaction {
+                case "replace": _ = rank.reduce(.open(.verified(replacement)))
+                case "sort": _ = rank.reduce(.sort(.mem))
+                case "leave":
+                    _ = rank.reduce(.hidden)
+                    task.cancel()
+                default: break
+                }
+
+                resume?.resume()
+                let outcome = await task.value
+                #expect(outcome == .exited)
+                _ = rank.reduce(.completion(token, outcome))
+                _ = rank.reduce(.completion(token, .stillPresent))
+                #expect(rank.result == (interaction == "retain" ? .exited : nil))
+                #expect(rank.request == nil)
+                #expect(rank.inspectedID == (interaction == "replace" ? .verified(replacement) : nil))
+            }
+        }
+
         // MARK: columns (design 7.5)
 
         @Test func columnsFourPerGroupAtEveryWidth() {
@@ -36,6 +242,57 @@ extension SerialTests {
             #expect(SocCoresCardModel.columns(count: 0, cellsArea: 500) == 1)
             #expect(SocCoresCardModel.columns(count: 2, cellsArea: 0) == 1)        // fit = max(1, 0) = 1 -> 2 rows of 1
             #expect(SocCoresCardModel.columns(count: 128, cellsArea: 1484) == 13)  // fit 13 -> 10 rows, no upper limit on n
+        }
+
+        @Test func independentTaskAndClientScales() {
+            #expect(SocUsageScale.tasks(values: [0, 2.34, .nan], cores: 8) == 8)
+            #expect(SocUsageScale.tasks(values: [8.01], cores: 8) == 9)
+            #expect(SocUsageScale.tasks(values: [0], cores: 0) == nil)
+            #expect(SocUsageScale.tasks(values: [-1, .infinity], cores: 8) == nil)
+            for (share, scale) in [(0.04, 1.0), (0.2, 1), (1, 1), (1.01, 10), (10, 10),
+                                   (10.01, 100), (100, 100), (101, 101)] {
+                #expect(SocUsageScale.clients(shares: [share, nil, .nan]) == scale)
+            }
+            #expect(SocUsageScale.clients(shares: [101.01, -1, .infinity, nil]) == nil)
+            #expect(SocUsageScale.clientMarker(share: 0.04, scale: 1) == nil)
+            #expect(SocUsageScale.clientMarker(share: 0.21, scale: 1) == 0.21)
+        }
+
+        @Test func groupMeanRoundsOnceForTheWholePercentLabel() {
+            let mean = SocGroupSummary.mean([42, 32, 19, 29])
+            #expect(mean == 30.5)
+            #expect(mean.map(SocGroupSummary.wholePercent) == 31)
+            #expect(SocGroupSummary.mean([0, 0]).map(SocGroupSummary.wholePercent) == 0)
+            #expect(SocGroupSummary.mean([100, 100]).map(SocGroupSummary.wholePercent) == 100)
+            for unavailable in [[50, nil], [50, .nan], [50, .infinity], [50, -1], [50, 101]] as [[Double?]] {
+                #expect(SocGroupSummary.mean(unavailable).map(SocGroupSummary.wholePercent) == nil)
+            }
+        }
+
+        @Test func chipIdentityQualifiesTheFullCPUCountInBothLanguages() {
+            #expect(AppLanguage.en.strings.socCPUCoreCount(1) == "1 CPU core")
+            #expect(AppLanguage.en.strings.socCPUCoreCount(8) == "8 CPU cores")
+            #expect(AppLanguage.ru.strings.socCPUCoreCount(1) == "1 ядро CPU")
+            #expect(AppLanguage.ru.strings.socCPUCoreCount(8) == "8 ядер CPU")
+        }
+
+        @Test func groupMeansUsePreciseTicksAndRequireEveryMember() {
+            let previous = CoreTicks(user: 0xFFFF_FFFF, system: 1, idle: 8, nice: 5)
+            let next = CoreTicks(user: 0, system: 2, idle: 12, nice: 6)
+            let loads = CoreLoadReader.preciseUsage(prev: [previous, previous], cur: [next, previous])
+            #expect(abs((loads[0] ?? 0) - 300.0 / 7) < 1e-10)
+            #expect(loads[1] == nil)
+            #expect(CoreLoadReader.preciseUsage(prev: [], cur: [next]) == [nil])
+            #expect(SocGroupSummary.mean(loads) == nil)
+            #expect(SocGroupSummary.mean([]) == nil)
+            #expect(SocGroupSummary.mean([49.6, 49.6, 50.6])?.rounded() == 50)
+            #expect(SocGroupSummary.mean([50, 50, 51]) != SocGroupSummary.mean([49.6, 49.6, 50.6]))
+            let levels = [PerfLevel(name: "Performance", count: 2), PerfLevel(name: "Efficiency", count: 2)]
+            let expected = [CoreGroup(name: "Performance", count: 2, coreIndices: [2, 3]),
+                            CoreGroup(name: "Efficiency", count: 2, coreIndices: [0, 1])]
+            #expect(CoreTopology.resolve(levels: levels, clusterLetters: ["E", "E", "P", "P"], ncpu: 4) == expected)
+            #expect(CoreTopology.resolve(levels: levels, clusterLetters: ["E", "S", "P", "P"], ncpu: 4)
+                    == CoreTopology.unknownGroup(ncpu: 4))
         }
 
         // MARK: readout chip
@@ -250,6 +507,35 @@ extension SerialTests {
             let s = SocChartModel.series(cpu: cpuSamples(count: 61, step: 2, endingAt: t0), gpu: [], now: t0, interval: 2)
             #expect(s.cpu.count == 1 && s.cpu[0].points.count == 61)
             #expect(s.windowStart == t0.addingTimeInterval(-120) && s.windowEnd == t0)
+        }
+
+        @Test func timelineBreaksIndependentlyAndPinRequiresTheSameSample() {
+            for interval in [2, 5, 10] {
+                let a = t0.addingTimeInterval(-Double(interval * 2))
+                let b = t0.addingTimeInterval(-Double(interval))
+                let cpu = [(a, 5.0), (t0, 40.0)]
+                let gpu: [(Date, Int?)] = [(a, 3), (b, 22), (t0, nil)]
+                let chart = SocChartModel.series(cpu: cpu, gpu: gpu, now: t0, interval: interval)
+                #expect(chart.cpu.map { $0.points.count } == [1, 1])
+                #expect(chart.gpu.map { $0.points.count } == [2])
+                #expect(chart.timeline.map(\.breakCPU) == [true, true, true])
+                #expect(chart.timeline.map(\.breakGPU) == [true, false, true])
+                let points = chart.hoverSamples
+                #expect(points.map(\.t) == [a, b, t0])
+                let pin = SocHistoryTimeline.nearest(to: a.addingTimeInterval(Double(interval) / 2), in: points)
+                #expect(pin?.t == a)
+                #expect(SocHistoryTimeline.movePin(pin, .next, in: points)?.t == b)
+                #expect(SocHistoryTimeline.retainedPin(pin, in: Array(points.dropFirst())) == nil)
+                #expect(SocHistoryTimeline.retainedPin(pin, in: [SocChartSample(t: a, cpu: 15, gpu: 3)]) == nil)
+            }
+        }
+
+        @Test func tooltipKeepsItsSideWhileThereIsSpace() {
+            typealias History = SocHistoryTimeline
+            #expect(History.placement(at: 110, plot: 0...200, boxWidth: 70, previous: .right).side == .right)
+            #expect(History.placement(at: 119, plot: 0...200, boxWidth: 70, previous: .right).side == .left)
+            let narrow = History.placement(at: 80, plot: 20...100, boxWidth: 120, previous: .right)
+            #expect(narrow.originX == 20 && narrow.width == 80)
         }
 
         @Test func chartWindowSampleCountsByInterval() {

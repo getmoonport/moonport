@@ -1,34 +1,144 @@
 // Views/SocCoresCard.swift
-// SOC-DETAILS 2.4 (design 7.5): the full-width CPU cores card. One row per core group: a 200 pt heading column
-// (swatch, "Performance · 4", frequency) and a grid of cells, each a core id, its load and a 5 pt bar. The number of
-// columns comes from `SocCoresCardModel.columns` through `SocCoreGridLayout`, which reads only the proposed width.
-//
-// Every bar is a `BarFillLayer` (Core Animation), so a tick costs one commit and no per-frame SwiftUI work. The group
-// hue never depends on the value (D14). Nothing is measured and fed back (`no-measured-size-feedback`).
-
+// Group summaries and the optional equal-scale core register.
 import SwiftUI
 
-/// Internal: the visual fixture renders it (Tests/MoonportTests/ContentSnapshotTests.swift).
 @MainActor
 struct SocCoresCard: View {
     let model: AppModel
+    var width: CGFloat = 1150
+    var interactions: SocPageInteractions? = nil
+    var restoration: SocRouteRestoration? = nil
+    var enabled = true
+    @State private var disclosure: Bool?
+    @State private var fold = SocFoldState()
+    @State private var onscreen = true
+    @FocusState private var toggleFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.socReducedMotion) private var fixtureMotion
+    @Environment(\.socFrozen) private var frozen
+    private var expanded: Bool { disclosure ?? restoration?.coresExpanded ?? model.socInitialCoreDisclosure }
+    private var moves: Bool { onscreen && !reduceMotion && !fixtureMotion && !frozen }
 
     var body: some View {
-        // Stage 5a: the body reads only the slot list and the failure flag. A load or frequency change is read by its
-        // own cell or heading, so a tick does not re-run this body. While the slots do not exist yet (the off-main
-        // setup has not finished) transient slots with the same ids give the card its final height on the first frame.
+        SocViewportContent(enabled: enabled, retained: restoration?.coresPresentation,
+                           onRead: { restoration?.coresPresentation = $0 }, read: currentPresentation) { value, active in
+            card(value ?? SocCoresPresentation(), active: active)
+        }
+    }
+
+    private func currentPresentation() -> SocCoresPresentation {
         let sampler = model.socLive
-        let groups = sampler.coreSlots ?? SocCoreGroupSlot.make(sampler.displayCores ?? [])
-        DS3Card(title: L.socCoresTitle, caption: SocCoresCardModel.caption(loadFailed: sampler.coreLoadsFailed)) {
-            VStack(alignment: .leading, spacing: 16) {
-                ForEach(groups) { group in
-                    let hue = SocCoresCardModel.hue(forName: group.group.name)
-                    HStack(alignment: .top, spacing: 16) {
-                        SocCoreGroupHeading(slot: group)
-                            .frame(width: 200, alignment: .leading)
-                        SocCoreGridLayout {
-                            ForEach(group.cells) { cell in
-                                SocCoreCell(slot: cell, sampler: sampler, hue: SocCoresCard.hue(hue))
+        return SocCoresPresentation(groups: sampler.coreSlots?.map(\.group) ?? [], failed: sampler.coreLoadsFailed,
+                                    hasReading: sampler.hasCoreReading)
+    }
+
+    private func card(_ presentation: SocCoresPresentation, active: Bool) -> some View {
+        let groups = presentation.groups
+        let gap: CGFloat = width < 1040 && groups.count >= 3 ? 28 : width < 1160 || groups.count >= 3 ? 36 : 48
+        return SocCard(title: L.socCoresTitle, caption: presentation.failed ? L.socCoreOffline : L.socGroupAverage, trailing: {
+            if presentation.canDisclose {
+                if active { toggle }
+                else { toggleLabel.accessibilityHidden(true) }
+            }
+        }) {
+            if groups.isEmpty || (!presentation.hasReading && !presentation.failed) {
+                Group {
+                    if active { SocWait() }
+                    else { Color.clear.accessibilityHidden(true) }
+                }
+                .frame(height: 56)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    SocDividedColumns(count: groups.count, spacing: gap) {
+                        ForEach(groups, id: \.coreIndices) { group in
+                            SocCoreGroupHeading(group: group, sampler: model.socLive, compact: width < 1040,
+                                                failed: presentation.failed, enabled: active)
+                        }
+                    }
+                    if presentation.canDisclose && expanded {
+                        detail(groups, active: active)
+                            .padding(.vertical, 16).padding(.horizontal, 17)
+                            .background(DS3.row, in: RoundedRectangle(cornerRadius: 18))
+                            .padding(.top, 18)
+                            .transition(moves ? .socFold(entrance: 0.17, delay: 0.045, exit: 0.12) : .identity)
+                    }
+                }
+            }
+        }
+        .onChange(of: active, initial: true) { _, visible in
+            onscreen = visible
+            if visible {
+                interactions?.coresEscape = {
+                    guard expanded, toggleFocused else { return false }
+                    setExpanded(false)
+                    return true
+                }
+            } else {
+                fold.cancel()
+                interactions?.coresEscape = nil
+            }
+        }
+        .onChange(of: presentation.canDisclose) { _, available in
+            if !available { fold.cancel() }
+        }
+        .onDisappear {
+            fold.cancel()
+            interactions?.coresEscape = nil
+        }
+    }
+
+    private var toggle: some View {
+        Button { setExpanded(!expanded) } label: { toggleLabel.contentShape(Rectangle()) }
+        .buttonStyle(.plain)
+        .focused($toggleFocused)
+        .accessibilityLabel(expanded ? L.socCollapse : L.socCoresDisclose)
+        .accessibilityValue(expanded ? L.socCoresDisclose : "")
+        .accessibilityIdentifier("soc-core-disclosure")
+    }
+
+    private var toggleLabel: some View {
+        HStack(spacing: 6) {
+            Text(expanded ? L.socCollapse : L.socCoresDisclose).offset(y: -1.25)
+            Image(systemName: "chevron.down").rotationEffect(.degrees(expanded ? 180 : 0)).font(.system(size: 12))
+        }
+        .font(.system(size: 12.5, weight: .semibold))
+        .frame(minWidth: 108, minHeight: 29)
+        .foregroundStyle(expanded ? DS3.accentInk : DS3.inkSoft)
+        .background(DS3.field, in: Capsule())
+        .overlay { Capsule().strokeBorder(DS3.lineStrong, lineWidth: 1) }
+    }
+
+    private func setExpanded(_ expanded: Bool) {
+        restoration?.coresExpanded = expanded
+        guard moves else {
+            fold.cancel()
+            disclosure = expanded
+            return
+        }
+        let token = fold.begin()
+        withAnimation(SocMotion.tier(0.45), completionCriteria: .removed) {
+            disclosure = expanded
+        } completion: {
+            _ = fold.settle(token)
+        }
+    }
+
+    private func detail(_ groups: [CoreGroup], active: Bool) -> some View {
+        let total = groups.reduce(0) { $0 + $1.coreIndices.count }
+        let rows = total <= 8 ? 1 : width >= 1160 ? 2 : total >= 20 ? 4 : total >= 18 ? 3 : 2
+        let counts = groups.map { ($0.coreIndices.count + rows - 1) / rows }
+        return VStack(spacing: 16) {
+            ForEach(0..<rows, id: \.self) { row in
+                SocDividedColumns(count: counts.reduce(0, +), spacing: 26,
+                                  divisions: counts.dropLast().indices.map { counts.prefix($0 + 1).reduce(0, +) }) {
+                    ForEach(Array(groups.enumerated()), id: \.element.coreIndices) { index, group in
+                        let groupColumns = counts[index]
+                        ForEach(0..<groupColumns, id: \.self) { column in
+                            let cellIndex = row * groupColumns + column
+                            if group.coreIndices.indices.contains(cellIndex) {
+                                SocCoreCell(group: group, index: cellIndex, sampler: model.socLive, enabled: active)
+                            } else {
+                                Color.clear.frame(height: 29).accessibilityHidden(true)
                             }
                         }
                     }
@@ -37,7 +147,15 @@ struct SocCoresCard: View {
         }
     }
 
-    /// One hue per group, never by value (D14): P blue, E sky, a third type purple.
+    static func groupColor(_ name: String?) -> Color {
+        switch name {
+        case "Performance": return DS3.s1
+        case "Efficiency": return DS3.s8
+        case "Super": return DS3.s9
+        default: return DS3.s4
+        }
+    }
+
     static func hue(_ index: Int) -> Color {
         switch index % 3 {
         case 0: return DS3.s1
@@ -47,81 +165,130 @@ struct SocCoresCard: View {
     }
 }
 
-// MARK: - Heading column
-
-private struct SocCoreGroupHeading: View {
-    let slot: SocCoreGroupSlot
+/// The dividers sit inside the gutters and never change the cell proposal.
+struct SocDividedColumns<Content: View>: View {
+    let count: Int
+    let spacing: CGFloat
+    var divisions: [Int]? = nil
+    @ViewBuilder let content: () -> Content
 
     var body: some View {
-        let heading = SocCoresCardModel.heading(slot.group)
-        let hue = SocCoresCardModel.hue(forName: slot.group.name)
-        let frequency = SocCoresCardModel.frequency(slot.frequency)
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 7) {
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(SocCoresCard.hue(hue))
-                    .frame(width: 10, height: 10)
-                Text(heading)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(DS3.inkSoft)
-                    .lineLimit(1)
+        EqualColumnsLayout(columns: max(1, count), spacing: spacing) { content() }
+            .overlay {
+                if count > 1 {
+                    GeometryReader { geometry in
+                        let cell = max(0, (geometry.size.width - CGFloat(count - 1) * spacing) / CGFloat(count))
+                        ForEach(divisions ?? Array(1..<count), id: \.self) { slot in
+                            Rectangle().fill(DS3.line).frame(width: 1)
+                                .position(x: CGFloat(slot) * (cell + spacing) - spacing / 2, y: geometry.size.height / 2)
+                        }
+                    }
+                    .accessibilityHidden(true).allowsHitTesting(false)
+                }
             }
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(L.socFrequency)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(DS3.muted)
-                Text(frequency.text)
-                    .font(.system(size: 13, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(frequency.isValue ? DS3.ink : DS3.muted)
-            }
-            .lineLimit(1)
-            .padding(.leading, 17)
-            .hoverTip(frequency.help ?? "")
-        }
     }
 }
 
-// MARK: - Cell
-
-private struct SocCoreCell: View {
-    let slot: SocCoreCellSlot
+private struct SocCoreGroupHeading: View {
+    let group: CoreGroup
     let sampler: SocLiveSampler
-    let hue: Color
+    let compact: Bool
+    let failed: Bool
+    let enabled: Bool
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private struct Readings: Equatable {
+        let mean: Double?
+        let frequency: FrequencyState
+    }
 
     var body: some View {
-        let cell = SocCoresCardModel.cell(id: slot.id, load: slot.load, loadFailed: sampler.coreLoadsFailed,
-                                          hasReading: sampler.hasCoreReading)
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Text(cell.id)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(DS3.muted)
+        SocViewportContent(enabled: enabled, read: {
+            let slot = sampler.coreSlots?.first { $0.group.coreIndices == group.coreIndices }
+            return Readings(mean: failed ? nil : sampler.groupMeans[group.coreIndices], frequency: slot?.frequency ?? .notYet)
+        }) { value, active in
+            heading(value, active: active)
+        }
+    }
+
+    private func heading(_ value: Readings?, active: Bool) -> some View {
+        let mean = value?.mean
+        let color = SocCoresCard.groupColor(group.name)
+        let title = group.name == "Super" ? L.socCoreSuper : SocCoresCardModel.typeName(group.name)
+        let context = L.socCoreCount(group.count)
+        let frequency = SocCoresCardModel.frequency(value?.frequency ?? .notYet)
+        let extra = frequency.text == "—" ? nil : frequency.text
+        let help = failed ? L.socCoreOffline : mean == nil ? L.socGroupMissingHelp
+            : mean == 0 ? L.socGroupIdleHelp : L.socGroupMeanHelp
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .center, spacing: 7) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.system(size: compact ? 14 : 14.5, weight: .bold))
+                        .tracking(-0.1).lineLimit(1)
+                    Text([context, extra].compactMap { $0 }.joined(separator: " · "))
+                        .font(.system(size: 12.5)).foregroundStyle(DS3.muted).lineLimit(1)
+                        .socHelp(frequency.text == "—" ? L.socGroupClockMissing : frequency.help ?? L.socFrequencyHelp,
+                                 active: active)
+                }
                 Spacer(minLength: 0)
-                Text(cell.valueText)
-                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(cell.valueText == "—" ? DS3.muted : DS3.ink)
+                if !failed {
+                    Text(mean.map { "\(SocGroupSummary.wholePercent($0))%" } ?? "—")
+                        .font(.system(size: compact ? 24 : 26, weight: .heavy)).tracking(-0.78)
+                        .monospacedDigit().lineLimit(1).layoutPriority(1)
+                }
+            }
+            .frame(minHeight: 42)
+            if active && !failed {
+                SocRail(fraction: mean.map { $0 / 100 }, color: color, height: 7,
+                        dashedWhenMissing: true, outlined: group.name == "Efficiency")
+            } else {
+                Color.clear.frame(height: 7).accessibilityHidden(true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(help)
+        .socHelp(help, active: active)
+    }
+}
+
+private struct SocCoreCell: View {
+    let group: CoreGroup
+    let index: Int
+    let sampler: SocLiveSampler
+    let enabled: Bool
+
+    var body: some View {
+        SocViewportContent(enabled: enabled, read: {
+            guard let slot = sampler.coreSlots?.first(where: { $0.group.coreIndices == group.coreIndices }),
+                  slot.cells.indices.contains(index) else { return nil as Int? }
+            return slot.cells[index].load
+        }) { value, active in
+            cell(value ?? nil, active: active)
+        }
+    }
+
+    private func cell(_ load: Int?, active: Bool) -> some View {
+        let id = SocCoresCardModel.cellID(groupName: group.name, index: index)
+        let text = load.map { "\(fmtFixed(Double($0), decimals: 0))%" } ?? "—"
+        let help = load == nil ? L.socCoreMissing(id) : "\(id), \(text)"
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(id).font(.system(size: 12, weight: .medium)).foregroundStyle(DS3.muted)
+                Spacer(minLength: 0)
+                Text(text).font(.system(size: 15, weight: .bold)).monospacedDigit()
+                    .foregroundStyle(load == nil ? DS3.muted : DS3.ink)
             }
             .lineLimit(1)
-            .frame(height: 16)
-            Capsule().fill(DS3.track)
-                .frame(height: 5)
-                .overlay {
-                    BarFillLayer(spans: [BarSpan(key: "core", fraction: CGFloat(cell.fraction), color: hue)],
-                                 layout: .single(minWidth: 0, cornerRadius: nil),
-                                 animated: !reduceMotion)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .accessibilityIdentifier("soc-core-bar")
-                }
+            if active {
+                SocRail(fraction: load.map { Double($0) / 100 }, color: SocCoresCard.groupColor(group.name),
+                        height: 5, dashedWhenMissing: true)
+                    .accessibilityIdentifier("soc-core-bar")
+            } else {
+                Color.clear.frame(height: 5).accessibilityHidden(true)
+            }
         }
-        .frame(height: SocCoreGridLayout.cellHeight)
-        // "P3 · 63 %"; nothing before the first reading (an empty text shows no tip).
-        .hoverTip(cell.valueText.isEmpty ? "" : "\(cell.id) · \(cell.valueText)")
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(cell.valueText.isEmpty ? cell.id : "\(cell.id), \(cell.valueText)")
+        .socHelp(help, active: active)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(help)
     }
 }
 

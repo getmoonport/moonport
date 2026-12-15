@@ -1,16 +1,12 @@
 // Views/SocSensorsCard.swift
-// SENSORS-CARD-DESIGN: port of the Claude Design Sensors card. One surface: chip row, hairline, other-parts row; cells =
-// label, figure, `BarFillLayer` bar on a shared 0–100 °C axis. The height comes from the state only: it shrinks at most
-// once, on the first reading, and may grow later so the content never overflows (DECISIONS 2). Colours come from the CPU cores card, never by value, no orange. No tick-driven
-// value-driven `animation` modifier (`BarFillLayer` header, `gpu-per-frame`); nothing measured and fed back
-// (`no-measured-size-feedback`); reads only while the SoC page is shown (`no-unseen-work`).
-
+// The chip sensor tier uses markers on a display scale, while the
+// independent component tier shows the actual temperatures.
 import SwiftUI
 
 @MainActor
 struct SocSensorsCard: View {
     let model: AppModel
-
+    var width: CGFloat = 1150
     /// The end of the bar axis (°C): a round number for the bar axis, not a norm or warning threshold. A reading above it
     /// shows a full bar and its true figure. Bars are value / this, clamped to 0...1.
     static let scaleMaxCelsius: Double = 100
@@ -36,138 +32,167 @@ struct SocSensorsCard: View {
         return kind == .gpu ? DS3.s6 : DS3.s4
     }
 
-    /// The height decision: the first transition into `.rows` commits its target and latches (`.notYet` and `.unavailable`
-    /// keep the full height before that). After the latch the height only grows, so content is never taller than the body.
-    /// `committed` nil = not seeded yet.
     static func nextHeight(latched: Bool, isRows: Bool, target: CGFloat, committed: CGFloat?) -> (height: CGFloat?, latched: Bool) {
         if !latched && isRows { return (target, true) }
         if latched && target > (committed ?? 0) { return (target, true) }
         return (committed, latched)
     }
-    private struct HeightKey: Equatable { let isRows: Bool; let target: CGFloat }
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var committedHeight: CGFloat? = nil
-    @State private var heightLatched = false
 
     var body: some View {
         let state = model.socLive.sensors
-        let rows: SocSensorsModel.CardRows? = {
-            if case .rows(let readings) = state { return SocSensorsModel.cardRows(readings) }
-            return nil
-        }()
-        let target = Self.bodyHeight(for: rows)
-        let key = HeightKey(isRows: rows != nil, target: target)
-        DS3Card(title: L.socSensorsTitle, caption: L.socSensorsCaption) {
-            content(state, rows: rows)
-                .frame(maxWidth: .infinity)
-                // Never shorter than the content: a grow shows at once (no animation, so taller content never
-                // overlaps its neighbours mid-glide); only the first-reading shrink glides.
-                .frame(height: max(committedHeight ?? target, target))   // content centred vertically
-                .onAppear {
-                    guard committedHeight == nil else { return }
-                    committedHeight = target
-                    heightLatched = key.isRows
-                }
-                .onChange(of: key) { _, new in
-                    let next = Self.nextHeight(latched: heightLatched, isRows: new.isRows,
-                                               target: new.target, committed: committedHeight)
-                    heightLatched = next.latched
-                    guard next.height != committedHeight else { return }
-                    // A grow is already on screen through the `max` in the frame: commit it without animation.
-                    if reduceMotion || (next.height ?? 0) > (committedHeight ?? 0) { committedHeight = next.height; return }
-                    withAnimation(.timingCurve(0.22, 0.61, 0.36, 1, duration: 0.45)) { committedHeight = next.height }
-                }
-        }
-    }
-
-    @ViewBuilder private func content(_ state: SensorsState, rows: SocSensorsModel.CardRows?) -> some View {
-        switch state {
-        case .notYet:
-            SectionWait(text: L.commonCollectingData)
-        case .unavailable:
-            Text(L.socSensorsUnavailable)
-                .font(.system(size: 13.5)).foregroundStyle(DS3.muted)
-                .multilineTextAlignment(.center).padding(.horizontal, 14)
-                .frame(maxWidth: .infinity)
-        case .rows:
-            let rows = rows ?? SocSensorsModel.CardRows(chip: [], other: [])
-            VStack(spacing: 0) {
-                if !rows.chip.isEmpty { row(rows.chip, columns: rows.chipColumns) }
-                if !rows.chip.isEmpty && !rows.other.isEmpty {
-                    Rectangle().fill(DS3.line).frame(height: 1).padding(.vertical, Self.rowGap)
-                }
-                if !rows.other.isEmpty { row(rows.other, columns: SocSensorsModel.otherColumns) }
+        let groupNames = model.socLive.coreSlots?.map(\.group.name) ?? []
+        let tiers: SocSensorsModel.PresentationRows? = if case .rows(let readings) = state {
+            SocSensorsModel.presentationRows(readings, verifiedGroupNames: model.socFixtureHasCombinedCPU ? [] : groupNames,
+                                             gpuIsIdle: model.socGPUIsExplicitlyIdle)
+        } else { nil }
+        let hasPrimary = tiers?.chip.isEmpty == false
+        SocCard(title: L.socSensorsTitle, caption: hasPrimary ? L.socSensorPrimaryCaption : nil, trailing: {
+            if hasPrimary {
+                Text("0–100 °C").font(.system(size: 12.5)).foregroundStyle(DS3.muted).monospacedDigit()
+                    .help(L.socSensorRange)
+            }
+        }) {
+            switch state {
+            case .notYet:
+                SocWait().frame(height: 104)
+            case .unavailable:
+                Text(L.socSensorsUnavailable).font(.system(size: 13)).foregroundStyle(DS3.muted)
+                    .multilineTextAlignment(.center).frame(maxWidth: .infinity, minHeight: 104)
+            case .rows:
+                if let tiers { readings(tiers, hasSuper: groupNames.contains("Super")) }
             }
         }
     }
 
-    private func row(_ cells: [SocSensorsModel.Cell], columns: Int) -> some View {
-        EqualColumnsLayout(columns: columns, spacing: 16) {
-            ForEach(cells, id: \.kind) { cell in
-                SocSensorCell(cell: cell, color: Self.barColor(cell.kind))
+    private func readings(_ tiers: SocSensorsModel.PresentationRows, hasSuper: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if !tiers.chip.isEmpty {
+                SocDividedColumns(count: tiers.chip.count, spacing: width < 1100 ? 30 : 44) {
+                    ForEach(tiers.chip) { row in
+                        SocSensorReading(row: row, primary: true, compact: width < 1040 || tiers.chip.count >= 4,
+                                         stacked: tiers.chip.count >= 4 && width < 1100)
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(L.socSensorChip)
+                .accessibilityHint(hasSuper ? "\(L.socSensorRange) \(L.socSensorNoSuper)" : L.socSensorRange)
+                .help(hasSuper ? L.socSensorNoSuper : L.socSensorRange)
+            }
+            if !tiers.other.isEmpty {
+                SocDividedColumns(count: tiers.other.count, spacing: width < 925 ? 20 : width < 1100 ? 24 : 34) {
+                    ForEach(tiers.other) { row in
+                        SocSensorReading(row: row, primary: false, compact: width < 925)
+                    }
+                }
+                .padding(.vertical, 11).padding(.horizontal, width < 1100 ? 12 : 15)
+                .background(DS3.row, in: RoundedRectangle(cornerRadius: 16))
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(L.socSensorOthers)
             }
         }
     }
 }
 
-/// One sensor: label, figure with a separate unit, a 5 pt bar on the shared axis. Not interactive: no hover fill; a tip
-/// only when there is no value.
-struct SocSensorCell: View {
-    let cell: SocSensorsModel.Cell
-    let color: Color
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// The last fraction shown, kept while the value is missing so the fill hides by opacity without moving (D7).
-    @State private var shownFraction: Double
-
-    init(cell: SocSensorsModel.Cell, color: Color) {
-        self.cell = cell
-        self.color = color
-        _shownFraction = State(initialValue: SocSensorsModel.fraction(cell.celsius, scaleMax: SocSensorsCard.scaleMaxCelsius) ?? 0)
-    }
+private struct SocSensorReading: View {
+    let row: SocSensorsModel.PresentationRow
+    let primary: Bool
+    let compact: Bool
+    var stacked = false
 
     var body: some View {
-        let fraction = SocSensorsModel.fraction(cell.celsius, scaleMax: SocSensorsCard.scaleMaxCelsius)
-        VStack(alignment: .leading, spacing: 0) {
-            Text(cell.name)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(DS3.inkSoft)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, minHeight: 19, maxHeight: 19, alignment: .bottomLeading)
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text(cell.figure)
-                    .font(.system(size: 17, weight: .bold))
-                    .monospacedDigit()
-                    .foregroundStyle(cell.hasValue ? DS3.ink : DS3.muted)
-                if cell.hasValue {
-                    Text("°C")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DS3.muted)
+        let fullName = SocSensorsModel.presentationName(row.id)
+        let name: String = switch row.id {
+        case .performance: L.socCoreTypePerformance
+        case .efficiency: L.socCoreTypeEfficiency
+        default: fullName
+        }
+        let value = row.celsius.map(String.init) ?? (row.isIdle ? L.socSensorIdle : "—")
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: compact ? 5 : 10))
+        let help: String
+        if row.celsius == nil {
+            if row.isIdle {
+                help = L.socSensorGPUIdle
+            } else {
+                help = row.id == .gpu ? L.socSensorGPUUnavailable : L.socSensorNoReading
+            }
+        } else {
+            help = primary ? "\(fullName) · 0–100 °C. \(L.socSensorRange)" : fullName
+        }
+        return VStack(alignment: .leading, spacing: 4) {
+            layout {
+                Text(name).font(.system(size: primary ? (compact ? 14 : 14.5) : (compact ? 12.5 : 13),
+                                        weight: primary ? .bold : .medium))
+                    .foregroundStyle(DS3.inkSoft).tracking(primary ? -0.1 : 0).lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Text(value).font(.system(size: row.celsius == nil ? 13 : primary ? (compact ? 24 : 26) : 16,
+                                             weight: row.celsius == nil ? .medium : primary ? .heavy : .bold))
+                        .tracking(primary && row.celsius != nil ? -0.78 : 0).monospacedDigit()
+                        .foregroundStyle(row.celsius == nil ? DS3.muted : DS3.ink)
+                    if row.celsius != nil { Text("°C").font(.system(size: 14, weight: .semibold)).foregroundStyle(DS3.muted) }
+                }
+                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+            }
+            .frame(minHeight: primary ? 26 : 21)
+            if primary {
+                SocMarkerRail(fraction: SocSensorsModel.fraction(row.celsius, scaleMax: SocSensorsCard.scaleMaxCelsius),
+                              color: color, midpoint: true)
+                    .accessibilityIdentifier("soc-sensor-bar")
+            }
+        }
+        .focusable(row.celsius == nil)
+        .help(help)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(fullName), \(value)\(row.celsius == nil ? "" : " °C")")
+        .accessibilityHint(help)
+    }
+
+    private var color: Color {
+        switch row.id {
+        case .performance, .cpu: return DS3.s1
+        case .efficiency: return DS3.s8
+        case .gpu: return DS3.s6
+        default: return DS3.s4
+        }
+    }
+}
+
+struct SocMarkerRail: View {
+    let fraction: Double?
+    let color: Color
+    let midpoint: Bool
+    @Environment(\.colorSchemeContrast) private var systemContrast
+    @Environment(\.ds3ContrastOverride) private var contrastOverride
+    private var contrast: ColorSchemeContrast { contrastOverride ?? systemContrast }
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.socReducedMotion) private var fixtureMotion
+    @Environment(\.socEffectsVisible) private var effectsVisible
+    @Environment(\.socFrozen) private var frozen
+
+    var body: some View {
+        Capsule().fill(DS3.track).frame(height: 5)
+            .overlay {
+                if midpoint { Rectangle().fill(DS3.lineStrong).frame(width: 1, height: 7) }
+            }
+            .overlay {
+                if let fraction {
+                    GeometryReader { geometry in
+                        Circle().fill(color).frame(width: 8, height: 8)
+                            .overlay {
+                                Circle().strokeBorder(DS3.ink.opacity(contrast == .increased ? 1 : scheme == .dark ? 0.38 : 0.46),
+                                                      lineWidth: contrast == .increased || scheme == .light ? 1 : 0.75)
+                            }
+                            .background { Circle().fill(DS3.glassStrong).frame(width: 11, height: 11) }
+                            .position(x: 0, y: geometry.size.height / 2)
+                            .offset(x: geometry.size.width * fraction)
+                            .animation(reduceMotion || fixtureMotion || !effectsVisible || frozen ? nil : SocMotion.data,
+                                       value: fraction)
+                    }
                 }
             }
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, minHeight: 25, maxHeight: 25, alignment: .leading)
-            .padding(.top, 2)
-            Capsule().fill(DS3.track)
-                .frame(height: 5)
-                .overlay {
-                    BarFillLayer(spans: [BarSpan(key: "sensor", fraction: CGFloat(fraction ?? shownFraction), color: color,
-                                                 dim: cell.hasValue ? 1 : 0)],
-                                 layout: .single(minWidth: 0, cornerRadius: nil),
-                                 animated: !reduceMotion)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .accessibilityIdentifier("soc-sensor-bar")
-                }
-                .padding(.top, 8)
-                .accessibilityHidden(true)
-        }
-        .frame(maxWidth: .infinity, minHeight: SocSensorsCard.cellHeight, maxHeight: SocSensorsCard.cellHeight, alignment: .topLeading)
-        .onChange(of: fraction) { _, new in if let new { shownFraction = new } }
-        .hoverTip(cell.noValueHelp ?? "")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(cell.accessibilityText)
-        .accessibilityAddTraits(.isStaticText)
+            .frame(height: 9)
+            .accessibilityHidden(true)
     }
 }

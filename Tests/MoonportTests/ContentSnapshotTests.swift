@@ -9,20 +9,47 @@ import Testing
 @testable import Moonport
 
 
-/// SOC-DETAILS Stage 2: the SoC page body as `CPUPage` stacks it, without the scroll view and the bar: the
-/// read-failure note (only when failed), the CPU / GPU pair, the cores card, the Sensors card and the 2-minute chart card.
+/// The same static stack as the page without its scroll container.
 @MainActor
 private struct SocPageBodyFixture: View {
     let model: AppModel
+    var width: CGFloat = 1150
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            SocFailureNote(model: model)
-            SoCCards(model: model)
-            SocCoresCard(model: model)
-            SocSensorsCard(model: model)
-            SocChartCard(model: model)
+            SoCCards(model: model, width: width)
+            SocCoresCard(model: model, width: width)
+            SocSensorsCard(model: model, width: width)
+            SocProcessCard(model: model, transport: model.socFixtureTransport)
         }
+    }
+}
+
+@MainActor
+private struct SocR18ContentFixture: View {
+    let model: AppModel
+    let state: String
+    let width: CGFloat
+
+    var body: some View {
+        let tier = WidthTier.initial(width: width)
+        let router = NavigationRouter()
+        let contrast = state == "ic-light" || state == "ic-dark"
+        VStack(alignment: .leading, spacing: 16) {
+            if ["home-now", "home-tile", "return"].contains(state) {
+                HomeNowCard(model: model, router: router, tier: tier, animatesEntrance: false)
+                    .padding(.horizontal, 28)
+                HomeSectionsGrid(model: model, router: router, tier: tier, animatesEntrance: false)
+                    .padding(.horizontal, 28)
+            } else {
+                CPUPageBar(model: model, narrow: width < 1040, compactWarning: model.socInitialCompactWarning) {}
+                SocPageBodyFixture(model: model, width: width).padding(.horizontal, 28)
+            }
+        }
+        .environment(\.ds3ContrastOverride, contrast ? .increased : nil)
+        .environment(\.socSolidMaterial, state == "solid")
+        .environment(\.socReducedMotion, state == "still")
+        .transaction { if state == "still" { $0.animation = nil; $0.disablesAnimations = true } }
     }
 }
 
@@ -568,15 +595,15 @@ extension SerialTests {
             for mode in ["dark", "light"] {
 
                 run.snap("content-processes-cpu", mode, width: 589) {
-                    ProcessListCard(model: m, initialMetric: .cpu)
+                    SocProcessCard(model: m)
                 }
                 run.snap("content-processes-mem", mode, width: 589) {
-                    ProcessListCard(model: m, initialMetric: .mem)
+                    SocProcessCard(model: m, initialMetric: .mem)
                 }
                 // SOC-DETAILS Stage 2. 1094 = 1150 window - 2 x 28 page padding, 844 = 900 - 56, 1744 = 1800 - 56.
                 run.snap("content-soc-live", mode, width: 1094) { SocPageBodyFixture(model: m) }
-                run.snap("content-soc-narrow", mode, width: 844) { SocPageBodyFixture(model: m) }
-                run.snap("content-soc-wide", mode, width: 1744) { SocPageBodyFixture(model: m) }
+                run.snap("content-soc-narrow", mode, width: 844) { SocPageBodyFixture(model: m, width: 900) }
+                run.snap("content-soc-wide", mode, width: 1744) { SocPageBodyFixture(model: m, width: 1800) }
                 run.snap("content-soc-high", mode, width: 1094) { SocPageBodyFixture(model: socHigh) }
                 run.snap("content-soc-failed", mode, width: 1094) { SocPageBodyFixture(model: socFailed) }
                 run.snap("content-soc-notyet", mode, width: 1094) { SocPageBodyFixture(model: socNotYet) }
@@ -594,7 +621,7 @@ extension SerialTests {
                     SocChartCard(model: m, initialHover: socChartSamples.count - 1)
                 }
                 run.snap("content-soc-cores-16p4e", mode, width: 1094) { SocCoresCard(model: socCores16) }
-                run.snap("content-soc-cores-16p4e-narrow", mode, width: 844) { SocCoresCard(model: socCores16) }
+                run.snap("content-soc-cores-16p4e-narrow", mode, width: 844) { SocCoresCard(model: socCores16, width: 900) }
                 run.snap("content-soc-cores-3types", mode, width: 1094) { SocCoresCard(model: socCores3) }
                 run.snap("content-soc-cores-unknown", mode, width: 1094) { SocCoresCard(model: socCoresUnknown) }
                 run.snap("content-soc-cores-unavailable", mode, width: 1094) { SocCoresCard(model: socCoresUnavailable) }
@@ -605,10 +632,10 @@ extension SerialTests {
                 run.snap("content-soc-gpu-list-empty", mode, width: 1094) { SoCCards(model: socListEmpty) }
                 run.snap("content-soc-gpu-list-unavailable", mode, width: 1094) { SoCCards(model: socListUnavailable) }
                 run.snap("content-soc-all-private-unavailable", mode, width: 1094) { SocPageBodyFixture(model: socPrivateUnavailable) }
-                run.snap("content-soc-wide-values", mode, width: 844) { SocPageBodyFixture(model: socWide) }
+                run.snap("content-soc-wide-values", mode, width: 844) { SocPageBodyFixture(model: socWide, width: 900) }
                 // SENSORS-CARD-DESIGN: the Sensors card in every state (1094 = 1150 window, 844 = 900).
                 run.snap("content-soc-sensors", mode, width: 1094) { SocSensorsCard(model: m) }
-                run.snap("content-soc-sensors-narrow", mode, width: 844) { SocSensorsCard(model: m) }
+                run.snap("content-soc-sensors-narrow", mode, width: 844) { SocSensorsCard(model: m, width: 900) }
                 run.snap("content-soc-sensors-partial", mode, width: 1094) { SocSensorsCard(model: socSensorsPartial) }
                 run.snap("content-soc-sensors-gpu-idle", mode, width: 1094) { SocSensorsCard(model: socSensorsGpuIdle) }
                 run.snap("content-soc-sensors-chip-only", mode, width: 1094) { SocSensorsCard(model: socSensorsChipOnly) }
@@ -618,11 +645,11 @@ extension SerialTests {
                 run.snap("content-soc-sensors-notyet", mode, width: 1094) { SocSensorsCard(model: socSensorsNotYet) }
                 // Russian at the minimum window: the page bar (900 wide, the body padded by 28 on each side).
                 L10nStore.shared.language = .ru
-                run.snap("content-soc-sensors-ru-narrow", mode, width: 844) { SocSensorsCard(model: m) }
+                run.snap("content-soc-sensors-ru-narrow", mode, width: 844) { SocSensorsCard(model: m, width: 900) }
                 run.snap("content-soc-ru-narrow", mode, width: 900) {
                     VStack(spacing: 16) {
                         CPUPageBar(model: socRuCritical, narrow: true) {}
-                        SocPageBodyFixture(model: socRuCritical).padding(.horizontal, 28)
+                        SocPageBodyFixture(model: socRuCritical, width: 900).padding(.horizontal, 28)
                     }
                 }
                 L10nStore.shared.language = .en
@@ -757,17 +784,52 @@ extension SerialTests {
                         .padding(.horizontal, 28)
                     }
                 }
+                let open = fixtureHome { $0.applySocR18Fixture(SocR18Fixture(state: "open")!, pinLocale: false) }
+                let confirm = fixtureHome { $0.applySocR18Fixture(SocR18Fixture(state: "confirm")!, pinLocale: false) }
                 run.snap("content-processes-cpu-open", mode, width: 589) {
-                    ProcessListCard(model: m, initialMetric: .cpu,
-                                    rowFixture: ProcessRowFixture(pid: 101, detail: VisualFixture.procDetailWindowServer, phase: .open))
+                    SocProcessCard(model: open, transport: open.socFixtureTransport)
                 }
                 run.snap("content-processes-cpu-confirm", mode, width: 589) {
-                    ProcessListCard(model: m, initialMetric: .cpu,
-                                    rowFixture: ProcessRowFixture(pid: 103, detail: VisualFixture.procDetailXcode, phase: .confirm))
+                    SocProcessCard(model: confirm, transport: confirm.socFixtureTransport)
                 }
                 run.snap("content-processes-cpu-quitting", mode, width: 589) {
-                    ProcessListCard(model: m, initialMetric: .cpu,
-                                    rowFixture: ProcessRowFixture(pid: 103, detail: VisualFixture.procDetailXcode, phase: .quitting))
+                    SocProcessCard(model: open, transport: open.socFixtureTransport,
+                                   rowFixture: ProcessRowFixture(pid: open.socInitialProcessPID!, detail: VisualFixture.procDetailXcode, phase: .quitting))
+                }
+                for state in SocR18Fixture.states {
+                    let fixture = try #require(SocR18Fixture(state: state))
+                    let candidate = fixtureHome { $0.applySocR18Fixture(fixture, pinLocale: false) }
+                    let width: CGFloat = switch state {
+                    case "narrow", "long": 900
+                    case "middle": 1000
+                    case "wide": 1280
+                    default: 1150
+                    }
+                    L10nStore.shared.language = state == "en" ? .en : .ru
+                    run.snap("content-soc-r18-\(state)", mode, width: width + 40) {
+                        SocR18ContentFixture(model: candidate, state: state, width: width).frame(width: width)
+                    }
+                }
+                L10nStore.shared.language = .en
+                run.snap("content-soc-control-memory-ranking", mode, width: 1094) {
+                    let control = fixtureHome { model in
+                        let entries = [ProcEntry(name: "Orbit", cpu: 0.04, memBytes: 400, pid: 101),
+                                       ProcEntry(name: "Relay", cpu: 0, memBytes: 400, pid: 102),
+                                       ProcEntry(name: "Harbor", cpu: nil, memBytes: nil, pid: 103)]
+                        model.topCPU = entries.rankedByCPU()
+                        model.topMem = entries.rankedByMem()
+                    }
+                    MemoryRankingCard(model: control)
+                }
+                run.snap("content-soc-control-home-neighbors", mode, width: 1094) {
+                    let input = HomeInput.make(m)
+                    let tasks = HomeModel.tasks(input.assessment, report: input.report, disk: input.disk, battery: m.battery)
+                    let cells = HomeModel.nowCells(input, tasks: tasks, memPressure: m.memPressure,
+                                                   socTempC: m.socTempC, thermal: m.thermal, gpuUtil: m.gpuUtil,
+                                                   cpu: m.socCurrentCPU, short: true, narrow: false)
+                    EqualColumnsLayout(columns: 3, spacing: 8) {
+                        ForEach(cells.filter { $0.kind != .cpu }) { cell in HomeNowCellView(cell: cell) {} }
+                    }
                 }
                 run.storageStates(mode)
                 // BATTERY-PAGE-DESIGN: bar + the three cards at the card width; the window is 56 pt wider.

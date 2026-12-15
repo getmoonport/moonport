@@ -28,6 +28,27 @@ struct NavigationTests {
         #expect(!r.canGoBack, "no back on home")
     }
 
+    @Test func socRestorationConsumesOnlyTheCurrentLinkOnce() {
+        let router = NavigationRouter()
+        router.navigate(to: Destination(.cpu, focus: .procs))
+        let restoration = router.socRouteRestoration
+        #expect(restoration.consumeFocus(in: router.destination, serial: router.navigationSerial) == .procs)
+        restoration.appeared = true
+        restoration.scrollY = 180
+        router.isReportShown = true
+        router.isReportShown = false
+        #expect(restoration.pendingFocus(in: router.destination, serial: router.navigationSerial) == nil)
+        #expect(restoration.scrollY == 180)
+
+        router.isReportShown = true
+        router.navigate(to: Destination(.cpu, focus: .cpu))
+        #expect(router.socRouteRestoration === restoration)
+        #expect(restoration.consumeFocus(in: router.destination, serial: router.navigationSerial) == .cpu)
+        router.navigate(to: Destination(.cpu, focus: .cpu))
+        #expect(restoration.consumeFocus(in: router.destination, serial: router.navigationSerial) == .cpu)
+        #expect(restoration.consumeFocus(in: router.destination, serial: router.navigationSerial) == nil)
+    }
+
     @Test func navigateShowsThisMacPage() {
         let r = NavigationRouter()
         r.mode = .iphone
@@ -77,6 +98,117 @@ struct NavigationTests {
         r.isInlineConfirmOpen = true
         r.navigate(to: .home)
         #expect(!r.isInlineConfirmOpen, "navigate(to:) closes it")
+    }
+
+    @Test(arguments: [SocHomeReturn.Origin.now, .sections])
+    func socHomeReturnIsConsumedForItsNavigationSerial(origin: SocHomeReturn.Origin) {
+        let r = NavigationRouter()
+        r.homeScrollY = 182
+        r.openSocFromHome(origin, keyboard: origin == .sections)
+        #expect(r.destination == Destination(.cpu, focus: .cpu))
+        r.isReportShown = true
+        #expect(r.keyboardBack(escape: true) && r.destination.page == .cpu)
+        #expect(r.keyboardBack(escape: false) && r.destination == .home)
+        #expect(r.consumeSocHomeReturn(serial: r.navigationSerial - 1) == nil)
+        #expect(r.consumeSocHomeReturn(serial: r.navigationSerial) ==
+                SocHomeReturn(origin: origin, scrollY: 182, keyboard: origin == .sections))
+        #expect(r.consumeSocHomeReturn(serial: r.navigationSerial) == nil)
+    }
+
+    @Test func repeatedDeepLinkRetiresOriginAndLocalEscapePrecedesBack() {
+        let r = NavigationRouter()
+        r.openSocFromHome(.now, keyboard: false)
+        r.navigate(to: Destination(.cpu, focus: .procs))
+        r.isInlineConfirmOpen = true
+        r.socEscape = { r.isInlineConfirmOpen = false; return true }
+        let saved = r.socRouteRestoration
+        r.navigate(to: Destination(.cpu, focus: .procs))
+        #expect(r.isInlineConfirmOpen && r.socRouteRestoration === saved)
+        #expect(!r.keyboardBack(escape: false) && r.destination.focus == .procs)
+        #expect(r.keyboardBack(escape: true) && r.destination.focus == .procs)
+        r.socEscape = nil
+        #expect(r.keyboardBack(escape: true) && r.destination == .home)
+        #expect(r.consumeSocHomeReturn(serial: r.navigationSerial) == nil)
+    }
+
+    @Test func hidingSocPreservesOnlyTheWindowRouteValues() {
+        let r = NavigationRouter()
+        r.navigate(to: Destination(.cpu))
+        let saved = r.socRouteRestoration
+        saved.scrollY = 187
+        saved.metric = .mem
+        saved.coresExpanded = true
+        r.isReportShown = true
+        #expect(r.keyboardBack(escape: true))
+        #expect(r.socRouteRestoration === saved && saved.scrollY == 187)
+        r.mode = .iphone
+        r.mode = .mac
+        #expect(r.socRouteRestoration.metric == .mem && r.socRouteRestoration.coresExpanded == true)
+        #expect(r.back() && r.socRouteRestoration !== saved)
+    }
+
+    @Test func socScrollRestoreKeepsItsTargetAcrossIntermediateLimits() {
+        var restore = SocScrollRestore(target: 940)
+        let initial = restore.update(y: 0, limit: 490, settled: false)
+        #expect(initial == 490)
+        let firstLanding = restore.update(y: 490, limit: 490, settled: false)
+        #expect(firstLanding == nil)
+        #expect(restore.target == 940)
+        let intermediate = restore.update(y: 490, limit: 810, settled: false)
+        #expect(intermediate == 810)
+        let final = restore.update(y: 810, limit: 980, settled: true)
+        #expect(final == 940)
+        let finalLanding = restore.update(y: 940, limit: 980, settled: true)
+        #expect(finalLanding == nil)
+        #expect(restore.target == nil)
+
+        restore = SocScrollRestore(target: 940)
+        let partial = restore.update(y: 0, limit: 810, settled: false)
+        #expect(partial == 810)
+        restore.cancel()
+        let cancelled = restore.update(y: 300, limit: 980, settled: true)
+        #expect(cancelled == nil, "a deliberate scroll or link supersedes restoration")
+    }
+
+    @Test func socScrollRestoreConsumesAnUnreachableTargetWhenTheLimitSettles() {
+        var restore = SocScrollRestore(target: 940)
+        let command = restore.update(y: 0, limit: 810, settled: false)
+        #expect(command == 810)
+        let landing = restore.update(y: 810, limit: 810, settled: false)
+        #expect(landing == nil && restore.target == 940)
+        let settlement = restore.update(y: 810, limit: 810, settled: true)
+        #expect(settlement == nil && restore.target == nil)
+        let expanded = restore.update(y: 810, limit: 980, settled: true)
+        #expect(expanded == nil)
+    }
+
+    @Test func socWarningFocusConsumesOnlyTheMountedCurrentWarning() {
+        let since = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        let next = since.addingTimeInterval(120)
+        var focus = SocWarningFocus()
+
+        focus.activate(serial: 1, since: since)
+        let absent = focus.take(serial: 1, since: since, revealed: nil, visible: true)
+        #expect(!absent)
+        #expect(focus.request != nil, "an obscured or absent note leaves the request pending")
+        let wrongNote = focus.take(serial: 1, since: since, revealed: next, visible: true)
+        #expect(!wrongNote)
+        let mounted = focus.take(serial: 1, since: since, revealed: since, visible: true)
+        #expect(mounted)
+        let duplicate = focus.take(serial: 1, since: since, revealed: since, visible: true)
+        #expect(!duplicate)
+
+        let obsoleted: [(Int, Date?, Bool)] = [(2, since, true), (1, next, true), (1, nil, true), (1, since, false)]
+        for (serial, warning, visible) in obsoleted {
+            focus.activate(serial: 1, since: since)
+            let obsolete = focus.take(serial: serial, since: warning, revealed: since, visible: visible)
+            #expect(!obsolete)
+            #expect(focus.request == nil)
+        }
+        focus.activate(serial: 1, since: since)
+        focus.cancel()
+        let cancelled = focus.take(serial: 1, since: since, revealed: since, visible: true)
+        #expect(!cancelled)
     }
 
     @Test func cardMap() {
