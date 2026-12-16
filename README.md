@@ -294,6 +294,9 @@ For the SoC redesign, rdskcm directed the work and reviewed the running app.
 ChatGPT (Moonport Design) contributed the design. OpenAI Codex assisted with
 implementation, review and verification.
 
+OpenAI Codex also helped diagnose the IPSW resume test race, implement the
+fix and verify it under rdskcm’s direction.
+
 Nearly all of the code was written from scratch for this project — nothing
 else was copied from elsewhere. One narrow technical technique was adapted
 from open-source prior art:

@@ -595,18 +595,29 @@ struct IPSWDownloaderResumeTests {
         let rig = try Rig.make(mib: 64, label: "verify")
         defer { rig.cleanUp() }
         let phases = Phases()
-        let d = rig.downloader(checkpoint: 16 << 20)
+        let didCancel = OSAllocatedUnfairLock(initialState: false)
+        let d = IPSWDownloader(
+            stagingRoot: rig.root, protocolClasses: [RangeStubProtocol.self], checkpointBytes: 16 << 20,
+            capacity: { _ in 100 << 30 }, tempDirectory: rig.base.appendingPathComponent("tmp", isDirectory: true),
+            onHashProgress: { downloader in
+                let shouldCancel = didCancel.withLock { claimed -> Bool in
+                    guard !claimed else { return false }
+                    claimed = true
+                    return true
+                }
+                if shouldCancel { downloader.cancel() }
+            })
         d.start(rig.build, downloadsDir: rig.downloads, sources: rig.sources, onPhase: phases.handler)
         #expect(await phases.wait(seconds: 60) { if case .verifying = $0 { return true }; return false } != nil)
-        d.cancel()
         let paused = await phases.waitPaused()
         #expect(paused == .paused(written: rig.size, total: rig.size, interruption: nil))
         let rec = try #require(diskRecord(rig.root))
         #expect(rec.checkpoint == rig.size && partLength(rig.root) == rig.size)
 
         let requests = RangeStubProtocol.state.seen.count
+        let resumeIndex = phases.all.count
         d.resume(downloadsDir: rig.downloads)
-        guard case .finished(let url, let verified)? = await phases.waitFinished(from: phases.all.count) else {
+        guard case .finished(let url, let verified)? = await phases.waitFinished(from: resumeIndex) else {
             Issue.record("no finish"); return
         }
         #expect(RangeStubProtocol.state.seen.count == requests, "re-verification sends nothing")
