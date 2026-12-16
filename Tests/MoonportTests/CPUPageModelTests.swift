@@ -153,6 +153,40 @@ extension SerialTests {
             #expect(restored.focusAfterUpdate(for: first) == .row(first))
         }
 
+        @Test func rankInputLossDisarmsConfirmationAndRevokesOnlyUnsentActions() throws {
+            let instance = SocProcessID(pid: 42, startSeconds: 10, startMicroseconds: 0)
+            let id = SocRankState.RowID.verified(instance)
+            let row = ProcEntry(name: "App", cpu: 10, memBytes: 10, pid: instance.pid, instance: instance)
+            let info = SocProcessInspection(
+                id: instance, detail: ProcDetail(path: "/examples/app", owner: "501"), verifiedPath: "/examples/app",
+                generation: SocProcessGeneration(id: instance, realUID: 501, effectiveUID: 501, isSystem: false),
+                capabilities: .init(canQuit: true, canForce: true), target: .fixture(UUID()))
+            var rank = SocRankState()
+            _ = rank.reduce(.update(cpu: [row], memory: [], sampledCount: 1))
+            _ = rank.reduce(.open(id))
+            _ = rank.reduce(.inspected(id, rank.requestGeneration, info))
+
+            #expect(rank.reduce(.action(.force)) == [.focus(.cancel)])
+            #expect(rank.reduce(.inputLost).isEmpty && !rank.confirmsForce)
+            #expect(rank.reduce(.confirm).isEmpty && rank.request == nil)
+            for action in [SocAction.quit, .force] {
+                _ = rank.reduce(.action(action))
+                if action == .force { _ = rank.reduce(.confirm) }
+                let pending = try #require(rank.request)
+                #expect(rank.reduce(.inputLost) == [.cancelWork])
+                #expect(pending.dispatch.commit { Issue.record("Revoked fixture action reached sender"); return .sent } == .cancelled)
+                _ = rank.reduce(.completion(pending, .sent))
+                #expect(rank.request == nil && rank.result == nil && rank.inspectedID == id)
+            }
+
+            _ = rank.reduce(.action(.quit))
+            let sent = try #require(rank.request)
+            #expect(sent.dispatch.commit { .sent } == .sent)
+            #expect(rank.reduce(.inputLost).isEmpty && rank.request == sent)
+            _ = rank.reduce(.completion(sent, .exited))
+            #expect(rank.request == nil && rank.result == .exited)
+        }
+
         @Test func eligibleNativeInspectionOffersBothRequestPaths() {
             struct VerifiedApplication: SocNativeApplicationHandle {
                 func matches(_ other: any SocNativeApplicationHandle) -> Bool { other is Self }

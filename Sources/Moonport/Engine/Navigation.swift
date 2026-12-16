@@ -84,6 +84,7 @@ final class SocRouteRestoration {
     var inspectedProcess: SocProcessID?
     var processOrder: [SocProcessID] = []
     var processResult: (name: String, outcome: SocActionOutcome)?
+    var processCover: (@MainActor () -> SocProcessCover)?
     var appeared = false
 
     func pendingFocus(in destination: Destination, serial: Int) -> CardID? {
@@ -187,6 +188,8 @@ final class NavigationRouter {
     /// REDESIGN-CPU D17: true while an inline destructive confirm owns Esc; MainWindowView then removes the Esc/⌘[ Back shortcuts.
     var isInlineConfirmOpen = false
     @ObservationIgnored var homeScrollY: CGFloat = 0
+    @ObservationIgnored var homeCoverDisclosure: (@MainActor () -> Bool)?
+    @ObservationIgnored var homeCoverDisclosureOwner: UUID?
     @ObservationIgnored var socEscape: (() -> Bool)?
     @ObservationIgnored private var socHomeEntry: SocHomeReturn?
     @ObservationIgnored private(set) var socRouteRestoration = SocRouteRestoration()

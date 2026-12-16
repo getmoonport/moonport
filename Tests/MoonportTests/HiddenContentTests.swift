@@ -19,17 +19,21 @@ private let breakpoints = PageBreakpoints(width: 1150)
 private final class Host {
     let tracker = DS3PointerTracker()
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1150, height: 700), styleMask: .borderless, backing: .buffered, defer: false)
-    init<V: View>(_ view: V) {
+    init<V: View>(_ view: V) async {
         _ = NSApplication.shared
         window.isReleasedWhenClosed = false
         let hosting = NSHostingView(rootView: view.frame(width: 1150, height: 700).ds3PointerTracking(tracker))
         hosting.frame = NSRect(x: 0, y: 0, width: 1150, height: 700)
         window.contentView = hosting
-        settle()
+        await settle()
     }
-    func settle(_ s: TimeInterval = 0.6) {
+    func settle(_ s: TimeInterval = 0.6) async {
         window.contentView?.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: s))
+        do {
+            try await Task.sleep(for: .seconds(s))
+        } catch {
+            Issue.record(error)
+        }
         window.contentView?.layoutSubtreeIfNeeded()
     }
     var rims: Int { tracker.registeredCount }
@@ -37,6 +41,19 @@ private final class Host {
     var views: Int {
         func count(_ v: NSView) -> Int { 1 + v.subviews.reduce(0) { $0 + count($1) } }
         return window.contentView.map(count) ?? 0
+    }
+    var stills: [NSImageView] {
+        func collect(_ v: NSView) -> [NSImageView] {
+            let image = v.identifier?.rawValue == "mac-viewport-still" ? v as? NSImageView : nil
+            return (image.map { [$0] } ?? []) + v.subviews.flatMap(collect)
+        }
+        return window.contentView.map(collect) ?? []
+    }
+    var hasViewportBitmap: Bool {
+        guard stills.count == 1, let view = stills.first, !view.bounds.isEmpty, !view.isHiddenOrHasHiddenAncestor,
+              let image = view.image, let bitmap = image.representations.first as? NSBitmapImageRep,
+              image.size == bitmap.size, bitmap.pixelsWide > 0, bitmap.pixelsHigh > 0, let bytes = bitmap.bitmapData else { return false }
+        return UnsafeBufferPointer(start: bytes, count: bitmap.bytesPerPlane).contains { $0 != 0 }
     }
     func close() { window.contentView = nil; window.close(); RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1)) }
 }
@@ -66,7 +83,7 @@ private func router(_ p: Page) -> NavigationRouter {
 
 extension SerialTests {
     @Suite struct HiddenContentTests {
-        @MainActor @Test func onlyTheShownPageIsMountedAndTracked() throws {
+        @MainActor @Test func onlyTheShownPageIsMountedAndTracked() async throws {
             VisualFixture.forced = true
             defer { VisualFixture.forced = false }
             let savedLanguage = L10nStore.shared.language
@@ -82,7 +99,7 @@ extension SerialTests {
             var expectedRims: [Page: Int] = [:]
             var expectedViews: [Page: Int] = [:]
             for p in Page.allCases {
-                let h = Host(pageAlone(p, m, router(p)))
+                let h = await Host(pageAlone(p, m, router(p)))
                 expectedRims[p] = h.rims
                 expectedViews[p] = h.views
                 h.close()
@@ -100,70 +117,139 @@ extension SerialTests {
 
             // The gate controls the real page. Change a narrow input while hidden and
             // use the same input again after activation as a positive control.
-            let storage = Host(pageAlone(.storage, m, router(.storage)))
+            let storage = await Host(pageAlone(.storage, m, router(.storage)))
             #expect(storage.rims > 0)
             let disk = m.disk
             m.applyVisibility(windows: [], appActive: false)
-            storage.settle(0.1)
+            await storage.settle(0.1)
             #expect(storage.rims == 0)
             let hidden = StoragePageBar.bodyUpdates
             m.disk = nil
-            storage.settle(0.1)
+            await storage.settle(0.1)
             #expect(StoragePageBar.bodyUpdates == hidden)
             #expect(storage.rims == 0)
             m.applyVisibility(windows: [.init(isPanel: false, isVisible: true, isOnScreen: true)], appActive: true)
-            storage.settle(0.2)
+            await storage.settle(0.2)
             #expect(storage.rims > 0)
             let resumed = StoragePageBar.bodyUpdates
             #expect(resumed > hidden)
             m.disk = disk
-            storage.settle(0.2)
+            await storage.settle(0.2)
             #expect(StoragePageBar.bodyUpdates > resumed)
             storage.close()
 
             // 3. One MacContentView at Home.
             let r = NavigationRouter()
-            let h = Host(MacContentView(model: m, router: r, width: width, tier: tier, breakpoints: breakpoints))
+            let h = await Host(MacContentView(model: m, router: r, width: width, tier: tier, breakpoints: breakpoints))
             check(h, .home, "home")
 
             // 4. Every page, with the report over it, then Back.
             for p in Page.allCases where p != .home {
                 r.navigate(to: Destination(p))
-                h.settle()
+                await h.settle()
                 check(h, p, "\(p)")
                 r.isReportShown = true
-                h.settle(0.3)
+                await h.settle(0.3)
                 if p == .storage {
                     #expect(h.rims == 0, "The sheet unmounts Storage's interactive content")
                 } else if p == .cpu {
                     #expect(h.rims == 0, "Report unmounts SoC's interactive content")
                     #expect(h.views <= expectedViews[p]! + slack, "SoC + report: nothing else mounted")
+                    #expect(h.hasViewportBitmap)
                 } else {
                     check(h, p, "\(p) + report")
                 }
                 r.isReportShown = false
                 if p == .cpu {
-                    h.settle()
+                    await h.settle()
                     check(h, p, "SoC after Report dismissal")
+                    #expect(h.stills.isEmpty)
                 }
                 r.back()
-                h.settle()
+                await h.settle()
                 check(h, .home, "Back from \(p)")
             }
 
-            // 5. Report over Home: Home stays mounted (N1 = A).
+            // 5. Report over Home retains a visible still.
             r.isReportShown = true
-            h.settle(0.3)
-            #expect(h.views >= 50 && h.views <= expectedViews[.home]! + slack, "Home stays mounted beneath Report")
-            #expect(h.rims > 0 && h.rims <= expectedRims[.home]!, "neighboring Home rims stay mounted beneath Report")
+            await h.settle(0.3)
+            #expect(h.hasViewportBitmap)
+            #expect(h.views < 50)
+            #expect(h.rims == 0)
             r.isReportShown = false
-            h.settle()
+            await h.settle()
             check(h, .home, "Home after Report dismissal")
+            #expect(h.stills.isEmpty)
             h.close()
         }
 
-        /// MOONPORT-RENAME D7 / V16 (amendment 2): with no notice the main window mounts no `LegacyNoticeOverlay`. The control
-        /// mounts the overlay itself and the same accessibility-tree search must find it, so a missed search cannot pass the check.
+        @MainActor @Test func coverAwaitsUsableBoundsWithoutParkingAnEmptyViewport() async throws {
+            let viewport = MacViewport()
+            viewport.select(.cpu)
+            viewport.resume()
+            #expect(viewport.mountsPage && viewport.presenting)
+            let generation = viewport.generation
+            viewport.captureIfMounted()
+            #expect(viewport.still == nil, "no native anchor supplies a bitmap")
+            viewport.park()
+            #expect(!viewport.mountsPage && !viewport.presenting && !viewport.waitingForCapture)
+            #expect(viewport.generation == generation + 1)
+            viewport.park()
+            #expect(viewport.generation == generation + 1)
+            viewport.select(.cpu)
+            viewport.resume()
+            let h = await Host(HStack(spacing: 0) { Color.blue; Color.green })
+            defer { h.close() }
+            let content = try #require(h.window.contentView)
+            let anchor = NSView(frame: content.bounds.insetBy(dx: -0.2, dy: -0.2))
+            content.addSubview(anchor)
+            viewport.anchor = anchor
+            viewport.noteLayout()
+            anchor.frame = .zero
+            // A resize can clear the anchor before it clears the laid-out host backing.
+            viewport.captureIfMounted()
+            viewport.park()
+            #expect(viewport.still?.size == content.bounds.size)
+            #expect(!viewport.mountsPage && !viewport.presenting && !viewport.waitingForCapture)
+            let parked = viewport.generation
+            viewport.park()
+            #expect(viewport.generation == parked)
+            viewport.resume()
+            #expect(viewport.mountsPage && viewport.presenting && viewport.restoring)
+            viewport.finishRestore()
+            #expect(!viewport.restoring && viewport.still == nil)
+        }
+
+        @MainActor @Test func coverUsesTheSameViewportWhenThePrimaryCacheFails() async throws {
+            VisualFixture.forced = true
+            defer { VisualFixture.forced = false }
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let model = AppModel(dataDirectory: dir)
+            model.applyVisualFixture()
+            let router = NavigationRouter()
+            var primaryAttempts = 0
+            var coverReady = false
+            let host = await Host(MacContentView(model: model, router: router, width: width, tier: tier, breakpoints: breakpoints,
+                                           cacheViewportBitmap: { view, rect in
+                primaryAttempts += 1
+                return primaryAttempts == 1 ? nil : view.bitmapImageRepForCachingDisplay(in: rect)
+            }, coverReady: { coverReady = $0 }))
+            defer { host.close() }
+            try #require(host.rims > 0 && !coverReady && primaryAttempts == 0)
+            router.isReportShown = true
+            await host.settle()
+            #expect(coverReady && host.hasViewportBitmap && host.rims == 0 && primaryAttempts == 1)
+            let size = try #require(host.stills.first?.image?.size)
+            #expect(size == host.stills.first?.bounds.size)
+            router.isReportShown = false
+            await host.settle()
+            #expect(!coverReady && host.stills.isEmpty && host.rims > 0 && primaryAttempts == 1)
+        }
+
+        /// The notice replaces the Home tree with a still. Measure that replacement
+        /// separately so the positive overlay control compares equivalent content slots.
         @MainActor @Test func noLegacyNoticeOverlayWithoutNotice() async throws {
             VisualFixture.forced = true
             defer { VisualFixture.forced = false }
@@ -179,20 +265,35 @@ extension SerialTests {
             /// Presence metric (R1): NSView count of the main window after the 0.6 s present delay and the entrance start.
             /// Waits with `Task.sleep` (not the run loop) so the view's own 0.6 s `Task.sleep` can resume on the main actor.
             func viewCount(_ notice: LegacyNotice?) async throws -> Int {
-                let h = Host(MainWindowView(model: m, legacyNoticeOverride: notice, pendingURL: dir.appendingPathComponent("welcome-pending.json")))
+                let h = await Host(MainWindowView(model: m, legacyNoticeOverride: notice, pendingURL: dir.appendingPathComponent("welcome-pending.json")))
                 defer { h.close() }
                 try await Task.sleep(for: .seconds(1.6))
-                h.settle(0.2)
+                await h.settle(0.2)
                 return h.views
             }
+            func viewportCount(covered: Bool) async throws -> Int {
+                var ready = false
+                let h = await Host(MacContentView(model: m, router: NavigationRouter(), width: width, tier: tier,
+                                            breakpoints: breakpoints, tracksWindow: true, noticeCovers: covered,
+                                            coverReady: { ready = $0 }))
+                defer { h.close() }
+                try await Task.sleep(for: .milliseconds(50))
+                await h.settle(0.1)
+                #expect(ready == covered && h.hasViewportBitmap == covered)
+                return h.views
+            }
+            let parkedViews = try await viewportCount(covered: true)
+            let visibleViews = try await viewportCount(covered: false)
+            #expect(parkedViews < visibleViews)
             let without = try await viewCount(nil)
             let with = try await viewCount(VisualFixture.legacyNotice)
-            #expect(with - without >= 10, "control: a notice mounts the overlay (\(without) -> \(with) views)")
+            #expect(with - without + visibleViews - parkedViews >= 10,
+                    "control: a notice adds the overlay while parking Home (\(without) -> \(with) views)")
             #expect(try await viewCount(nil) == without, "no notice, no overlay: the view count is the plain window's")
         }
 
         /// APPEAR-COST R3/R8: Home's staggered entrance starts once per window; Back to Home mounts Home without `DS3Appear`.
-        @MainActor @Test func homeEntrancePlaysOncePerWindow() throws {
+        @MainActor @Test func homeEntrancePlaysOncePerWindow() async throws {
             VisualFixture.forced = false
             #expect(!DS3Motion.isFrozen, "the check needs live motion (same precondition as EndlessAnimationTests)")
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent("md-entrance-\(UUID().uuidString)", isDirectory: true)
@@ -202,28 +303,28 @@ extension SerialTests {
             m.applyVisualFixture()
             let r = NavigationRouter()
             let n0 = DS3Appear.entranceStarts
-            let h = Host(MacContentView(model: m, router: r, width: width, tier: tier, breakpoints: breakpoints))
-            h.settle(1.0)
+            let h = await Host(MacContentView(model: m, router: r, width: width, tier: tier, breakpoints: breakpoints))
+            await h.settle(1.0)
             let homeStarts = DS3Appear.entranceStarts - n0
             #expect(homeStarts >= 9, "first Home: attention slot + Now card + 7-8 tiles start an entrance each (got \(homeStarts))")
             r.navigate(to: Destination(.memory))
-            h.settle(1.0)
+            await h.settle(1.0)
             let afterMemory = DS3Appear.entranceStarts
             #expect(afterMemory > n0 + homeStarts, "Memory's cards and slide start entrances")
             r.back()
-            h.settle(1.0)
+            await h.settle(1.0)
             #expect(DS3Appear.entranceStarts == afterMemory, "Back from Memory starts no Home entrance")
 
             r.navigate(to: Destination(.cpu))
-            h.settle(1.0)
+            await h.settle(1.0)
             #expect(h.rims > 0, "SoC mounts and registers rims")
             let afterSoC = DS3Appear.entranceStarts
             r.back()
-            h.settle(1.0)
+            await h.settle(1.0)
             #expect(DS3Appear.entranceStarts == afterSoC, "Back from SoC starts no Home entrance")
             // A fresh window starts fresh.
-            let h2 = Host(MacContentView(model: m, router: NavigationRouter(), width: width, tier: tier, breakpoints: breakpoints))
-            h2.settle(1.0)
+            let h2 = await Host(MacContentView(model: m, router: NavigationRouter(), width: width, tier: tier, breakpoints: breakpoints))
+            await h2.settle(1.0)
             #expect(DS3Appear.entranceStarts - afterSoC >= 9, "a new window plays the first-open entrance again")
             h.close(); h2.close()
         }
@@ -253,10 +354,10 @@ private func withStorageHostModel(time: TimeSource = .live, passCollect: AppMode
 }
 
 @MainActor
-private func setStorageHostPaused(_ paused: Bool, model: AppModel, host: Host) {
+private func setStorageHostPaused(_ paused: Bool, model: AppModel, host: Host) async {
     let windows: [WindowFacts] = paused ? [] : [.init(isPanel: false, isVisible: true, isOnScreen: true)]
     model.applyVisibility(windows: windows, appActive: !paused)
-    host.settle(0.15)
+    await host.settle(0.15)
 }
 
 private struct InactiveStorageHost: View {
@@ -314,12 +415,12 @@ extension SerialTests.HiddenContentTests {
                 return sizes
             }, install: {})
             storage.applyFixture(folderSizes: sizes)
-            let host = Host(TrashCardsHost(model: model, ui: ui))
+            let host = await Host(TrashCardsHost(model: model, ui: ui))
             defer { host.close() }
-            @MainActor func pause(_ paused: Bool) {
+            @MainActor func pause(_ paused: Bool) async {
                 model.applyVisibility(windows: paused ? [] : [.init(isPanel: false, isVisible: true, isOnScreen: true)],
                                       appActive: !paused)
-                host.settle(0.1)
+                await host.settle(0.1)
                 #expect(model.isPaused == paused && (host.rims == 0) == paused)
             }
             @MainActor func submit() {
@@ -333,7 +434,7 @@ extension SerialTests.HiddenContentTests {
                 storage.refreshNow()
                 await settle { countGate.parked != nil }
                 countGate.hold = false
-                pause(true)
+                await pause(true)
                 reply?(outcome)
                 #expect(panel.open && panel.count == 7)
                 sizes.homeDirs.removeAll { $0.path == path }
@@ -341,32 +442,32 @@ extension SerialTests.HiddenContentTests {
                 countGate.parked = nil
                 await storage.sizeCountTask?.value
                 #expect(!ui.ownsEscape && panel.error == nil && panel.count == nil)
-                if index == 0 { pause(false) }
+                if index == 0 { await pause(false) }
                 #expect(!ui.ownsEscape)
                 sizes.homeDirs.append(DirSize(path: path, bytes: 3_000_000_000))
                 storage.refreshNow()
                 await storage.sizeCountTask?.value
-                if index == 1 { pause(false) }
+                if index == 1 { await pause(false) }
                 submit()
                 #expect(!ui.ownsEscape && submissions == index + 1)
             }
             panel.begin(controller: storage, actions: actions, context: context)
             for outcome in [StorageTrashOutcome.failed(detail: "locked"), .notPermitted] {
                 submit()
-                pause(true)
+                await pause(true)
                 reply?(outcome)
                 storage.refreshNow()
                 await storage.sizeCountTask?.value
-                pause(false)
+                await pause(false)
                 #expect(ui.ownsEscape && panel.error == outcome && panel.count == 7)
             }
             submit()
-            pause(true)
+            await pause(true)
             let before = counts
             reply?(.emptied)
             reply?(.emptied)
             await storage.sizeCountTask?.value
-            pause(false)
+            await pause(false)
             #expect(submissions == 5 && reads == 1 && counts == before + 1 && !ui.ownsEscape)
         }
     }
@@ -390,7 +491,7 @@ extension SerialTests.HiddenContentTests {
             })
             controller.applyStorageActions(actions, count: { recounted }, install: {})
             #expect(model.report.homeDirs == nil, "The report has not received its first overlay")
-            let host = Host(card)
+            let host = await Host(card)
             defer { host.close() }
             let rows = StoragePageModel.homeRows(homeDirs: cached.homeDirs, homeCaches: cached.homeCaches,
                                                  home: home, trash: cached.storageTrashMeasurement(at: trash))
@@ -399,7 +500,7 @@ extension SerialTests.HiddenContentTests {
             #expect(context()?.row == trash)
 
             ui.trash.begin(controller: controller, actions: actions, context: context)
-            host.settle(0.1)
+            await host.settle(0.1)
             #expect(counts == 1 && ui.ownsEscape && ui.trash.count == 7)
 
             controller.refreshNow()
@@ -408,7 +509,7 @@ extension SerialTests.HiddenContentTests {
             #expect(model.report.homeDirs == recounted.homeDirs)
             #expect(model.report.folderSizesCountedAt == recounted.countedAt)
             #expect(context() == nil && !ui.ownsEscape)
-            host.settle(0.1)
+            await host.settle(0.1)
             #expect(host.storageFills.count == rows.count - 1)
             ui.trash.begin(controller: controller, actions: actions, context: context)
             #expect(counts == 1)
@@ -419,21 +520,21 @@ extension SerialTests.HiddenContentTests {
         try await withStorageHostModel { model in
             model.applyStorageFixture("trash-confirm")
             let r = router(.storage)
-            let host = Host(pageAlone(.storage, model, r))
+            let host = await Host(pageAlone(.storage, model, r))
             defer { host.close() }
             #expect(r.isInlineConfirmOpen)
             model.applyVisibility(windows: [], appActive: false)
-            host.settle(0.1)
+            await host.settle(0.1)
             #expect(!r.isInlineConfirmOpen && host.rims == 0)
             var sizes = VisualFixture.folderSizes()
             sizes.homeDirs.removeAll { $0.path.hasSuffix("/.Trash") }
             model.storage.applyFixture(folderSizes: sizes)
-            host.settle(0.1)
+            await host.settle(0.1)
             model.applyVisibility(windows: [.init(isPanel: false, isVisible: true, isOnScreen: true)], appActive: true)
-            host.settle(0.15)
+            await host.settle(0.15)
             #expect(!r.isInlineConfirmOpen && host.rims > 0)
             model.storage.applyFixture(folderSizes: VisualFixture.folderSizes())
-            host.settle(0.1)
+            await host.settle(0.1)
             #expect(!r.isInlineConfirmOpen)
         }
     }
@@ -512,12 +613,12 @@ extension SerialTests.HiddenContentTests {
         }
     }
 
-    @MainActor @Test func smartLowerPanelPairUsesTheHeightOfWrappedContentAtItsAssignedWidth() {
+    @MainActor @Test func smartLowerPanelPairUsesTheHeightOfWrappedContentAtItsAssignedWidth() async {
         let width: CGFloat = 704
         let columns = StorageHealthPairLayout.widths(for: width)
         var reliability = CGSize.zero
         var lifetime = CGSize.zero
-        let host = Host(StorageHealthPairLayout(width: width) {
+        let host = await Host(StorageHealthPairLayout(width: width) {
             Text(String(repeating: "Reliability information ", count: 9))
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -539,7 +640,7 @@ extension SerialTests.HiddenContentTests {
             let route = router(.storage)
             route.navigate(to: Destination(.storage, focus: .smart))
             let ui = StorageInteraction(router: route, presentation: model.storage.presentation)
-            let host = Host(StoragePage(model: model, ui: ui, breakpoints: breakpoints))
+            let host = await Host(StoragePage(model: model, ui: ui, breakpoints: breakpoints))
             defer { host.close() }
 
             #expect(!ui.viewportCards.contains(.disk), "The destination must begin offscreen")
@@ -547,35 +648,35 @@ extension SerialTests.HiddenContentTests {
             let bottom = try #require(ui.scrollExtent?.offset)
             ui.activate(model)
             #expect(ui.jump?.target == .diskNote)
-            host.settle(0.2)
+            await host.settle(0.2)
             #expect(ui.jump == nil)
             #expect(ui.visible.contains(.diskNote))
             #expect(ui.scrollExtent.map { $0.offset < bottom } == true)
             let disk = try #require(ui.scrollExtent?.offset)
-            host.settle(0.2)
+            await host.settle(0.2)
             #expect(ui.scrollExtent?.offset == disk, "Focus must not scroll the note a second time")
 
             model.applyStorageFixture("smart-failing")
-            host.settle(0.1)
+            await host.settle(0.1)
             let target = try #require(model.storageStatus(selected: ui.selection.id).navigationTarget)
             #expect(!ui.visible.contains(target), "The SMART diagnostic must begin offscreen")
             ui.activate(model)
             #expect(ui.jump?.target == target)
-            host.settle(0.2)
+            await host.settle(0.2)
             #expect(ui.jump == nil)
             #expect(ui.visible.contains(target))
             #expect(ui.scrollExtent.map { $0.offset > disk } == true)
 
             model.applyStorageFixture("ok")
-            host.settle(0.1)
+            await host.settle(0.1)
             #expect(!ui.viewportCards.contains(.disk))
             ui.activate(model)
             #expect(ui.jump?.target == .diskTop)
-            host.settle(0.2)
+            await host.settle(0.2)
             #expect(ui.jump == nil && ui.visible.contains(.occupancy))
             let healthy = try #require(ui.scrollExtent)
             #expect(abs(healthy.offset - healthy.minimum) <= 1)
-            host.settle(0.2)
+            await host.settle(0.2)
             #expect(ui.scrollExtent == healthy, "Heading focus must preserve the top of Disk")
         }
     }
@@ -584,14 +685,14 @@ extension SerialTests.HiddenContentTests {
         try await withStorageHostModel { model in
             model.applyStorageFixture("ok")
             let ui = StorageInteraction(router: router(.storage))
-            let host = Host(StorageFoldersCard(model: model, ui: ui, width: 1050, proxy: nil))
+            let host = await Host(StorageFoldersCard(model: model, ui: ui, width: 1050, proxy: nil))
             defer { host.close() }
             let home = host.storageFillWidths
             #expect(!home.isEmpty)
             let switches: [FoldersSegment] = [.system, .home, .system, .home]
             for segment in switches {
                 ui.segment = segment
-                host.settle(0.05)
+                await host.settle(0.05)
                 let current = host.storageFillWidths
                 #expect(!current.isEmpty, "The segment has a cached list")
                 #expect((current == home) == (segment == .home))
@@ -608,54 +709,54 @@ extension SerialTests.HiddenContentTests {
             let original = try #require(all.first { $0.id == "/dev/disk7" })
             let internalDrive = try #require(all.first { $0.id == "internal" })
             ui.selection.id = original.id
-            let host = Host(ScrollViewReader { proxy in
+            let host = await Host(ScrollViewReader { proxy in
                 ScrollView { StorageCards(model: model, ui: ui, width: 1050, proxy: proxy) }
                     .coordinateSpace(.named(StoragePage.space))
             })
             defer { host.close() }
             let mounted = host.rims
             ui.selection.pickerOpen = true
-            host.settle(0.1)
+            await host.settle(0.1)
             #expect(ui.selection.pickerOpen)
             ui.viewport = CGRect(x: 0, y: 0, width: 1150, height: 200)
-            host.settle(0.15)
+            await host.settle(0.15)
             #expect(host.rims < mounted && !ui.selection.pickerOpen)
             #expect(ui.selection.id == original.id)
             var replacement = original
             replacement.title = "Replacement"
             replacement.health?.mediaErrors = 1
             model.reportHost.write(\.smart, [replacement, internalDrive])
-            host.settle(0.1)
+            await host.settle(0.1)
             #expect(ui.selection.id == original.id)
             for viewport in [ui.viewport, .zero] {
                 ui.viewport = viewport
                 model.reportHost.write(\.smart, all)
-                host.settle(0.1)
+                await host.settle(0.1)
                 ui.selection.id = original.id
                 ui.selection.pickerOpen = true
                 ui.selection.focusID = original.id
                 model.reportHost.write(\.smart, all.reversed())
                 model.reportHost.write(\.smart, all.map { $0.id == original.id ? replacement : $0 })
-                host.settle(0.1)
+                await host.settle(0.1)
                 #expect(ui.selection.id == original.id && ui.selection.pickerOpen)
                 // Same final IDs, no intermediate layout. The removed choice and
                 // picker focus must not transfer to the replacement.
                 model.reportHost.write(\.smart, [internalDrive])
                 model.reportHost.write(\.smart, all.map { $0.id == original.id ? replacement : $0 })
-                host.settle(0.1)
+                await host.settle(0.1)
                 #expect(ui.selection.id == internalDrive.id && !ui.selection.pickerOpen && ui.selection.focusID == nil)
 
                 ui.selection.id = original.id
-                host.settle(0.1)
+                await host.settle(0.1)
                 model.reportHost.write(\.smart, [internalDrive])
                 // The observer reconciles the final commit in a queued main-actor task.
                 await settle { ui.selection.id == "internal" }
                 #expect(ui.selection.id == "internal")
                 model.reportHost.write(\.smart, [internalDrive, replacement])
-                host.settle(0.1)
+                await host.settle(0.1)
                 #expect(ui.selection.id == "internal")
                 ui.viewport = .zero
-                host.settle(0.1)
+                await host.settle(0.1)
                 #expect(ui.selection.id == "internal")
             }
         }
@@ -681,21 +782,21 @@ extension SerialTests.HiddenContentTests {
             let smart = SmartToolsController(host: reportHost, time: clock.source, deps: fake.deps)
             let ui = StorageInteraction(router: router(.storage))
             ui.selection.id = original.id
-            let host = Host(ScrollViewReader { proxy in
+            let host = await Host(ScrollViewReader { proxy in
                 ScrollView { StorageCards(model: model, ui: ui, width: 1050, proxy: proxy) }
                     .coordinateSpace(.named(StoragePage.space))
             })
             defer { host.close() }
             let mountedRims = host.rims
             ui.viewport = CGRect(x: 0, y: 0, width: 1150, height: 200)
-            host.settle(0.2)
+            await host.settle(0.2)
             #expect(host.rims < mountedRims)
 
             model.beginPass(trigger: .automatic)
             await settle { pass.parked }
             #expect(model.report.smart == nil)
             #expect(model.homeReport.smart?.map(\.id) == [internalDrive.id, original.id])
-            host.settle(0.2)
+            await host.settle(0.2)
             #expect(ui.selection.id == original.id, "The partial blank is not a committed removal")
 
             var committedIDs: [[String]] = []
@@ -708,10 +809,10 @@ extension SerialTests.HiddenContentTests {
             await settle { committedIDs.count == 2 }
             #expect(committedIDs == [[internalDrive.id], [internalDrive.id, original.id]])
             #expect(smart.updatedAt == clock.now && model.homeReport.smart?.last?.title == replacement.title)
-            host.settle(0.2)
+            await host.settle(0.2)
             #expect(ui.selection.id == internalDrive.id)
             ui.viewport = .zero
-            host.settle(0.2)
+            await host.settle(0.2)
             #expect(host.rims == mountedRims)
             #expect(ui.selection.id == internalDrive.id)
         }
@@ -736,7 +837,7 @@ extension SerialTests.HiddenContentTests {
             let smart = SmartToolsController(host: model.reportHost, time: clock.source, deps: fake.deps)
             let ui = StorageInteraction(router: router(.storage))
             ui.selection.id = original.id
-            let host = Host(StoragePage(model: model, ui: ui, breakpoints: breakpoints))
+            let host = await Host(StoragePage(model: model, ui: ui, breakpoints: breakpoints))
             defer { host.close() }
             let mountedRims = host.rims
             #expect(mountedRims > 0)
@@ -745,7 +846,7 @@ extension SerialTests.HiddenContentTests {
             defer { pass.release() }
             await settle { pass.parked }
             #expect(model.report.smart == nil && model.homeReport.smart == before)
-            host.settle(0.15)
+            await host.settle(0.15)
             #expect(ui.selection.id == original.id, "The partial blank is not a committed removal")
 
             var commits: [[SmartDisk]] = []
@@ -755,20 +856,20 @@ extension SerialTests.HiddenContentTests {
             model.reportHost.afterPass { commits.append(model.homeReport.smart ?? []) }
             #expect(fake.collectCalls == 1 && smart.updatedAt == nil && commits.isEmpty)
 
-            setStorageHostPaused(true, model: model, host: host)
+            await setStorageHostPaused(true, model: model, host: host)
             #expect(model.isPaused && host.rims == 0 && ui.selection.id == original.id)
             let hiddenViews = host.views
             let hiddenBarUpdates = StoragePageBar.bodyUpdates
             let hiddenSelection = ui.selection
             pass.release()
             await settle { commits.count == 2 }
-            host.settle(0.15)
+            await host.settle(0.15)
             #expect(commits == [removal, after] && model.homeReport.smart == after)
             #expect(smart.updatedAt == clock.now && fake.collectCalls == 1 && pass.calls == 1)
             #expect(ui.selection == hiddenSelection && host.rims == 0 && host.views == hiddenViews)
             #expect(StoragePageBar.bodyUpdates == hiddenBarUpdates)
 
-            setStorageHostPaused(false, model: model, host: host)
+            await setStorageHostPaused(false, model: model, host: host)
             #expect(ui.selection.id == internalDrive.id)
             #expect(!ui.selection.pickerOpen && ui.selection.focusID == nil && host.rims == mountedRims)
         }
@@ -789,7 +890,7 @@ extension SerialTests.HiddenContentTests {
             model.reportHost.write(\.smart, [internalDrive, original, survivingDrive])
             let ui = StorageInteraction(router: router(.storage))
             ui.selection.id = original.id
-            let host = Host(StoragePage(model: model, ui: ui, breakpoints: breakpoints))
+            let host = await Host(StoragePage(model: model, ui: ui, breakpoints: breakpoints))
             defer { host.close() }
             #expect(host.rims > 0)
 
@@ -797,7 +898,7 @@ extension SerialTests.HiddenContentTests {
                 model.reportHost.write(\.smart, removal)
                 #expect(model.homeReport.smart == removal && ui.selection.id == original.id)
             }
-            setStorageHostPaused(true, model: model, host: host)
+            await setStorageHostPaused(true, model: model, host: host)
             #expect(model.isPaused && host.rims == 0 && ui.selection.id == original.id)
             let hiddenViews = host.views
             let hiddenBarUpdates = StoragePageBar.bodyUpdates
@@ -807,17 +908,17 @@ extension SerialTests.HiddenContentTests {
                 model.reportHost.write(\.smart, removal)
             }
             await Task.yield()
-            host.settle(0.15)
+            await host.settle(0.15)
             #expect(model.homeReport.smart == removal && ui.selection == hiddenSelection)
             #expect(host.rims == 0 && host.views == hiddenViews && StoragePageBar.bodyUpdates == hiddenBarUpdates)
 
             model.reportHost.write(\.smart, after)
             await Task.yield()
-            host.settle(0.15)
+            await host.settle(0.15)
             #expect(model.homeReport.smart == after && ui.selection == hiddenSelection)
             #expect(host.rims == 0 && host.views == hiddenViews && StoragePageBar.bodyUpdates == hiddenBarUpdates)
 
-            setStorageHostPaused(false, model: model, host: host)
+            await setStorageHostPaused(false, model: model, host: host)
             #expect(ui.selection.id == survivingDrive.id && host.rims > 0)
             #expect(!ui.selection.pickerOpen && ui.selection.focusID == nil)
         }
@@ -832,10 +933,10 @@ extension SerialTests.HiddenContentTests {
             model.reportHost.write(\.smart, before)
             let ui = StorageInteraction(router: router(.storage))
             ui.selection.id = external.id
-            let host = Host(StoragePage(model: model, ui: ui, breakpoints: breakpoints))
+            let host = await Host(StoragePage(model: model, ui: ui, breakpoints: breakpoints))
             defer { host.close() }
 
-            setStorageHostPaused(true, model: model, host: host)
+            await setStorageHostPaused(true, model: model, host: host)
             let hiddenViews = host.views
             let hiddenBarUpdates = StoragePageBar.bodyUpdates
             var failingInternal = internalDrive
@@ -843,29 +944,29 @@ extension SerialTests.HiddenContentTests {
             model.reportHost.write(\.smart, before)
             model.reportHost.write(\.smart, [external, internalDrive])
             model.reportHost.write(\.smart, [external, failingInternal])
-            host.settle(0.15)
+            await host.settle(0.15)
             #expect(ui.selection.id == external.id && host.rims == 0 && host.views == hiddenViews)
             #expect(StoragePageBar.bodyUpdates == hiddenBarUpdates)
-            setStorageHostPaused(false, model: model, host: host)
+            await setStorageHostPaused(false, model: model, host: host)
             #expect(ui.selection.id == external.id && host.rims > 0)
 
-            setStorageHostPaused(true, model: model, host: host)
+            await setStorageHostPaused(true, model: model, host: host)
             model.reportHost.write(\.smart, [])
             #expect(ui.selection.id == external.id)
-            setStorageHostPaused(false, model: model, host: host)
+            await setStorageHostPaused(false, model: model, host: host)
             #expect(ui.selection.id == nil && host.rims > 0)
 
-            setStorageHostPaused(true, model: model, host: host)
+            await setStorageHostPaused(true, model: model, host: host)
             model.reportHost.write(\.smart, before)
             #expect(ui.selection.id == nil)
-            setStorageHostPaused(false, model: model, host: host)
+            await setStorageHostPaused(false, model: model, host: host)
             #expect(ui.selection.id == internalDrive.id && host.rims > 0)
         }
     }
 
-    @MainActor @Test func storagePickerReservesItsLastRowBelowTheTrigger() {
+    @MainActor @Test func storagePickerReservesItsLastRowBelowTheTrigger() async {
         var trigger = CGRect.zero, panel = CGRect.zero, last = CGRect.zero, card = CGRect.zero
-        let host = Host(ScrollViewReader { outer in
+        let host = await Host(ScrollViewReader { outer in
             ScrollView {
                 Color.clear.frame(height: 700)
                 StoragePickerOverlay {
@@ -916,7 +1017,7 @@ extension SerialTests.HiddenContentTests {
                 model.report.smart = drives
                 let ui = StorageInteraction(router: router(.storage), presentation: model.storage.presentation)
                 var height: CGFloat = 0
-                let host = Host(ScrollViewReader { proxy in
+                let host = await Host(ScrollViewReader { proxy in
                     ScrollView {
                         StorageSmartCard(model: model, ui: ui, width: width, proxy: proxy)
                             .frame(width: width + 44)
@@ -926,17 +1027,17 @@ extension SerialTests.HiddenContentTests {
                 defer { host.close() }
                 let short = height
                 ui.selection.pickerOpen = true
-                host.settle(0.15)
+                await host.settle(0.15)
                 #expect(short > 0 && height > short + 36, "The menu extends past the original scroll padding at width \(width)")
                 let extended = height
                 ui.escape()
-                host.settle(0.1)
+                await host.settle(0.1)
                 #expect(height == short)
                 model.report.smart?[0].health = SmartHealth(temperatureC: 41)
-                host.settle(0.1)
+                await host.settle(0.1)
                 let tall = height
                 ui.selection.pickerOpen = true
-                host.settle(0.15)
+                await host.settle(0.15)
                 #expect(height == tall && tall > extended)
             }
         }
@@ -988,7 +1089,7 @@ private struct StorageRailHost: View {
 }
 
 extension SerialTests.HiddenContentTests {
-    @MainActor @Test func storageRailRemountsAtLatestTargetAtBothViewportEdges() throws {
+    @MainActor @Test func storageRailRemountsAtLatestTargetAtBothViewportEdges() async throws {
         let wasFrozen = VisualFixture.forced
         VisualFixture.forced = false
         defer { VisualFixture.forced = wasFrozen }
@@ -1003,43 +1104,43 @@ extension SerialTests.HiddenContentTests {
         defer { BarFillLayerView.storageAnimationSubmitted = nil }
         #endif
 
-        let host = Host(StorageRailHost(ui: ui, sample: sample))
+        let host = await Host(StorageRailHost(ui: ui, sample: sample))
         defer { host.close() }
         #expect(host.storageFills.isEmpty, "An unmeasured page viewport must wait")
         ui.stickyBottom = 103
         ui.viewport = CGRect(x: 0, y: 0, width: 1150, height: 700)
-        host.settle(0.1)
+        await host.settle(0.1)
         #expect(host.storageFills.isEmpty, "Top edge contact has no overlap")
         ui.stickyBottom = 102
-        host.settle(0.1)
+        await host.settle(0.1)
         let first = try #require(host.storageFills.only)
         #expect(first.layer?.sublayers?.first?.bounds.width == 120)
         ui.stickyBottom = 72
-        host.settle(0.05)
+        await host.settle(0.05)
         #expect(host.storageFills.only === first, "Full overlap retains the partially visible rail")
 
         sample.fraction = 0.55
-        host.settle(0.05)
+        await host.settle(0.05)
         #expect(first.layer?.sublayers?.first?.bounds.width == 165)
         #if DEBUG
         #expect(submissions == ["bounds"])
         submissions.removeAll()
         #endif
         ui.stickyBottom = 103
-        host.settle(0.1)
+        await host.settle(0.1)
         #expect(host.storageFills.isEmpty)
         #expect(first.layer?.sublayers?.first?.animationKeys()?.isEmpty ?? true)
         sample.fraction = 0.7
-        host.settle(0.1)
+        await host.settle(0.1)
         #expect(host.storageFills.isEmpty)
 
         ui.stickyBottom = 72
         ui.viewport.size.height = 96
-        host.settle(0.1)
+        await host.settle(0.1)
         let second = try #require(host.storageFills.only)
         #expect(second !== first && second.layer?.sublayers?.first?.bounds.width == 210)
         ui.viewport.size.height = 95
-        host.settle(0.1)
+        await host.settle(0.1)
         #expect(host.storageFills.isEmpty, "Bottom edge contact has no overlap")
         #if DEBUG
         #expect(submissions.isEmpty)
@@ -1092,14 +1193,14 @@ extension SerialTests.HiddenContentTests {
                 StorageFoldersCard.testTimelineDate = nil
                 StorageFoldersCard.contentEvaluated = nil
             }
-            let host = Host(InactiveStorageHost(model: model, ui: ui))
+            let host = await Host(InactiveStorageHost(model: model, ui: ui))
             defer { host.close() }
             let liveWidths = host.storageFillWidths
             #expect(!liveWidths.isEmpty && host.rims > 0 && evaluations > 0)
 
             let visibleWindow = WindowFacts(isPanel: false, isVisible: true, isOnScreen: true)
             model.applyVisibility(windows: [visibleWindow], appActive: false)
-            host.settle(0.15)
+            await host.settle(0.15)
             #expect(host.rims == 0 && host.storageFills.isEmpty)
             let inactiveBar = StoragePageBar.bodyUpdates
             let inactiveFolders = evaluations
@@ -1108,12 +1209,12 @@ extension SerialTests.HiddenContentTests {
             changed.dataUsed = 170_000_000_000
             model.disk = changed
             model.reportHost.write(\.smart, VisualFixture.storageDrives("smart-failing"))
-            host.settle(0.15)
+            await host.settle(0.15)
             #expect(StoragePageBar.bodyUpdates == inactiveBar && evaluations == inactiveFolders)
             #expect(host.rims == 0 && host.storageFills.isEmpty)
 
             model.applyVisibility(windows: [visibleWindow], appActive: true)
-            host.settle(0.15)
+            await host.settle(0.15)
             #expect(StoragePageBar.bodyUpdates > inactiveBar && evaluations > inactiveFolders)
             #expect(host.rims > 0 && !host.storageFills.isEmpty)
             #expect(host.storageFillWidths != liveWidths)
@@ -1142,7 +1243,7 @@ extension SerialTests.HiddenContentTests {
                 BarFillLayerView.storageAnimationSubmitted = nil
             }
 
-            let host = Host(ScrollView {
+            let host = await Host(ScrollView {
                 TrashCardsHost(model: model, ui: ui)
                     .padding(.top, 88)
                     .environment(\.storageFillViewport, ui)
@@ -1155,11 +1256,11 @@ extension SerialTests.HiddenContentTests {
             var drives = try #require(model.report.smart)
             drives[0].health?.spareThreshold = nil
             model.reportHost.write(\.smart, drives)
-            host.settle(0.1)
+            await host.settle(0.1)
             #expect(evaluations == oldEvaluations, "A SMART-only commit skips the Folders minute content")
             #expect(submissions.isEmpty)
 
-            let smartHost = Host(StorageSmartCard(model: model, ui: ui, width: 1050, proxy: nil))
+            let smartHost = await Host(StorageSmartCard(model: model, ui: ui, width: 1050, proxy: nil))
             defer { smartHost.close() }
             #expect(submissions.isEmpty)
             let spare = try #require(smartHost.storageFills.first { view in
@@ -1171,7 +1272,7 @@ extension SerialTests.HiddenContentTests {
             let spareWidth = spareLayer.bounds.width
             drives[0].health?.spareThreshold = 99
             model.reportHost.write(\.smart, drives)
-            smartHost.settle(0.1)
+            await smartHost.settle(0.1)
             #expect(evaluations == oldEvaluations)
             #expect(spareLayer.backgroundColor != spareColor && spareLayer.bounds.width == spareWidth)
             #expect(submissions.count == 1 && submissions.first?.key == "backgroundColor")
@@ -1184,7 +1285,7 @@ extension SerialTests.HiddenContentTests {
             sample.dataUsed = 140_000_000_000
             sample.sysUsed = 38_000_000_000
             model.disk = sample
-            host.settle(0.1)
+            await host.settle(0.1)
             #expect(!submissions.isEmpty && submissions.allSatisfy { $0.key == "bounds" && $0.duration == 0.45 })
             submissions.removeAll()
 
@@ -1198,7 +1299,7 @@ extension SerialTests.HiddenContentTests {
             let count = try #require(model.storage.sizeCountTask)
             await count.value
             #expect(model.report.homeDirs == folders.homeDirs)
-            host.settle(0.1)
+            await host.settle(0.1)
             #expect(evaluations > beforeFolders, "A real Folders update reaches the minute content")
             #expect(submissions.contains { $0.key == "bounds" && $0.duration == 0.45 })
             submissions.removeAll()
@@ -1208,24 +1309,24 @@ extension SerialTests.HiddenContentTests {
             #expect(unrelatedSmart[0].health?.availableSpare == 100 && unrelatedSmart[0].health?.spareThreshold == 99)
             unrelatedSmart[0].health?.spareThreshold = 97
             model.reportHost.write(\.smart, unrelatedSmart)
-            smartHost.settle(0.1)
+            await smartHost.settle(0.1)
             #expect(evaluations == afterFolders, "A SMART-only commit skips Folders after a count")
             #expect(submissions.isEmpty, "A threshold change with the same semantic color submits no rail animations")
             submissions.removeAll()
 
             let updatedWidths = host.storageFillWidths
-            setStorageHostPaused(true, model: model, host: host)
+            await setStorageHostPaused(true, model: model, host: host)
             #expect(host.storageFills.isEmpty)
-            setStorageHostPaused(false, model: model, host: host)
+            await setStorageHostPaused(false, model: model, host: host)
             #expect(host.storageFillWidths == updatedWidths)
             #expect(submissions.isEmpty, "Unchanged resume submits no rail animations")
 
-            setStorageHostPaused(true, model: model, host: host)
+            await setStorageHostPaused(true, model: model, host: host)
             let whileHidden = evaluations
             model.disk = disk
-            host.settle(0.1)
+            await host.settle(0.1)
             #expect(host.storageFills.isEmpty && evaluations == whileHidden && submissions.isEmpty)
-            setStorageHostPaused(false, model: model, host: host)
+            await setStorageHostPaused(false, model: model, host: host)
             let resumed = host.storageFillWidths
             #expect(resumed.count == updatedWidths.count && resumed != updatedWidths)
             #expect(submissions.isEmpty, "Changed hidden data mounts at its latest target without replay")
@@ -1260,31 +1361,31 @@ private struct MarkerHost: View {
 }
 
 extension SerialTests.HiddenContentTests {
-    @MainActor @Test func storageMarkerUnmountsDuringAGlideAndResumesAtCurrentFraction() {
+    @MainActor @Test func storageMarkerUnmountsDuringAGlideAndResumesAtCurrentFraction() async {
         let ui = StorageInteraction(router: router(.storage))
         ui.viewport = CGRect(x: 0, y: 0, width: 1150, height: 700)
         let samples = MarkerSamples()
-        let host = Host(MarkerHost(ui: ui, samples: samples))
+        let host = await Host(MarkerHost(ui: ui, samples: samples))
         defer { host.close() }
         #expect(samples.mounts == [0.93])
         samples.fraction = 0.975
-        host.settle(0.05)
+        await host.settle(0.05)
         #expect(samples.glides > 0)
         ui.stickyBottom = 15
-        host.settle(0.05)
+        await host.settle(0.05)
         #expect(samples.removals == 1)
         let prior = samples.glides
         samples.fraction = 0.95
-        host.settle(0.1)
+        await host.settle(0.1)
         #expect(samples.glides == prior)
         ui.stickyBottom = 14
-        host.settle(0.1)
+        await host.settle(0.1)
         #expect(samples.mounts == [0.93, 0.95] && samples.glides == prior)
         samples.fraction = 0.94
-        host.settle(0.05)
+        await host.settle(0.05)
         #expect(samples.glides > prior)
         ui.viewport.origin.y = 16
-        host.settle(0.1)
+        await host.settle(0.1)
         #expect(samples.removals == 2)
     }
 }

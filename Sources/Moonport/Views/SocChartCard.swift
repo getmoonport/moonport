@@ -33,24 +33,35 @@ struct SocChartRegion: View {
     var enabled = true
 
     @Environment(\.socInScrollViewport) private var scrollViewport
+    @Environment(\.macDisplay) private var macDisplay
     @State private var onScreen: Bool?
     @State private var seeded = false
 
     var body: some View {
         Group {
-            if enabled && (onScreen ?? !scrollViewport) {
-                plot
+            if macDisplay.held {
+                let _ = macDisplay.access?("chart", true)
+                if let series = macDisplay.values?.chart {
+                    SocLoadChart(series: series, mode: mode, includeGPU: includeGPU)
+                } else {
+                    Color.clear.accessibilityHidden(true)
+                }
             } else {
-                Color.clear.accessibilityHidden(true)
+                Group {
+                    if enabled && (onScreen ?? !scrollViewport) { plot }
+                    else { Color.clear.accessibilityHidden(true) }
+                }
+                .onScrollVisibilityChange(threshold: 0.001) { onScreen = $0 }
             }
         }
         .frame(maxWidth: .infinity)
         .frame(height: (includeGPU ? SocLoadChart.plotHeight : SocLoadChart.cpuOnlyHeight) + SocLoadChart.stripHeight)
-        .onScrollVisibilityChange(threshold: 0.001) { onScreen = $0 }
     }
 
     private var plot: some View {
+        macDisplay.access?("chart", false)
         let series = model.socChartSeries
+        macDisplay.values?.chart = series
         let seed = seeded ? nil : initialHover ?? (seedTopCPU ? SocChartModel.topCPUIndex(series.hoverSamples) : nil)
         return SocLoadChart(series: series, initialHover: seed, pinInitialHover: pinInitialHover,
                             mode: mode, includeGPU: includeGPU, interactions: interactions,
@@ -90,6 +101,8 @@ struct SocLoadChart: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.socReducedMotion) private var fixtureMotion
     @Environment(\.socFrozen) private var frozen
+    @Environment(\.socEffectsVisible) private var effectsVisible
+    @Environment(\.macDisplay) private var macDisplay
     private var contrast: ColorSchemeContrast { contrastOverride ?? systemContrast }
 
     var body: some View {
@@ -106,6 +119,20 @@ struct SocLoadChart: View {
                 timeLabels
             } else {
                 Color.clear.frame(height: Self.stripHeight).accessibilityHidden(true)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if !macDisplay.held && series.state != .collecting && series.state != .unavailable {
+                GeometryReader { geometry in
+                    let frame = CGRect(x: 0, y: 0, width: max(0, geometry.size.width - Self.gutter), height: chartHeight)
+                    SocChartHoverLayer(frame: hoverFrame(in: frame), samples: series.hoverSamples,
+                                       reduceMotion: reduceMotion || fixtureMotion, initialHover: initialHover,
+                                       pinInitialHover: pinInitialHover, now: series.windowEnd,
+                                       includeGPU: includeGPU, interactions: interactions, tracksPointer: effectsVisible,
+                                       animatesPointer: effectsVisible && !frozen)
+                        .onAppear { if initialHover != nil { onInitialHover() } }
+                }
+                .frame(height: chartHeight)
             }
         }
         .accessibilityElement(children: .contain)
@@ -125,7 +152,7 @@ struct SocLoadChart: View {
     }
 
     private var plots: some View {
-        let moves = !reduceMotion && !fixtureMotion && !frozen
+        let moves = effectsVisible && !reduceMotion && !fixtureMotion && !frozen
         let plot = SocChartPlot(series: series, combined: combined, includeGPU: includeGPU, contrast: contrast).equatable()
         return Group {
             if moves {
@@ -139,17 +166,6 @@ struct SocLoadChart: View {
                 plot
             }
         }
-        .overlay(alignment: .leading) {
-            GeometryReader { geometry in
-                let frame = CGRect(x: 0, y: 0, width: geometry.size.width, height: chartHeight)
-                SocChartHoverLayer(frame: hoverFrame(in: frame), samples: series.hoverSamples,
-                                   reduceMotion: true, initialHover: initialHover,
-                                   pinInitialHover: pinInitialHover, now: series.windowEnd,
-                                   includeGPU: includeGPU, interactions: interactions)
-                    .onAppear { if initialHover != nil { onInitialHover() } }
-            }
-            .padding(.trailing, Self.gutter)
-        }
     }
 
     private func hoverFrame(in plot: CGRect) -> SocChartHoverFrame {
@@ -160,8 +176,7 @@ struct SocLoadChart: View {
         return SocChartHoverFrame(plot: plot,
             xs: points.map { plot.width * $0.t.timeIntervalSince(series.windowStart) / SocChartModel.windowSeconds },
             cpuYs: points.map { $0.cpu.map { cpuHeight * (1 - $0 / 100) } },
-            gpuYs: points.map { sample in includeGPU ? sample.gpu.map { gpuOffset + cpuHeight * (1 - $0 / 100) } : nil },
-            laneGap: separate ? Self.laneHeight...gpuOffset : nil)
+            gpuYs: points.map { sample in includeGPU ? sample.gpu.map { gpuOffset + cpuHeight * (1 - $0 / 100) } : nil })
     }
 }
 

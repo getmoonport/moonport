@@ -22,13 +22,19 @@ struct SocViewportContent<Value: Equatable, Content: View>: View {
     let read: () -> Value
     @ViewBuilder let content: (Value?, Bool) -> Content
     @Environment(\.socInScrollViewport) private var scrollViewport
+    @Environment(\.macDisplay) private var macDisplay
     @State private var onscreen = false
     @State private var last: Value?
 
     var body: some View {
+        if macDisplay.held { content(retained, false) }
+        else { liveContent }
+    }
+
+    private var liveContent: some View {
         let active = enabled && (!scrollViewport || onscreen)
         let current = active ? read() : nil
-        content(current ?? last ?? retained, active)
+        return content(current ?? last ?? retained, active)
             .onScrollVisibilityChange(threshold: 0.001) { onscreen = $0 }
             .onChange(of: current, initial: true) { _, value in
                 if let value {
@@ -49,14 +55,218 @@ extension View {
 
 @MainActor
 @Observable
+final class SocPageInput {
+    let id = UUID()
+    private(set) var pulse: CardID?
+    var pulseUserActed = false
+    var warningFocus = SocWarningFocus()
+    @ObservationIgnored var expansionScroll: UUID?
+    @ObservationIgnored private(set) var pulseMonitor: Any?
+    @ObservationIgnored private(set) var warningInputMonitor: Any?
+    @ObservationIgnored private(set) var pulseTask: Task<Void, Never>?
+    @ObservationIgnored fileprivate var resetBindings: (@MainActor (CGFloat?) -> Void)?
+
+    func clearPulse() {
+        pulseTask?.cancel()
+        pulseTask = nil
+        pulse = nil
+        removePulseMonitor()
+    }
+
+    func removePulseMonitor() {
+        let monitor = pulseMonitor
+        pulseMonitor = nil
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        pulseUserActed = false
+    }
+
+    func beginPulse(_ card: CardID, interactions: SocPageInteractions, loss: Int) {
+        guard interactions.accepts(self, loss: loss) else { return }
+        clearPulse()
+        pulse = card
+        pulseTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(3))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self, pulse == card else { return }
+            clearPulse()
+        }
+    }
+
+    func monitorPulse(_ focus: CardID?, interactions: SocPageInteractions, loss: Int,
+                      eligible: @escaping @MainActor () -> Bool) {
+        guard interactions.accepts(self, loss: loss) else { return }
+        removePulseMonitor()
+        guard let focus, focus != .cpu, pulse == focus, eligible() else { return }
+        pulseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown,
+                                                                 .otherMouseDown, .keyDown]) { [weak self, weak interactions] event in
+            if let self, let interactions, interactions.accepts(self, loss: loss), pulse == focus, eligible() {
+                pulseUserActed = true
+            }
+            return event
+        }
+    }
+
+    func requestWarning(serial: Int, since: Date, interactions: SocPageInteractions, loss: Int) {
+        guard interactions.accepts(self, loss: loss) else { return }
+        warningFocus.activate(serial: serial, since: since)
+        if warningInputMonitor == nil {
+            warningInputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown,
+                                                                             .otherMouseDown, .keyDown]) { [weak self, weak interactions] event in
+                if let self, let interactions, interactions.accepts(self, loss: loss) {
+                    cancelWarning()
+                }
+                return event
+            }
+        }
+    }
+
+    func cancelWarning() {
+        warningFocus.cancel()
+        let monitor = warningInputMonitor
+        warningInputMonitor = nil
+        if let monitor { NSEvent.removeMonitor(monitor) }
+    }
+}
+
+@MainActor
+@Observable
 final class SocPageInteractions {
     @ObservationIgnored var chartEscape: (() -> Bool)?
     @ObservationIgnored var coresEscape: (() -> Bool)?
     @ObservationIgnored var processEscape: (() -> Bool)?
+    @ObservationIgnored var processDisclosure: ((Bool) -> Void)?
+    @ObservationIgnored var processCancelExpansion: (() -> Void)?
+    @ObservationIgnored var processDispatch: SocActionDispatch?
+    @ObservationIgnored private(set) weak var pageInput: SocPageInput?
+    var scrollOwner: UUID? { pageInput?.id }
+    @ObservationIgnored var scrollAnimation: UUID?
+    @ObservationIgnored var scrollGeometry: SocPageScroll?
+    @ObservationIgnored var scrollY: CGFloat = 0
+    private(set) var inputLoss = 0
     var scrolling = false
+    var userScrolling = false
+
+    func accepts(_ input: SocPageInput, loss: Int) -> Bool {
+        pageInput === input && inputLoss == loss
+    }
+
+    func attach(_ input: SocPageInput, resetBindings: @escaping @MainActor (CGFloat?) -> Void) {
+        if pageInput === input {
+            input.resetBindings = resetBindings
+            return
+        }
+        if let pageInput { detach(pageInput) }
+        pageInput = input
+        input.resetBindings = resetBindings
+        scrollAnimation = nil
+        scrolling = false
+        userScrolling = false
+    }
+
+    func endInput(_ input: SocPageInput) {
+        guard pageInput === input else { return }
+        let expansion = input.expansionScroll
+        input.expansionScroll = nil
+        scrollAnimation = nil
+        scrolling = userScrolling
+        input.clearPulse()
+        input.cancelWarning()
+        input.resetBindings?(expansion != nil && !userScrolling ? max(0, scrollY) : nil)
+    }
+
+    func detach(_ input: SocPageInput) {
+        input.resetBindings = nil
+        input.expansionScroll = nil
+        input.clearPulse()
+        input.cancelWarning()
+        if pageInput === input {
+            pageInput = nil
+            scrollAnimation = nil
+            scrollGeometry = nil
+            scrolling = false
+            userScrolling = false
+        }
+    }
+
+    func revokeInput() {
+        processDispatch?.cancel()
+        inputLoss &+= 1
+        if let pageInput { endInput(pageInput) }
+    }
 
     func escape() -> Bool {
         chartEscape?() == true || coresEscape?() == true || processEscape?() == true
+    }
+}
+
+@MainActor final class SocLiveScrollPhaseView: NSView {
+    private(set) weak var observedScroll: NSScrollView?
+    fileprivate var phase: (@MainActor (ScrollPhase) -> Void)?
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        bind()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        bind()
+    }
+
+    fileprivate func bind() {
+        guard phase != nil, window != nil, let scroll = enclosingScrollView else {
+            detach()
+            return
+        }
+        guard observedScroll !== scroll else { return }
+        detach()
+        observedScroll = scroll
+        let center = NotificationCenter.default
+        for name in [NSScrollView.willStartLiveScrollNotification, NSScrollView.didLiveScrollNotification,
+                     NSScrollView.didEndLiveScrollNotification] {
+            center.addObserver(self, selector: #selector(changed(_:)), name: name, object: scroll)
+        }
+    }
+
+    @objc private func changed(_ note: Notification) {
+        guard let scroll = observedScroll, window != nil, enclosingScrollView === scroll,
+              (note.object as? NSScrollView) === scroll else { return }
+        switch note.name {
+        case NSScrollView.willStartLiveScrollNotification: phase?(.tracking)
+        case NSScrollView.didLiveScrollNotification: phase?(.interacting)
+        case NSScrollView.didEndLiveScrollNotification: phase?(.idle)
+        default: break
+        }
+    }
+
+    fileprivate func detach() {
+        NotificationCenter.default.removeObserver(self)
+        observedScroll = nil
+    }
+}
+
+@MainActor private struct SocLiveScrollPhase: NSViewRepresentable {
+    let phase: @MainActor (ScrollPhase) -> Void
+
+    func makeNSView(context: Context) -> SocLiveScrollPhaseView {
+        let view = SocLiveScrollPhaseView(frame: .zero)
+        view.phase = phase
+        return view
+    }
+
+    func updateNSView(_ nsView: SocLiveScrollPhaseView, context: Context) {
+        nsView.phase = phase
+        nsView.bind()
+    }
+
+    static func dismantleNSView(_ nsView: SocLiveScrollPhaseView, coordinator: ()) {
+        nsView.phase = nil
+        nsView.detach()
     }
 }
 
@@ -434,166 +644,305 @@ struct CPUPage: View {
     var narrow = false
     var width: CGFloat = 1150
     var animatesRoute = false
+    var layoutEligible = true
+    var inputEligible = true
+    var windowInteractions: SocPageInteractions? = nil
+    var canUseInput: () -> Bool = { true }
+    var onLayoutReady: () -> Void = {}
+    var placementGeneration = 0
+    var canPlace: @MainActor () -> Bool = { true }
     var onWarningNoteEvent: ((SocWarningNoteEvent) -> Void)? = nil
+    var coverOffset: CGFloat? = nil
+    var processCover: SocProcessCover? = nil
 
-    @State private var pulse: CardID?
+    @State private var pageInput = SocPageInput()
     @State private var routeEntered = false
     @State private var routeOpaque = false
     @State private var noteVisibility = SocNoteVisibility.obscured
     @State private var warningGroupVisible = false
     @State private var observedNote = false
     @State private var revealedWarning: Date?
-    @State private var warningFocus = SocWarningFocus()
-    @State private var warningInputMonitor: Any?
-    @State private var interactions = SocPageInteractions()
+    @State private var localInteractions = SocPageInteractions()
     @State private var position = ScrollPosition(edge: .top)
     @State private var scrollReady = false
     @State private var scrollRestore = SocScrollRestore()
     @State private var restoreLanded = false
     @State private var restoreLayoutReady = false
+    @State private var placedFocus: PlacedFocus?
+    @State private var placedGeneration: Int?
+    @State private var provisionalFocus: PlacedFocus?
+    @State private var usageApplied = false
+    @State private var showedLiveLayout = false
     @State private var seededAlertFocus = false
-    @State private var samplerID = UUID()
     @FocusState private var noteFocused: Bool
     @AccessibilityFocusState private var noteAccessibilityFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.socFrozen) private var frozen
+    @Environment(\.macDisplay) private var macDisplay
+
+    private var interactions: SocPageInteractions { windowInteractions ?? localInteractions }
+    private var scrollOwner: UUID { pageInput.id }
+
+    private struct PlacedFocus: Equatable {
+        let serial: Int
+        let card: CardID
+    }
 
     private var routeMoves: Bool {
-        animatesRoute && !reduceMotion && !model.socFixtureReducedMotion && !frozen
+        !macDisplay.held && animatesRoute && inputEligible && !reduceMotion && !model.socFixtureReducedMotion && !frozen
             && !router.socRouteRestoration.appeared
     }
 
     private var warningSince: Date? {
-        model.socWarningMinutes == nil ? nil : model.cpuHighSince
+        guard !macDisplay.held else { return nil }
+        return model.socWarningMinutes == nil ? nil : model.cpuHighSince
+    }
+
+    private var awaitingPlacement: Bool {
+        !scrollReady || placedGeneration != placementGeneration
     }
 
     var body: some View {
+        Group {
+            if let coverOffset {
+                let restoration = router.socRouteRestoration
+                VStack(spacing: 0) {
+                    CPUPageBar(model: model, narrow: narrow || width < 1040,
+                               compactWarning: !macDisplay.held && !restoration.appeared && model.socInitialCompactWarning, onBack: {})
+                    cardStack(proxy: nil, restoration: restoration, resumed: true, serial: router.navigationSerial,
+                              link: nil, readsEnabled: !macDisplay.held)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .offset(y: -coverOffset)
+                        .frame(minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
+                        .clipped()
+                        .environment(\.socInScrollViewport, false)
+                }
+            } else {
+                livePage
+            }
+        }
+        .environment(\.socSolidMaterial, macDisplay.held ? macDisplay.values?.solid == true : model.socFixtureSolid)
+        .environment(\.socReducedMotion, macDisplay.held ? macDisplay.values?.reduced == true : model.socFixtureReducedMotion)
+        .environment(\.ds3ContrastOverride,
+                     (macDisplay.held ? macDisplay.values?.increased == true : model.socFixtureIncreasedContrast)
+                        ? .increased : nil)
+    }
+
+    private var livePage: some View {
         let restoration = router.socRouteRestoration
         let resumed = restoration.appeared
         let serial = router.navigationSerial
-        let readsEnabled = restoreLanded || restoration.scrollY == nil
+        let generation = placementGeneration
+        let link = restoration.pendingFocus(in: router.destination, serial: serial)
+        let displayed = !macDisplay.held
+        let readsEnabled = displayed && layoutEligible
+        let interactions = interactions
+        let owner = scrollOwner
+        let loss = displayed ? interactions.inputLoss : 0
+        let currentFocus = placedFocus
+        let effectiveFocus = inputEligible && pageInput.pulse != .cpu ? pageInput.pulse : nil
+        let provisional = link.map { provisionalFocus == PlacedFocus(serial: serial, card: $0) } ?? false
+        let places = layoutEligible && (awaitingPlacement || link != nil)
         return ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 CPUPageBar(model: model, narrow: narrow || width < 1040,
-                           compactWarning: observedNote ? noteVisibility != .obscured : !resumed && model.socInitialCompactWarning,
+                           compactWarning: displayed
+                               && (observedNote ? noteVisibility != .obscured : !resumed && model.socInitialCompactWarning),
                            onWarning: {
-                    activateWarning(serial: serial) {
-                        withAnimation(reduceMotion || model.socFixtureReducedMotion ? nil : .smooth) {
-                            proxy.scrollTo(SocUsageAnchor.warning, anchor: .top)
+                    guard displayed, inputEligible, canUseInput(), interactions.accepts(pageInput, loss: loss),
+                          serial == router.navigationSerial, router.socRouteRestoration === restoration else { return }
+                    activateWarning(serial: serial, loss: loss) {
+                        if reduceMotion || model.socFixtureReducedMotion {
+                            withAnimation(nil) { proxy.scrollTo(SocUsageAnchor.warning, anchor: .top) }
+                        } else {
+                            guard interactions.scrollOwner == owner else { return }
+                            let token = UUID()
+                            interactions.scrollAnimation = token
+                            interactions.scrolling = true
+                            withAnimation(.smooth, completionCriteria: .removed) {
+                                proxy.scrollTo(SocUsageAnchor.warning, anchor: .top)
+                            } completion: {
+                                if interactions.scrollOwner == owner, interactions.scrollAnimation == token {
+                                    interactions.scrollAnimation = nil
+                                    interactions.scrolling = interactions.userScrolling
+                                }
+                            }
                         }
                     }
-                }, onBack: { _ = router.back() })
+                }, onBack: { if displayed && inputEligible && canUseInput() { _ = router.back() } })
                 .opacity(routeMoves && !routeOpaque ? 0.38 : 1)
                 ScrollView {
-                    VStack(alignment: .leading, spacing: SocPageLayout.cardGap) {
-                        SoCCards(model: model, width: width, interactions: interactions, restoration: restoration,
-                                 seedInspection: !resumed, enabled: readsEnabled,
-                                 noteFocus: $noteFocused, noteAccessibilityFocus: $noteAccessibilityFocused,
-                                 onNoteVisibility: { visibility, since in
-                                     noteVisibility = visibility
-                                     observedNote = true
-                                     revealedWarning = visibility == .full ? since : nil
-                                     onWarningNoteEvent?(.visibility(visibility, since))
-                                     applyWarningFocus()
-                                 },
-                                 onWarningGroupVisibility: {
-                                     warningGroupVisible = $0
-                                     applyWarningFocus()
-                                 })
-                            .id(CardID.cpu)
-                            .geometryGroup()
-                            .sectionFocusPulse(pulse == .cpu)
-                        SocCoresCard(model: model, width: width, interactions: interactions, restoration: restoration,
-                                     enabled: readsEnabled)
-                            .geometryGroup()
-                        SocSensorsCard(model: model, width: width)
-                            .geometryGroup()
-                        SocProcessCard(model: model, transport: model.socUsesFixture ? model.socFixtureTransport : SocNativeActions.transport,
-                                       interactions: interactions, restoration: restoration, seedFixtureInspection: !resumed,
-                                       onConfirmShown: { router.isInlineConfirmOpen = $0 },
-                                       reveal: { id in
-                                           cancelWarningFocus()
-                                           cancelScrollRestore()
-                                           proxy.scrollTo(id, anchor: nil)
-                                       })
-                            .id(CardID.procs)
-                            .geometryGroup()
-                            .sectionFocusPulse(pulse == .procs)
-                    }
-                    .padding(.top, 16)
-                    .padding(.horizontal, SocPageLayout.inset)
-                    .padding(.bottom, 36)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background { liveRestoreLayout(serial: serial) }
-                    .environment(\.socInScrollViewport, true)
+                    cardStack(proxy: proxy, restoration: restoration, resumed: resumed, serial: serial,
+                              link: link, readsEnabled: readsEnabled)
+                        .macLanding(enabled: places && !provisional, generation: generation, serial: serial,
+                                    needsTarget: link != nil) {
+                            place($0, restoration: restoration, serial: serial, link: link, provisional: false, loss: loss)
+                        }
+                        .macLanding(enabled: places && provisional, generation: generation, serial: serial, needsTarget: true) {
+                            place($0, restoration: restoration, serial: serial, link: link, provisional: true, loss: loss)
+                        }
+                        .background { liveRestoreLayout(serial: serial) }
+                        .background {
+                            if displayed {
+                                Color.clear
+                                    .background {
+                                        SocLiveScrollPhase { phase in
+                                            guard displayed, canPlace(), serial == router.navigationSerial,
+                                                  router.socRouteRestoration === restoration,
+                                                  interactions.scrollOwner == owner else { return }
+                                            if phase == .interacting || phase == .decelerating, !pageInput.pulseUserActed {
+                                                pageInput.pulseUserActed = true
+                                            }
+                                            let active = phase == .tracking || phase == .interacting || phase == .decelerating
+                                            guard interactions.userScrolling != active else { return }
+                                            interactions.userScrolling = active
+                                            if active {
+                                                interactions.scrollAnimation = nil
+                                                interactions.scrolling = true
+                                                if inputEligible && canUseInput() {
+                                                    cancelWarningFocus()
+                                                    if !restoreLanded || scrollRestore.target != nil {
+                                                        cancelScrollRestore()
+                                                        if interactions.scrollGeometry != nil {
+                                                            restoration.scrollY = max(0, interactions.scrollY)
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                interactions.scrolling = interactions.scrollAnimation != nil
+                                            }
+                                        }
+                                    }
+                                    .overlay {
+                                        if layoutEligible && !awaitingPlacement {
+                                            Color.clear.onGeometryChange(for: SocPageScroll?.self) { geometry in
+                                                let content = geometry.frame(in: .scrollView)
+                                                guard let viewport = geometry.bounds(of: .scrollView),
+                                                      content.height.isFinite, content.minY.isFinite, viewport.height.isFinite,
+                                                      content.height > 0, viewport.height > 0 else { return nil }
+                                                return SocPageScroll(y: -content.minY,
+                                                                     limit: max(0, content.height - viewport.height), laidOut: true)
+                                            } action: { scroll in
+                                                guard let scroll, displayed, !awaitingPlacement, canPlace(),
+                                                      serial == router.navigationSerial,
+                                                      router.socRouteRestoration === restoration else { return }
+                                                interactions.scrollGeometry = scroll
+                                                interactions.scrollY = scroll.y
+                                                updateScroll(scroll, serial: serial)
+                                            }
+                                            .id([generation, serial])
+                                        }
+                                    }
+                                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { old, height in
+                                        guard old != height, height.isFinite, height > 0,
+                                              interactions.accepts(pageInput, loss: loss),
+                                              let focus = effectiveFocus, pageInput.pulse == focus, !pageInput.pulseUserActed,
+                                              !router.isInlineConfirmOpen, canPlace(), canUseInput(),
+                                              serial == router.navigationSerial, router.socRouteRestoration === restoration,
+                                              !awaitingPlacement,
+                                              restoration.pendingFocus(in: router.destination, serial: serial) == nil else { return }
+                                        proxy.scrollTo(focus, anchor: .top)
+                                    }
+                                    .onChange(of: PlacedFocus(serial: serial, card: effectiveFocus ?? .cpu), initial: true) { _, _ in
+                                        pageInput.monitorPulse(effectiveFocus, interactions: interactions, loss: loss) {
+                                            [canPlace, canUseInput, serial, weak router = router,
+                                             weak restoration = restoration] in
+                                            guard let router, let restoration else { return false }
+                                            return canPlace() && canUseInput() && serial == router.navigationSerial
+                                                && router.socRouteRestoration === restoration
+                                        }
+                                    }
+                                    .onAppear {
+                                        interactions.attach(pageInput) {
+                                            [pending = $placedFocus, keyboard = $noteFocused,
+                                             accessibility = $noteAccessibilityFocused, scroll = $position] y in
+                                            pending.wrappedValue = nil
+                                            keyboard.wrappedValue = false
+                                            accessibility.wrappedValue = false
+                                            if let y {
+                                                withTransaction(Transaction(animation: nil)) {
+                                                    scroll.wrappedValue.scrollTo(y: y)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .onDisappear {
+                                        interactions.detach(pageInput)
+                                    }
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .environment(\.socInScrollViewport, true)
                 }
                 .scrollPosition($position)
-                .onScrollPhaseChange { _, phase, context in
-                    interactions.scrolling = phase != .idle
-                    if phase == .interacting || phase == .decelerating {
-                        cancelWarningFocus()
-                        if !restoreLanded || scrollRestore.target != nil {
-                            cancelScrollRestore()
-                            restoration.scrollY = max(0, context.geometry.contentOffset.y + context.geometry.contentInsets.top)
-                        }
-                    }
-                }
-                .onScrollGeometryChange(for: SocPageScroll.self) { geometry in
-                    SocPageScroll(y: geometry.contentOffset.y + geometry.contentInsets.top,
-                                  limit: max(0, geometry.contentSize.height + geometry.contentInsets.top
-                                             + geometry.contentInsets.bottom - geometry.containerSize.height),
-                                  laidOut: geometry.containerSize.height > 0 && geometry.contentSize.height > 0)
-                } action: { _, scroll in
-                    updateScroll(scroll, serial: serial)
-                }
-                .ds3KeepFocusScroll(pulse, top: .cpu, proxy: proxy, router: router)
+                .scrollDisabled(!inputEligible)
                 .offset(x: routeMoves && !routeEntered ? 28 : 0)
                 .opacity(routeMoves && !routeOpaque ? 0.38 : 1)
             }
-            .onAppear {
-                router.socEscape = { [weak handlers = interactions, weak pageRouter = router] in
-                    if pageRouter?.isInlineConfirmOpen == true { return handlers?.processEscape?() ?? false }
-                    return handlers?.escape() ?? false
+            .onChange(of: displayed && inputEligible, initial: true) { _, active in
+                if active {
+                    router.socEscape = { [canUseInput, weak handlers = interactions, weak pageRouter = router] in
+                        guard canUseInput() else { return false }
+                        if pageRouter?.isInlineConfirmOpen == true { return handlers?.processEscape?() ?? false }
+                        return handlers?.escape() ?? false
+                    }
+                } else if showedLiveLayout && router.socRouteRestoration === restoration {
+                    interactions.endInput(pageInput)
+                    router.socEscape = nil
+                    router.isInlineConfirmOpen = false
                 }
             }
-            .task(id: scrollReady ? serial : nil) {
-                guard !Task.isCancelled, scrollReady, !router.isReportShown, router.mode == .mac,
-                      serial == router.navigationSerial, router.destination.page == .cpu else { return }
-                pulse = nil
-                let focus = restoration.consumeFocus(in: router.destination, serial: serial)
-                if let focus {
-                    cancelWarningFocus()
-                    cancelScrollRestore()
-                    restoration.scrollY = nil
-                    proxy.scrollTo(focus, anchor: .top)
-                }
+            .task(id: displayed && scrollReady && inputEligible && link == nil ? serial : nil) {
+                guard !Task.isCancelled, displayed, link == nil, scrollReady, inputEligible, canUseInput(),
+                      !router.isReportShown, router.mode == .mac,
+                      serial == router.navigationSerial, router.destination.page == .cpu,
+                      interactions.accepts(pageInput, loss: loss), router.socRouteRestoration === restoration,
+                      currentFocus == placedFocus else { return }
+                pageInput.clearPulse()
+                let focus = currentFocus.flatMap { $0.serial == serial ? $0.card : nil }
                 if !resumed && !seededAlertFocus && model.socInitialAlertFocus && focus != .procs {
                     seededAlertFocus = true
-                    activateWarning(serial: serial, forceReveal: true) {
+                    activateWarning(serial: serial, loss: loss, forceReveal: true) {
                         proxy.scrollTo(SocUsageAnchor.warning, anchor: .top)
                     }
                 }
                 guard let focus else { return }
-                pulse = focus
-                try? await Task.sleep(for: .seconds(3))
-                if !Task.isCancelled { pulse = nil }
+                placedFocus = nil
+                pageInput.beginPulse(focus, interactions: interactions, loss: loss)
             }
         }
         .onChange(of: serial) { _, serial in
-            if let request = warningFocus.request, request.serial != serial { cancelWarningFocus() }
+            guard displayed, serial == router.navigationSerial else { return }
+            if provisionalFocus?.serial != serial { provisionalFocus = nil }
+            if link != nil { cancelScrollRestore() }
+            guard interactions.accepts(pageInput, loss: loss) else { return }
+            interactions.processCancelExpansion?()
+            cancelProcessExpansionReveal()
+            if interactions.scrollOwner == owner {
+                interactions.scrollAnimation = nil
+                interactions.scrolling = interactions.userScrolling
+            }
+            if let request = pageInput.warningFocus.request, request.serial != serial { cancelWarningFocus() }
         }
-        .onChange(of: warningFocus.request == nil ? nil : warningSince) { _, since in
-            if let request = warningFocus.request, request.since != since { cancelWarningFocus() }
+        .onChange(of: displayed ? pageInput.warningFocus.request.flatMap { _ in warningSince } : nil) { _, since in
+            guard loss == interactions.inputLoss else { return }
+            if let request = pageInput.warningFocus.request, request.since != since { cancelWarningFocus() }
+        }
+        .onChange(of: displayed, initial: true) { _, displayed in
+            if displayed { showedLiveLayout = true }
         }
         .onDisappear {
+            guard showedLiveLayout else { return }
+            pageInput.expansionScroll = nil
             cancelWarningFocus()
             restoration.appeared = true
-            router.socEscape = nil
-            router.isInlineConfirmOpen = false
-            model.detachSocPage(samplerID)
+            if router.socRouteRestoration === restoration {
+                router.socEscape = nil
+                router.isInlineConfirmOpen = false
+            }
         }
         .onAppear {
-            model.attachSocPage(samplerID)
             if routeMoves {
                 withAnimation(DS3Motion.page) { routeEntered = true }
                 withAnimation(.easeOut(duration: 0.25)) { routeOpaque = true }
@@ -602,18 +951,166 @@ struct CPUPage: View {
                 routeOpaque = true
             }
         }
-        .environment(\.socSolidMaterial, model.socFixtureSolid)
-        .environment(\.socReducedMotion, model.socFixtureReducedMotion)
-        .environment(\.ds3ContrastOverride, model.socFixtureIncreasedContrast ? .increased : nil)
     }
 
-    @ViewBuilder
-    private func liveRestoreLayout(serial: Int) -> some View {
-        if restoreLanded && !restoreLayoutReady && scrollRestore.target != nil {
-            // Mount after enabling viewport content so unchanged geometry still acknowledges its layout.
+    private func place(_ landing: MacLanding, restoration: SocRouteRestoration, serial: Int, link: CardID?,
+                       provisional: Bool, loss: Int) {
+        guard canPlace(), serial == router.navigationSerial, router.mode == .mac,
+              router.socRouteRestoration === restoration,
+              restoration.pendingFocus(in: router.destination, serial: serial) == link,
+              awaitingPlacement || link != nil else { return }
+        let focus = link.map { PlacedFocus(serial: serial, card: $0) }
+        guard (focus != nil && provisionalFocus == focus) == provisional else { return }
+        let saved = link == nil ? restoration.scrollY : nil
+        let target = min(max(0, landing.top ?? saved ?? 0), landing.limit)
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = macDisplay.held
+        withTransaction(transaction) {
+            if abs(landing.y - target) >= 1 {
+                position.scrollTo(y: target)
+                return
+            }
+            if let focus {
+                if !macDisplay.held && !provisional {
+                    provisionalFocus = focus
+                    restoreLanded = true
+                    return
+                }
+                if !macDisplay.held && loss == interactions.inputLoss { cancelWarningFocus() }
+                cancelScrollRestore()
+                _ = restoration.consumeFocus(in: router.destination, serial: serial)
+                if !macDisplay.held && inputEligible && canUseInput() && loss == interactions.inputLoss {
+                    placedFocus = focus
+                }
+            } else if macDisplay.held {
+                scrollRestore = SocScrollRestore(target: saved)
+                usageApplied = false
+                restoreLanded = true
+                restoreLayoutReady = saved == nil
+            }
+            restoration.scrollY = max(0, landing.y)
+            placedGeneration = placementGeneration
+            scrollReady = true
+            onLayoutReady()
+        }
+    }
+
+    private func cardStack(proxy: ScrollViewProxy?, restoration: SocRouteRestoration, resumed: Bool, serial: Int,
+                           link: CardID?, readsEnabled: Bool) -> some View {
+        let held = macDisplay.held
+        let live = !held && coverOffset == nil
+        let loss = live ? interactions.inputLoss : 0
+        let capturedProcesses = coverOffset == nil ? nil : processCover
+        let displayedProcesses = capturedProcesses ?? (held ? macDisplay.values?.processes : processCover)
+        return VStack(alignment: .leading, spacing: SocPageLayout.cardGap) {
+            SoCCards(model: model, width: width, interactions: held ? nil : interactions, restoration: restoration,
+                     seedInspection: !held && !resumed, enabled: readsEnabled, canUseInput: canUseInput,
+                     noteFocus: live && inputEligible ? $noteFocused : nil,
+                     noteAccessibilityFocus: live && inputEligible ? $noteAccessibilityFocused : nil,
+                     onNoteVisibility: { visibility, since in
+                         guard live, inputEligible, canUseInput(), serial == router.navigationSerial, proxy != nil,
+                               loss == interactions.inputLoss, router.socRouteRestoration === restoration else { return }
+                         noteVisibility = visibility
+                         observedNote = true
+                         revealedWarning = visibility == .full ? since : nil
+                         onWarningNoteEvent?(.visibility(visibility, since))
+                         applyWarningFocus()
+                     },
+                     onWarningGroupVisibility: {
+                         guard live, inputEligible, canUseInput(), serial == router.navigationSerial, proxy != nil,
+                               loss == interactions.inputLoss, router.socRouteRestoration === restoration else { return }
+                         warningGroupVisible = $0
+                         applyWarningFocus()
+                     }, rendersCover: coverOffset != nil,
+                     usageReady: live && !usageApplied && scrollRestore.target != nil ? {
+                         guard canPlace(), serial == router.navigationSerial else { return }
+                         usageApplied = true
+                     } : nil)
+                .id(CardID.cpu)
+                .anchorPreference(key: MacTargetBounds.self, value: .bounds) { link == .cpu ? $0 : nil }
+                .geometryGroup()
+                .sectionFocusPulse(live && pageInput.pulse == .cpu)
+            SocCoresCard(model: model, width: width, interactions: held ? nil : interactions, restoration: restoration,
+                         enabled: readsEnabled)
+                .geometryGroup()
+            SocSensorsCard(model: model, width: width)
+                .geometryGroup()
+            SocProcessCard(model: model,
+                           transport: live ? (model.socUsesFixture ? model.socFixtureTransport : SocNativeActions.transport) : nil,
+                           interactions: live ? interactions : nil,
+                           restoration: restoration, seedFixtureInspection: live && !resumed,
+                           router: live ? router : nil,
+                           inputEligible: live && inputEligible,
+                           canUseInput: live ? canUseInput : { false },
+                           onConfirmShown: { if live, proxy != nil { router.isInlineConfirmOpen = $0 } },
+                           reveal: { id in
+                               guard live, inputEligible, canUseInput() else { return }
+                               cancelWarningFocus()
+                               cancelScrollRestore()
+                               proxy?.scrollTo(id, anchor: nil)
+                           }, revealExpansion: { _, delta in
+                               if live, proxy != nil { revealProcessExpansion(by: delta) }
+                           }, cancelExpansionReveal: {
+                               if live, proxy != nil { cancelProcessExpansionReveal() }
+                           }, cover: displayedProcesses, rendersCover: held || coverOffset != nil)
+                .id(CardID.procs)
+                .anchorPreference(key: MacTargetBounds.self, value: .bounds) { link == .procs ? $0 : nil }
+                .geometryGroup()
+                .sectionFocusPulse(live && pageInput.pulse == .procs)
+        }
+        .padding(.top, 16)
+        .padding(.horizontal, SocPageLayout.inset)
+        .padding(.bottom, 36)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func revealProcessExpansion(by delta: CGFloat) {
+        guard inputEligible, canUseInput(), !interactions.userScrolling else { return }
+        cancelWarningFocus()
+        cancelScrollRestore()
+        let target = max(0, interactions.scrollY + delta)
+        if reduceMotion || model.socFixtureReducedMotion || frozen {
+            position.scrollTo(y: target)
+        } else {
+            let interactions = interactions
+            let owner = scrollOwner
+            guard interactions.scrollOwner == owner else { return }
+            let token = UUID()
+            pageInput.expansionScroll = token
+            interactions.scrollAnimation = token
+            interactions.scrolling = true
+            withAnimation(SocMotion.tier(0.45), completionCriteria: .removed) {
+                position.scrollTo(y: target)
+            } completion: {
+                if pageInput.expansionScroll == token { pageInput.expansionScroll = nil }
+                if interactions.scrollOwner == owner, interactions.scrollAnimation == token {
+                    interactions.scrollAnimation = nil
+                    interactions.scrolling = interactions.userScrolling
+                }
+            }
+        }
+    }
+
+    private func cancelProcessExpansionReveal() {
+        guard let token = pageInput.expansionScroll else { return }
+        pageInput.expansionScroll = nil
+        if interactions.scrollOwner == scrollOwner, interactions.scrollAnimation == token {
+            interactions.scrollAnimation = nil
+            interactions.scrolling = interactions.userScrolling
+        }
+        // The native gesture already supersedes a programmatic scroll.
+        guard !interactions.userScrolling else { return }
+        withTransaction(Transaction(animation: nil)) {
+            position.scrollTo(y: max(0, interactions.scrollY))
+        }
+    }
+
+    @ViewBuilder private func liveRestoreLayout(serial: Int) -> some View {
+        if !macDisplay.held && usageApplied && restoreLanded && !restoreLayoutReady && scrollRestore.target != nil {
             Color.clear.onGeometryChange(for: SocPageScroll?.self) { geometry in
                 let content = geometry.frame(in: .scrollView)
                 guard let viewport = geometry.bounds(of: .scrollView),
+                      content.height.isFinite, content.minY.isFinite, viewport.height.isFinite,
                       content.height > 0, viewport.height > 0 else { return nil }
                 return SocPageScroll(y: -content.minY, limit: max(0, content.height - viewport.height), laidOut: true)
             } action: { scroll in
@@ -625,28 +1122,18 @@ struct CPUPage: View {
     }
 
     private func updateScroll(_ scroll: SocPageScroll, serial: Int, liveLayout: Bool = false) {
-        guard scroll.laidOut, serial == router.navigationSerial, !router.isReportShown, router.mode == .mac,
-              router.destination.page == .cpu else { return }
+        guard !macDisplay.held, canPlace(), !awaitingPlacement, scroll.laidOut, scroll.y.isFinite,
+              scroll.limit.isFinite, serial == router.navigationSerial, router.destination.page == .cpu else { return }
         let restoration = router.socRouteRestoration
-        let link = restoration.pendingFocus(in: router.destination, serial: serial)
-        if !scrollReady {
-            scrollReady = true
-            if link == nil && !restoreLanded { scrollRestore = SocScrollRestore(target: restoration.scrollY) }
-        }
-        guard link == nil else { return }
+        guard restoration.pendingFocus(in: router.destination, serial: serial) == nil else { return }
         if liveLayout {
-            guard restoreLanded, !restoreLayoutReady, scrollRestore.target != nil else { return }
+            guard usageApplied, restoreLanded, !restoreLayoutReady, scrollRestore.target != nil else { return }
             restoreLayoutReady = true
         }
-        // The retained layout reached its provisional offset. Wait for one layout with live viewport content.
-        guard !restoreLanded || restoreLayoutReady else { return }
-        if let y = scrollRestore.update(y: scroll.y, limit: scroll.limit, settled: restoreLayoutReady) {
-            position.scrollTo(y: y)
-        } else if let target = scrollRestore.target {
-            if abs(scroll.y - min(target, scroll.limit)) < 1 { restoreLanded = true }
-        } else {
-            restoreLanded = true
-            restoreLayoutReady = true
+        guard scrollRestore.target == nil || restoreLayoutReady else { return }
+        if let y = scrollRestore.update(y: scroll.y, limit: scroll.limit, settled: true) {
+            withTransaction(Transaction(animation: nil)) { position.scrollTo(y: y) }
+        } else if scrollRestore.target == nil {
             restoration.scrollY = max(0, scroll.y)
         }
     }
@@ -657,43 +1144,35 @@ struct CPUPage: View {
         restoreLayoutReady = true
     }
 
-    private func activateWarning(serial: Int, forceReveal: Bool = false, reveal: () -> Void) {
-        guard let since = warningSince else { return }
+    private func activateWarning(serial: Int, loss: Int, forceReveal: Bool = false, reveal: () -> Void) {
+        guard interactions.accepts(pageInput, loss: loss), let since = warningSince else { return }
+        interactions.processCancelExpansion?()
+        cancelProcessExpansionReveal()
         cancelScrollRestore()
-        warningFocus.activate(serial: serial, since: since)
-        if warningInputMonitor == nil {
-            warningInputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) { event in
-                cancelWarningFocus()
-                return event
-            }
-        }
+        pageInput.requestWarning(serial: serial, since: since, interactions: interactions, loss: loss)
         if forceReveal || !warningGroupVisible { reveal() }
         applyWarningFocus()
     }
 
     private func applyWarningFocus() {
-        guard let request = warningFocus.request else { return }
-        let visible = !router.isReportShown && router.mode == .mac && router.destination.page == .cpu
-        if warningFocus.take(serial: router.navigationSerial, since: warningSince,
-                             revealed: warningGroupVisible ? revealedWarning : nil, visible: visible) {
+        guard let request = pageInput.warningFocus.request else { return }
+        let visible = inputEligible && canUseInput() && !router.isReportShown && router.mode == .mac && router.destination.page == .cpu
+        if pageInput.warningFocus.take(serial: router.navigationSerial, since: warningSince,
+                                       revealed: warningGroupVisible ? revealedWarning : nil, visible: visible) {
             noteFocused = true
             onWarningNoteEvent?(.keyboardFocusAssigned(request.since))
             noteAccessibilityFocused = true
             onWarningNoteEvent?(.accessibilityFocusAssigned(request.since))
         }
-        if warningFocus.request == nil { cancelWarningFocus() }
+        if pageInput.warningFocus.request == nil { cancelWarningFocus() }
     }
 
     private func cancelWarningFocus() {
-        warningFocus.cancel()
-        if let warningInputMonitor {
-            NSEvent.removeMonitor(warningInputMonitor)
-            self.warningInputMonitor = nil
-        }
+        pageInput.cancelWarning()
     }
 }
 
-private struct SocPageScroll: Equatable {
+struct SocPageScroll: Equatable {
     let y: CGFloat
     let limit: CGFloat
     let laidOut: Bool
@@ -712,38 +1191,45 @@ struct CPUPageBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.socReducedMotion) private var fixtureMotion
     @Environment(\.socFrozen) private var frozen
+    @Environment(\.macDisplay) private var macDisplay
+    @Environment(\.socEffectsVisible) private var effectsVisible
     @State private var warningHover = false
     @FocusState private var warningFocused: Bool
 
+    @MainActor static func readings(_ model: AppModel, compact: Bool)
+        -> (state: CPUPageModel, chip: String, cores: Int, cadence: Int?, warning: Int?, compact: Bool) {
+        let input = cpuPageInput(model)
+        return (CPUPageModel.make(input), input.chip?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                input.ncpu, model.socUsesFixture ? nil : input.intervalSeconds, model.socWarningMinutes, compact)
+    }
+
+    private var currentReadings: (state: CPUPageModel, chip: String, cores: Int, cadence: Int?, warning: Int?, compact: Bool)? {
+        macDisplay.access?("bar", macDisplay.held)
+        if macDisplay.held { return macDisplay.values?.bar }
+        let readings = Self.readings(model, compact: compactWarning)
+        macDisplay.values?.bar = readings
+        return readings
+    }
+
     var body: some View {
-        let state = CPUPageModel.make(cpuPageInput(model))
-        let chip = model.socChipName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let readings = currentReadings
+        let state = readings?.state
         HStack(spacing: 14) {
-            Button(action: onBack) {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.left").font(.system(size: 12, weight: .bold)).frame(width: 12)
-                    Text(L.commonThisMac).offset(y: -0.75)
-                }
-                .padding(.leading, 10).padding(.trailing, 13)
-                .font(.system(size: 13, weight: .semibold)).foregroundStyle(DS3.ink)
-                .lineLimit(1).frame(height: 32)
-                .background(Capsule().fill(DS3.chip))
-                .ds3InsetRims(Capsule(), top: DS3.rimMid, ring: DS3.lineStrong)
+            if macDisplay.held {
+                backLabel
+            } else {
+                backButton
             }
-            .buttonStyle(SocPressStyle())
-            .accessibilityLabel(L.homeBackA11y)
-            .accessibilityIdentifier("page-back")
-            .layoutPriority(1)
             HomeIconTile(symbol: Page.cpu.symbol)
-            identity(state, chip: chip)
-            if let minutes = model.socWarningMinutes {
-                warning(minutes).layoutPriority(1)
-            } else if state.tag == .failed || state.tag == .loading {
+            identity(state, chip: readings?.chip ?? "", count: readings?.cores ?? 0, cadence: readings?.cadence)
+            if let minutes = readings?.warning {
+                warning(minutes, isCompact: readings?.compact == true).layoutPriority(1)
+            } else if let state, state.tag == .failed || state.tag == .loading {
                 DS3Tag(tone: state.tag == .failed ? .hot : .neutral, text: state.tagText)
-                    .help(state.failureNote ?? state.tagText)
+                    .socHelp(state.failureNote ?? state.tagText, active: !macDisplay.held)
                     .layoutPriority(1)
             }
-            SocReadoutChip(model: model, narrow: narrow, tagVisible: state.tag == .high).layoutPriority(1)
+            SocReadoutChip(model: model, narrow: narrow, tagVisible: state?.tag == .high).layoutPriority(1)
         }
         .padding(.horizontal, 28)
         .padding(.vertical, 14)
@@ -752,11 +1238,31 @@ struct CPUPageBar: View {
         .overlay(alignment: .bottom) { Rectangle().fill(DS3.line).frame(height: 1) }
     }
 
-    private func identity(_ state: CPUPageModel, chip: String) -> some View {
-        let count = model.socActiveCPUCount
+    private var backButton: some View {
+        Button(action: onBack) { backLabel }
+            .buttonStyle(SocPressStyle())
+            .accessibilityLabel(L.homeBackA11y)
+            .accessibilityIdentifier("page-back")
+            .layoutPriority(1)
+    }
+
+    private var backLabel: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "chevron.left").font(.system(size: 12, weight: .bold)).frame(width: 12)
+            Text(L.commonThisMac).offset(y: -0.75)
+        }
+        .padding(.leading, 10).padding(.trailing, 13)
+        .font(.system(size: 13, weight: .semibold)).foregroundStyle(DS3.ink)
+        .lineLimit(1).frame(height: 32)
+        .background(Capsule().fill(DS3.chip))
+        .ds3InsetRims(Capsule(), top: DS3.rimMid, ring: DS3.lineStrong)
+    }
+
+    private func identity(_ state: CPUPageModel?, chip: String, count: Int, cadence: Int?) -> some View {
         let reduced = [chip.isEmpty ? nil : chip, L.socCPUCoreCount(count)].compactMap { $0 }.joined(separator: " · ")
-        let full = model.socUsesFixture ? nil : [chip.isEmpty ? nil : chip, L.socCPUUpdates(count, model.settings.fastIntervalSeconds)]
-            .compactMap { $0 }.joined(separator: " · ")
+        let full = cadence.map { cadence in
+            [chip.isEmpty ? nil : chip, L.socCPUUpdates(count, cadence)].compactMap { $0 }.joined(separator: " · ")
+        }
         let shortChip = chip.hasPrefix("Apple M") ? String(chip.dropFirst(6)) : ""
         let short = [shortChip.isEmpty ? nil : shortChip, L.socCoreCount(count)].compactMap { $0 }.joined(separator: " · ")
         return VStack(alignment: .leading, spacing: 1) {
@@ -766,7 +1272,7 @@ struct CPUPageBar: View {
                 .lineLimit(1)
                 .accessibilityAddTraits(.isHeader)
             Group {
-                if state.subIsFailure {
+                if let state, state.subIsFailure {
                     Text(state.sub).foregroundStyle(DS3.hotInk)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
@@ -783,15 +1289,16 @@ struct CPUPageBar: View {
             .frame(minHeight: 19)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .help(full ?? reduced)
+        .socHelp(full ?? reduced, active: !macDisplay.held)
     }
 
-    private func warning(_ minutes: Int) -> some View {
+    @ViewBuilder private func warning(_ minutes: Int, isCompact: Bool) -> some View {
         let label = L.socWarningNote(minutes)
-        let compact = compactWarning && !warningHover && !warningFocused && (contrastOverride ?? systemContrast) != .increased
-        let moves = !reduceMotion && !fixtureMotion && !frozen
-        return Button(action: onWarning) {
-            HStack(spacing: 0) {
+        let active = !macDisplay.held && effectsVisible
+        let compact = isCompact && (!active || (!warningHover && !warningFocused))
+            && (contrastOverride ?? systemContrast) != .increased
+        let moves = active && !reduceMotion && !fixtureMotion && !frozen
+        let content = HStack(spacing: 0) {
                 Circle().fill(DS3.amber).frame(width: 7, height: 7)
                 Color.clear.frame(width: compact ? 0 : 7, height: 1)
                     .animation(moves ? .easeOut(duration: 0.19) : nil, value: compact)
@@ -817,14 +1324,18 @@ struct CPUPageBar: View {
             .ds3TintPanel(DS3.amber, from: 0.26, to: 0.11, ring: 0.45, cornerRadius: 99)
             .padding(3)
             .contentShape(Rectangle())
+        if active {
+            Button(action: onWarning) { content }
+                .buttonStyle(.plain)
+                .focused($warningFocused)
+                .onHover { warningHover = $0 }
+                .accessibilityLabel(L.socHighAlert)
+                .accessibilityValue(label)
+                .accessibilityIdentifier("soc-high-alert")
+                .help(label)
+        } else {
+            content
         }
-        .buttonStyle(.plain)
-        .focused($warningFocused)
-        .onHover { warningHover = $0 }
-        .accessibilityLabel(L.socHighAlert)
-        .accessibilityValue(label)
-        .accessibilityIdentifier("soc-high-alert")
-        .help(label)
     }
 }
 
@@ -855,22 +1366,37 @@ struct SoCCards: View {
     var restoration: SocRouteRestoration? = nil
     var seedInspection = true
     var enabled = true
+    var canUseInput: () -> Bool = { true }
     var noteFocus: FocusState<Bool>.Binding? = nil
     var noteAccessibilityFocus: AccessibilityFocusState<Bool>.Binding? = nil
     var onNoteVisibility: (SocNoteVisibility, Date?) -> Void = { _, _ in }
     var onWarningGroupVisibility: (Bool) -> Void = { _ in }
+    var rendersCover = false
+    var usageReady: (() -> Void)? = nil
     @State private var selectedMode: SocChartMode?
     @State private var lastLayout: SocUsageLayout?
+    @Environment(\.socEffectsVisible) private var effectsVisible
+    @Environment(\.macDisplay) private var macDisplay
 
     private var chartMode: SocChartMode {
-        selectedMode ?? ((restoration?.chartTogether ?? model.socInitialChartTogether) ? .together : .separate)
+        if macDisplay.held {
+            return (restoration?.chartTogether ?? macDisplay.values?.together ?? false) ? .together : .separate
+        }
+        return selectedMode ?? ((restoration?.chartTogether ?? model.socInitialChartTogether) ? .together : .separate)
     }
 
     var body: some View {
-        usageCard(lastLayout ?? restoration?.usageLayout ?? SocUsageLayout())
+        let retained = restoration?.usageLayout ?? SocUsageLayout()
+        if macDisplay.held {
+            let _ = macDisplay.access?("usage", true)
+            usageCard(retained)
+        } else {
+            usageCard(lastLayout ?? restoration?.usageLayout ?? (rendersCover ? usageLayout() : retained))
+        }
     }
 
     private func usageLayout() -> SocUsageLayout {
+        macDisplay.access?("usage", false)
         let readiness = model.socChartReadiness
         let hasGPU = model.gpuUtil != nil || readiness.hasGPU
         let loading: Bool
@@ -879,30 +1405,26 @@ struct SoCCards: View {
         case .failed: loading = false
         case .ok: loading = model.socCurrentCPU == nil
         }
-        return SocUsageLayout(hasGPU: hasGPU, waiting: loading && readiness.collecting && !hasGPU,
-                              showsSelector: hasGPU && !readiness.collecting)
+        let layout = SocUsageLayout(hasGPU: hasGPU, waiting: loading && readiness.collecting && !hasGPU,
+                                    showsSelector: hasGPU && !readiness.collecting)
+        if rendersCover && macDisplay.values != nil { restoration?.usageLayout = layout }
+        return layout
     }
 
     private func usageCard(_ layout: SocUsageLayout) -> some View {
         SocCard(title: L.cpuUsage, caption: L.socChartWindow, spacing: 15, trailing: {
             if layout.showsSelector {
                 SocViewportContent(enabled: enabled, read: { chartMode }) { _, active in
-                    if active {
-                        SocSegmented(options: SocChartMode.allCases,
-                                     selection: Binding(get: { chartMode }, set: {
-                                         selectedMode = $0
-                                         restoration?.chartTogether = $0 == .together
-                                     }),
-                                     label: L.socChartLayout) { $0.title }
-                    } else {
-                        let metrics = DSSegmentedSize.section
-                        HStack(spacing: metrics.gap) {
-                            ForEach(SocChartMode.allCases, id: \.self) { mode in
-                                Text(mode.title).font(metrics.font).lineLimit(1)
-                                    .padding(.horizontal, metrics.hPad).padding(.vertical, metrics.vPad)
-                            }
-                        }
-                        .padding(3).accessibilityHidden(true)
+                    DSSlidingSegmented(options: SocChartMode.allCases,
+                                       selection: Binding(get: { chartMode }, set: {
+                                           guard canUseInput() else { return }
+                                           selectedMode = $0
+                                           restoration?.chartTogether = $0 == .together
+                                       }),
+                                       size: .section, groupLabel: L.socChartLayout,
+                                       identifier: { $0 == .separate ? "soc-chart-separate" : "soc-chart-together" },
+                                       kinetic: true, socActive: active && effectsVisible, socCanUseInput: canUseInput) {
+                        $0.title
                     }
                 }
             }
@@ -910,12 +1432,30 @@ struct SoCCards: View {
             SocViewportContent(enabled: enabled, retained: layout, onRead: {
                 lastLayout = $0
                 restoration?.usageLayout = $0
+                usageReady?()
             }, read: usageLayout) { current, active in
                 upperUsage(current ?? layout, active: active)
             }
+            .background { usageVisibility }
             if !layout.waiting {
                 SocUsageRegister(model: model, fallbackHasGPU: layout.hasGPU, restoration: restoration, enabled: enabled)
             }
+        }
+    }
+
+    @ViewBuilder private var usageVisibility: some View {
+        if !macDisplay.held, let usageReady {
+            Color.clear.onGeometryChange(for: Bool?.self) { geometry in
+                let frame = geometry.frame(in: .scrollView)
+                guard let bounds = geometry.bounds(of: .scrollView), frame.height.isFinite,
+                      frame.height > 0, bounds.height.isFinite, bounds.height > 0 else { return nil }
+                let viewport = CGRect(origin: .zero, size: bounds.size)
+                return frame.intersection(viewport).height >= frame.height * 0.001
+            } action: { visible in
+                if visible == false { usageReady() }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
     }
 
@@ -923,7 +1463,7 @@ struct SoCCards: View {
     private func upperUsage(_ layout: SocUsageLayout, active: Bool) -> some View {
         if layout.waiting {
             Group {
-                if active { SocWait() }
+                if active || macDisplay.held { SocWait() }
                 else { Color.clear.accessibilityHidden(true) }
             }
             .frame(height: 459)
@@ -932,22 +1472,26 @@ struct SoCCards: View {
             HStack(alignment: .top, spacing: 20) {
                 SocViewportContent(enabled: active, retained: restoration?.usageReadings,
                                    onRead: { restoration?.usageReadings = $0 }, read: currentReadings) { current, visible in
-                    readings(current, hasGPU: layout.hasGPU, active: visible)
+                    let _ = macDisplay.held ? macDisplay.access?("figures", true) : nil
+                    readings(current, hasGPU: layout.hasGPU, active: visible && effectsVisible)
                 }
                 .frame(width: SocPageLayout.readingWidth(width), alignment: .leading)
-                SocChartRegion(model: model, seedTopCPU: seedInspection && model.socInitialChartSample,
-                               pinInitialHover: model.socInitialChartPin, mode: chartMode, includeGPU: layout.hasGPU,
+                SocChartRegion(model: model, seedTopCPU: !macDisplay.held && seedInspection && model.socInitialChartSample,
+                               pinInitialHover: !macDisplay.held && model.socInitialChartPin, mode: chartMode, includeGPU: layout.hasGPU,
                                interactions: interactions, enabled: active)
             }
         }
     }
 
     private func currentReadings() -> SocUsageReadings {
+        macDisplay.access?("figures", false)
         let input = cpuPageInput(model)
         let state = CPUPageModel.make(input)
-        return SocUsageReadings(cpu: state.hero.value, gpu: state.gpu.value, activeCores: input.ncpu,
-                                gpuCores: model.socLive.gpuCoreCount, warningMinutes: model.socWarningMinutes,
-                                warningSince: model.cpuHighSince, failure: state.failureNote)
+        let value = SocUsageReadings(cpu: state.hero.value, gpu: state.gpu.value, activeCores: input.ncpu,
+                                     gpuCores: model.socLive.gpuCoreCount, warningMinutes: model.socWarningMinutes,
+                                     warningSince: model.cpuHighSince, failure: state.failureNote)
+        if rendersCover && macDisplay.values != nil { restoration?.usageReadings = value }
+        return value
     }
 
     private var warningAnchor: some View {

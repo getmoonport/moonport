@@ -115,6 +115,60 @@ enum SocProcessMetrics {
     }
 }
 
+struct SocProcessCover {
+    let rank: SocRankState
+    let detail: ProcDetail?
+    let canQuit: Bool
+    let canForce: Bool
+    let quitting: Bool
+    let loading: Bool
+    let sampled: Bool
+    let panel: SocRankPanel
+    let outcome: (name: String, value: SocActionOutcome)?
+    let showingSeedResult: Bool
+
+    init(rank: SocRankState, sampled: Bool, panel: SocRankPanel, outcome: (name: String, value: SocActionOutcome)?,
+         showingSeedResult: Bool, loading: Bool) {
+        self.rank = rank.coverRank
+        if let inspection = rank.inspection, rank.inspectedID == .verified(inspection.id) {
+            detail = inspection.detail
+            canQuit = inspection.canQuit
+            canForce = inspection.canForce
+        } else {
+            detail = nil
+            canQuit = false
+            canForce = false
+        }
+        quitting = rank.request != nil
+        self.loading = loading
+        self.sampled = sampled
+        self.panel = panel
+        self.outcome = outcome
+        self.showingSeedResult = showingSeedResult
+    }
+}
+
+enum SocRankPanel: Equatable {
+    case regular, compact, short, stacked, narrow, micro
+
+    init(width: CGFloat) {
+        self = width < 380 ? .micro : width < 460 ? .narrow : width < 590 ? .stacked
+            : width < 610 ? .short : width < 755 ? .compact : .regular
+    }
+
+    var usesStack: Bool { self == .stacked || self == .narrow || self == .micro }
+    var detailSidePadding: CGFloat { self == .regular ? 12 : self == .narrow || self == .micro ? 9 : 10 }
+
+    var detailIndent: CGFloat {
+        switch self {
+        case .regular, .compact: return 42
+        case .short: return 39
+        case .stacked: return 15
+        case .narrow, .micro: return 0
+        }
+    }
+}
+
 /// Page-owned process state. Async effects carry both a row identity and request generation.
 /// A dispatched request retains completion ownership across ranking updates.
 struct SocRankState: Equatable {
@@ -146,7 +200,7 @@ struct SocRankState: Equatable {
         case open(RowID), close, sort(Metric), more
         case restore(SocProcessID, held: [SocProcessID])
         case inspected(RowID, UInt64, SocProcessInspection?)
-        case action(SocAction), confirm, cancel, escape, blur
+        case action(SocAction), confirm, cancel, escape, blur, inputLost
         case completion(Request, SocActionOutcome)
         case hidden, retirement(RowID)
     }
@@ -173,6 +227,17 @@ struct SocRankState: Equatable {
     private var cpu: [Row] = []
     private var memory: [Row] = []
     private var sample: UInt64 = 0
+
+    var coverRank: SocRankState {
+        var copy = self
+        copy.inspection = nil
+        copy.request = nil
+        copy.focusIntent = nil
+        copy.result = nil
+        copy.confirmsForce = false
+        copy.requestGeneration = 0
+        return copy
+    }
 
     var rows: [Row] {
         let ranked = metric == .cpu ? cpu : memory
@@ -259,6 +324,11 @@ struct SocRankState: Equatable {
             guard confirmsForce else { return [] }
             confirmsForce = false
             return focus(.action(.force))
+        case .inputLost:
+            confirmsForce = false
+            guard let request, request.dispatch.cancel() else { return [] }
+            self.request = nil
+            return [.cancelWork]
         case .escape:
             if confirmsForce { return reduce(.cancel) }
             if inspectedID != nil { return reduce(.close) }

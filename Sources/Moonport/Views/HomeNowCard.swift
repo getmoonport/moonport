@@ -16,33 +16,61 @@ struct HomeNowCard: View {
     var socFocus: FocusState<SocHomeReturn.Origin?>.Binding? = nil
     var socAccessibilityFocus: AccessibilityFocusState<SocHomeReturn.Origin?>.Binding? = nil
     var socActive = true
+    var socReadingsVisible = true
     @State private var lastSoc: HomeNowCell?
+    @Environment(\.macDisplay) private var macDisplay
+
+    @MainActor static func readings(_ model: AppModel) -> (input: HomeInput, pressure: MemoryPressureLevel?, gpu: Int?, interval: Int) {
+        (HomeInput.make(model), model.memPressure, model.gpuUtil, model.settings.fastIntervalSeconds)
+    }
 
     var body: some View {
-        let input = HomeInput.make(model, includeSoc: socActive)
+        let readings = currentReadings
+        if let readings {
+            now(readings.input, pressure: readings.pressure, gpu: readings.gpu, interval: readings.interval)
+        }
+    }
+
+    private var currentReadings: (input: HomeInput, pressure: MemoryPressureLevel?, gpu: Int?, interval: Int)? {
+        macDisplay.access?("now", macDisplay.held)
+        if macDisplay.held { return macDisplay.values?.home }
+        let readings = socReadingsVisible ? Self.readings(model)
+            : (HomeInput.make(model, includeSoc: false), model.memPressure, nil, model.settings.fastIntervalSeconds)
+        macDisplay.values?.home = readings
+        return readings
+    }
+
+    private func now(_ input: HomeInput, pressure: MemoryPressureLevel?, gpu: Int?, interval: Int) -> some View {
         let hasBattery = input.hasBattery
         let short = hasBattery && tier.isMid
         let narrow = tier.isNarrow
         let columns = hasBattery ? (narrow ? 2 : 4) : 3
-        let tasks = HomeModel.tasks(input.assessment, report: input.report, disk: input.disk, battery: model.battery)
-        let cells = HomeModel.nowCells(input, tasks: tasks, memPressure: model.memPressure, socTempC: input.socTempC, thermal: input.thermal,
-                                       gpuUtil: socActive ? model.gpuUtil : nil, cpu: input.cpu,
+        let tasks = HomeModel.tasks(input.assessment, report: input.report, disk: input.disk, battery: input.battery)
+        let cells = HomeModel.nowCells(input, tasks: tasks, memPressure: pressure, socTempC: input.socTempC, thermal: input.thermal,
+                                       gpuUtil: gpu, cpu: input.cpu,
                                        cpuHigh: input.socWarningMinutes != nil,
                                        short: short, narrow: narrow)
-        DS3Card(title: L.commonNow, caption: L.homeEverySeconds(model.settings.fastIntervalSeconds)) {
+        return DS3Card(title: L.commonNow, caption: L.homeEverySeconds(interval)) {
             EqualColumnsLayout(columns: columns, spacing: 8) {
                 ForEach(cells) { cell in
-                    if cell.kind == .cpu {
-                        if socActive {
-                            HomeNowCellView(cell: cell, compactSoc: short) {
-                                router.openSocFromHome(.now, keyboard: NSApp.currentEvent?.type == .keyDown)
+                    if macDisplay.held {
+                        HomeNowCellBody(cell: cell, compactSoc: short, socActive: false)
+                    } else if cell.kind == .cpu {
+                        Group {
+                            if socActive {
+                                HomeNowCellView(cell: cell, compactSoc: short) {
+                                    router.openSocFromHome(.now, keyboard: NSApp.currentEvent?.type == .keyDown)
+                                }
+                                .homeSocFocus(.now, focus: socFocus, accessibility: socAccessibilityFocus)
+                            } else {
+                                HomeNowCellBody(cell: socReadingsVisible ? cell : lastSoc ?? cell,
+                                                compactSoc: short, socActive: false)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
                             }
-                            .homeSocFocus(.now, focus: socFocus, accessibility: socAccessibilityFocus)
-                            .onChange(of: cell, initial: true) { _, cell in lastSoc = cell }
-                        } else {
-                            HomeNowCellBody(cell: lastSoc ?? cell, compactSoc: short, socActive: false)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
+                        }
+                        .onChange(of: socReadingsVisible ? cell : nil, initial: true) { _, cell in
+                            if let cell { lastSoc = cell }
                         }
                     } else {
                         HomeNowCellView(cell: cell) { router.navigate(to: cell.destination) }
@@ -114,7 +142,7 @@ private struct HomeNowCellBody: View, Equatable {
         .modifier(HomeNowTint(tone: cell.tone, kind: cell.kind, high: cell.warningMinutes != nil))
     }
 
-    /// GPU-UTILIZATION: the SoC cell's two figures. Kicker over value over a 5 pt bar (SOC-DETAILS 4.2, design 7.13),
+    /// GPU-UTILIZATION: the SoC cell's two figures. Kicker over value over a 6 pt bar (SOC-DETAILS 4.2, design 7.13),
     /// two equal columns centered in the space below the title (the Now card's
     /// EqualColumnsLayout proposes the row height to every cell). The bar is a `BarFillLayer`, one Core Animation commit
     /// per tick (`gpu-per-frame`).
@@ -124,7 +152,7 @@ private struct HomeNowCellBody: View, Equatable {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 3) {
                         Text(f.kicker)
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(DS3.muted)
                         if index == 0, let minutes = cell.warningMinutes {
                             HStack(spacing: 1) {
@@ -136,14 +164,14 @@ private struct HomeNowCellBody: View, Equatable {
                     .foregroundStyle(DS3.amberInk)
                     .lineLimit(1)
                     Text(f.value)
-                        .font(.system(size: compactSoc ? 24 : 26, weight: .heavy))
+                        .font(.system(size: compactSoc ? 26 : 28, weight: .heavy))
                         .tracking(-0.78)
                         .monospacedDigit()
                         .foregroundStyle(f.dimmed ? DS3.muted : DS3.ink)
                         .lineLimit(1)
                         .padding(.bottom, 2)
                     Capsule().fill(DS3.track)
-                        .frame(height: 5)
+                        .frame(height: 6)
                         .overlay {
                             if socActive {
                                 BarFillLayer(spans: [BarSpan(key: "fill", fraction: CGFloat(f.fraction), color: homeSeriesColor(f.bar))],
@@ -207,7 +235,7 @@ private struct HomeNowCellBody: View, Equatable {
     @ViewBuilder
     private func socChip(_ text: String, tone: HomeTone, gauge: HomeChipGauge) -> some View {
         let attention = tone == .amber || tone == .hot
-        HStack(spacing: 8) {
+        let chip = HStack(spacing: 8) {
             SocTemperatureGauge(zone: gauge.zone, markerX: gauge.markerX, width: 30)
             Text(text)
                 .font(.system(size: 13, weight: .bold))
@@ -224,7 +252,7 @@ private struct HomeNowCellBody: View, Equatable {
                 Capsule().fill(DS3.field).ds3InsetRims(Capsule(), ring: DS3.line, ringWidth: 1)
             }
         }
-        .hoverTip(L.socTemperatureHelp)
+        if socActive { chip.hoverTip(L.socTemperatureHelp) } else { chip }
     }
 
     private var valueRow: some View {

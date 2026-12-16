@@ -13,7 +13,9 @@ struct SocUsageRegister: View {
     var restoration: SocRouteRestoration? = nil
     var enabled = true
 
-    private struct Readings: Equatable {
+    @Environment(\.macDisplay) private var macDisplay
+
+    struct Readings: Equatable {
         let split: SocSplit
         let load: [Double]?
         let coreCount: Int
@@ -21,11 +23,19 @@ struct SocUsageRegister: View {
     }
 
     var body: some View {
-        SocViewportContent(enabled: enabled, onRead: { restoration?.usageRegisterHasGPU = $0.hasGPU }, read: {
-            Readings(split: SocSplit.make(cpu: model.socCurrentCPU), load: model.load,
-                     coreCount: model.socActiveCPUCount, hasGPU: model.socGPUAvailable)
-        }) { value, active in
-            register(value, active: active)
+        if macDisplay.held {
+            let _ = macDisplay.access?("register", true)
+            register(macDisplay.values?.register, active: false)
+        } else {
+            SocViewportContent(enabled: enabled, onRead: { restoration?.usageRegisterHasGPU = $0.hasGPU }, read: {
+                macDisplay.access?("register", false)
+                let value = Readings(split: SocSplit.make(cpu: model.socCurrentCPU), load: model.load,
+                                     coreCount: model.socActiveCPUCount, hasGPU: model.socGPUAvailable)
+                macDisplay.values?.register = value
+                return value
+            }) { value, active in
+                register(value, active: active)
+            }
         }
     }
 
@@ -83,7 +93,7 @@ struct SocUsageRegister: View {
                         Text(L.socLoadMin(minutes)).font(.system(size: 12.5)).foregroundStyle(DS3.muted)
                         Text(labels[index]).font(.system(size: 19, weight: .bold)).monospacedDigit()
                             .foregroundStyle(labels[index] == "—" ? DS3.muted : DS3.ink)
-                        if active {
+                        if active || (macDisplay.held && readings != nil) {
                             SocRail(fraction: fraction, color: DS3.muted, height: 5, dashedWhenMissing: true)
                         } else {
                             Color.clear.frame(height: 5).accessibilityHidden(true)
@@ -125,6 +135,7 @@ struct SocSplitPanel: View, Equatable {
     @Environment(\.socReducedMotion) private var fixtureMotion
     @Environment(\.socEffectsVisible) private var effectsVisible
     @Environment(\.socFrozen) private var frozen
+    @Environment(\.macDisplay) private var macDisplay
 
     private struct Part: Identifiable {
         let id: String
@@ -146,7 +157,7 @@ struct SocSplitPanel: View, Equatable {
             Capsule().fill(DS3.track)
                 .frame(height: 8)
                 .overlay {
-                    if active {
+                    if active || macDisplay.held {
                         BarFillLayer(spans: parts.map { BarSpan(key: $0.id, fraction: CGFloat($0.fraction), color: $0.color) },
                                  layout: .segments(gap: 2, minWidth: 0, cornerRadius: 4),
                                  animated: effectsVisible && !reduceMotion && !fixtureMotion && !frozen,

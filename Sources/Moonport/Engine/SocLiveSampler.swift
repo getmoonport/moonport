@@ -1,7 +1,6 @@
 // Engine/SocLiveSampler.swift
-// SOC-DETAILS 1.5 (D1, D16, D20, D22, D23): the SoC page tick. A model object the page starts from its `.task`
-// (SwiftUI cancels that task when the page unmounts), so nothing here runs while another page is shown, while the
-// app is in the background or while the window is hidden (logic section 5, `no-unseen-work`).
+// SOC-DETAILS 1.5 (D1, D16, D20, D22, D23): AppModel owns the SoC sampling task, running it only for active
+// selected-page owners while the app visibility gate is open. Suspension holds readings until sampling resumes.
 //
 // Each pass reads off the main actor and publishes once on it, with per-field equality guards so a view observing
 // one field redraws only when that field changed (the AppModel fast-task pattern). The guards compare at the
@@ -200,6 +199,7 @@ final class SocLiveSampler {
     }
 
     @ObservationIgnored private var baseline: (pass: Pass, at: Date)? = nil
+    @ObservationIgnored private var runGeneration = 0
     /// The last valid value per sensor row and when it was read (A1: an idle GPU holds its value for 30 s).
     @ObservationIgnored private(set) var lastSensorValues: [SensorKind: (celsius: Int, at: Date)] = [:]
     @ObservationIgnored private var groups: [CoreGroup]? = nil
@@ -212,21 +212,30 @@ final class SocLiveSampler {
         self.readers = readers
     }
 
-    /// The page tick. Run it from the page's `.task`; cancelling it (page unmount) ends it and drops the baselines.
-    func run() async {
-        guard !isFixtureLocked, !isRunning else { return }
+    /// Page owners supply an eligibility check and cancel on suspension. Standalone callers
+    /// retain the pause polling and reset-on-cancel behavior.
+    func run(whileEligible: (@MainActor () -> Bool)? = nil) async {
+        let generation = runGeneration
+        func canRead() -> Bool {
+            !Task.isCancelled && !isFixtureLocked && runGeneration == generation && (whileEligible?() ?? true)
+        }
+        guard !isRunning, canRead() else { return }
         isRunning = true
-        // D1: a reopened page never shows one frame of the previous visit (resetToNotYet in the exit path).
         defer {
             isRunning = false
-            baseline = nil
-            if !isFixtureLocked { resetToNotYet() }
+            if runGeneration == generation {
+                baseline = nil
+                if whileEligible == nil, !isFixtureLocked { resetToNotYet() }
+            }
         }
-        await setup()
-        guard !Task.isCancelled, !isFixtureLocked else { return }
-        resetToNotYet()
-        while !Task.isCancelled, !isFixtureLocked {
-            if isPaused() {
+        await prepareTopology()
+        guard canRead(), let setup else { return }
+        groups = setup.groups
+        if gpuCoreCount != setup.gpuCoreCount { gpuCoreCount = setup.gpuCoreCount }
+        if cores == nil, let groups { setCores(Self.notYetGroups(groups)) }
+
+        while canRead() {
+            if whileEligible == nil, isPaused() {
                 // D1: the last values stay on screen until the fresh reading; the baselines do not.
                 baseline = nil
                 if !groupMeans.isEmpty { groupMeans = [:] }
@@ -235,40 +244,48 @@ final class SocLiveSampler {
             }
             if baseline == nil {
                 let pass = await readPass()
-                guard !Task.isCancelled, !isFixtureLocked else { break }
-                if isPaused() { continue }
+                guard canRead() else { break }
+                if whileEligible == nil, isPaused() { continue }
                 baseline = (pass, time.now())
                 publishBaseline(pass)
                 await time.sleep(.seconds(1))
             } else {
                 await time.sleep(.seconds(max(1, interval())))
             }
-            guard !Task.isCancelled, !isFixtureLocked else { break }
-            if isPaused() { continue }   // the top of the loop drops the baseline
+            guard canRead() else { break }
+            if whileEligible == nil, isPaused() { continue }   // the top of the loop drops the baseline
             let pass = await readPass()
             let at = time.now()
-            guard !Task.isCancelled, !isFixtureLocked else { break }
-            if isPaused() { continue }
+            guard canRead() else { break }
+            if whileEligible == nil, isPaused() { continue }
             if let base = baseline { publish(pass, since: base.pass, dt: at.timeIntervalSince(base.at)) }
             baseline = (pass, at)
         }
     }
 
+    func suspend() {
+        runGeneration &+= 1
+        baseline = nil
+    }
+
+    func endVisit() {
+        suspend()
+        if !isFixtureLocked { resetToNotYet() }
+    }
+
     // MARK: - Setup (once per sampler; the live readers cache their own results per process)
 
-    @ObservationIgnored private var didSetup = false
-    /// Set by `applyFixture`: a fixture build shows fixed values and the page's `.task` must not overwrite them.
-    @ObservationIgnored private var isFixtureLocked = false
+    @ObservationIgnored private var setup: (groups: [CoreGroup]?, gpuCoreCount: Int?)?
+    /// Set by `applyFixture`: a fixture build shows fixed values.
+    @ObservationIgnored private(set) var isFixtureLocked = false
 
-    private func setup() async {
-        guard !didSetup else { return }
+    private func prepareTopology() async {
+        guard setup == nil else { return }
         let readers = self.readers
         let (topology, coreCount) = await offMain { (readers.topology(), readers.gpuCoreCount()) }
-        guard !Task.isCancelled, !isFixtureLocked else { return }
-        didSetup = true
-        groups = topology
-        let positiveCount = coreCount.flatMap { $0 > 0 ? $0 : nil }
-        if gpuCoreCount != positiveCount { gpuCoreCount = positiveCount }
+        // Cache immutable setup even if the run ended during the read. Only an eligible
+        // run may publish it, and the next run waits for this one before using it.
+        setup = (topology, coreCount.flatMap { $0 > 0 ? $0 : nil })
     }
 
     /// What the cores card draws. While `cores` is nil (the off-main setup has not finished) it is the not-yet shape
@@ -311,8 +328,7 @@ final class SocLiveSampler {
         lastSensorValues = [:]
         if !groupMeans.isEmpty { groupMeans = [:] }
         if sensors != .notYet { sensors = .notYet }
-        guard let groups else { return }
-        let initial = Self.notYetGroups(groups)
+        let initial = groups.map(Self.notYetGroups)
         if !SocDisplay.sameOnScreen(cores, initial) { setCores(initial) }
         if coreLoadsFailed { coreLoadsFailed = false }
         if hasCoreReading { hasCoreReading = false }
@@ -435,7 +451,7 @@ final class SocLiveSampler {
     /// Fixture only (`-visualFixture`): publishes the given state without running the tick.
     func applyFixture(_ f: SocLiveFixture) {
         isFixtureLocked = true
-        baseline = nil
+        suspend()
         setCores(f.cores)
         groupMeans = f.groupMeans
         coreLoadsFailed = f.coreLoadsFailed

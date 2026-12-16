@@ -302,7 +302,7 @@ extension SerialTests {
                 let r = SocReadout.make(socTempC: 58, thermal: .nominal, powerW: 6.8, narrow: false, tagVisible: false)
                 #expect(r.temperature?.value == "58 °C" && r.temperature?.zone == 0 && r.temperature?.word == nil)
                 #expect(r.thermal?.text == "thermal: normal" && r.thermal?.word == "normal" && r.thermal?.step == 0 && r.thermal?.tone == .green)
-                #expect(r.power.prefix == "Mac" && r.power.value == "6.8 W" && r.power.help == "Power, whole Mac" && r.power.available)
+                #expect(r.power.text == "Whole Mac · 6.8 W" && r.power.help == "Estimated power demand of the whole Mac." && r.power.available)
             }
         }
 
@@ -311,13 +311,38 @@ extension SerialTests {
                 // Narrow: the thermal word only, power unchanged.
                 let narrow = SocReadout.make(socTempC: 58, thermal: .fair, powerW: 6.8, narrow: true, tagVisible: false)
                 #expect(narrow.thermal?.text == "elevated" && narrow.thermal?.full == "thermal: elevated")
-                #expect(narrow.power.prefix == "Mac")
+                #expect(narrow.power.prefix == "Whole Mac")
                 // Narrow with the state tag: also no prefix. The power segment stays.
                 let tagged = SocReadout.make(socTempC: 58, thermal: .fair, powerW: 6.8, narrow: true, tagVisible: true)
-                #expect(tagged.thermal?.text == "elevated" && tagged.power.prefix == nil && tagged.power.value == "6.8 W")
+                #expect(tagged.thermal?.text == "elevated" && tagged.power.prefix == nil && tagged.power.text == "6.8 W")
                 // Wide with the tag: nothing shortened.
                 let wide = SocReadout.make(socTempC: 58, thermal: .fair, powerW: 6.8, narrow: false, tagVisible: true)
-                #expect(wide.thermal?.text == "thermal: elevated" && wide.power.prefix == "Mac")
+                #expect(wide.thermal?.text == "thermal: elevated" && wide.power.prefix == "Whole Mac")
+            }
+        }
+
+        @Test func powerScopeAndChargingAreIndependentInBothLanguages() {
+            let previous = L10nStore.shared.language
+            defer { L10nStore.shared.language = previous }
+            for language in [AppLanguage.en, .ru] {
+                L10nStore.shared.language = language
+                func power(_ state: BatteryChargeState?, watts: Double? = 9.3) -> SocReadout.Power {
+                    SocReadout.make(socTempC: nil, thermal: nil, powerW: watts, narrow: false,
+                                    tagVisible: false, batteryState: state).power
+                }
+                let expected = language == .en ? "Whole Mac · 9.3 W" : "Весь Mac · 9,3 Вт"
+                let states: [BatteryChargeState?] = [.charging, .charged, .discharging, .finishingCharge,
+                                                     .notCharging, .other("unknown"), nil]
+                for state in states {
+                    let reading = power(state)
+                    #expect(reading.text == expected && reading.available)
+                    #expect(reading.isCharging == (state == .charging))
+                }
+                #expect(power(nil).batteryStatus == L.socPowerBatteryUnknown)
+                #expect(power(.other("unknown")).batteryStatus == L.socPowerBatteryUnknown)
+                #expect(power(.charging).batteryStatus == L.socPowerBatteryState(L.battStateCharging))
+                let unavailable = power(.charging, watts: nil)
+                #expect(unavailable.value == "—" && !unavailable.available && unavailable.isCharging)
             }
         }
 
@@ -530,12 +555,12 @@ extension SerialTests {
             }
         }
 
-        @Test func tooltipKeepsItsSideWhileThereIsSpace() {
-            typealias History = SocHistoryTimeline
-            #expect(History.placement(at: 110, plot: 0...200, boxWidth: 70, previous: .right).side == .right)
-            #expect(History.placement(at: 119, plot: 0...200, boxWidth: 70, previous: .right).side == .left)
-            let narrow = History.placement(at: 80, plot: 20...100, boxWidth: 120, previous: .right)
-            #expect(narrow.originX == 20 && narrow.width == 80)
+        @Test func aFittingRegisterCanScrollWithoutTheCardTitle() {
+            let card = CGRect(x: 0, y: -70, width: 600, height: 490)
+            let rows = CGRect(x: 0, y: 0, width: 600, height: 410)
+            #expect(SocProcessExpansionTarget.reveal(card: card, register: rows, viewportHeight: 425) == nil)
+            #expect(SocProcessExpansionTarget.reveal(card: card, register: rows.offsetBy(dx: 0, dy: 20),
+                                                     viewportHeight: 425) == .register)
         }
 
         @Test func chartWindowSampleCountsByInterval() {
