@@ -95,15 +95,18 @@ final class IPSWDownloader: NSObject, URLSessionDataDelegate, IPSWDownloading, @
     private let tempDirectory: URL
     /// Flushes the partial to disk (`FileHandle.synchronize`, i.e. fsync). Tests inject a failing flush (REVIEW-CODE-FIXES D).
     private let syncFile: @Sendable (FileHandle) throws -> Void
+    private let onHashProgress: (@Sendable (IPSWDownloader) -> Void)?
 
     init(stagingRoot: URL = IPSWPartialStore.defaultRoot(), protocolClasses: [AnyClass] = [],
          checkpointBytes: Int64 = IPSWPartialStore.checkpointBytes,
          capacity: @escaping @Sendable (URL) -> Int64? = IPSWDownloader.availableCapacity,
          now: @escaping @Sendable () -> Date = { Date() },
          tempDirectory: URL = FileManager.default.temporaryDirectory,
-         syncFile: @escaping @Sendable (FileHandle) throws -> Void = { try $0.synchronize() }) {
+         syncFile: @escaping @Sendable (FileHandle) throws -> Void = { try $0.synchronize() },
+         onHashProgress: (@Sendable (IPSWDownloader) -> Void)? = nil) {
         self.tempDirectory = tempDirectory
         self.syncFile = syncFile
+        self.onHashProgress = onHashProgress
         self.stagingRoot = stagingRoot
         self.checkpointBytes = checkpointBytes
         self.capacity = capacity
@@ -685,6 +688,7 @@ final class IPSWDownloader: NSObject, URLSessionDataDelegate, IPSWDownloading, @
                 let (url, verified) = try IPSWDownloader.finalize(
                     staged: part, size: size, digests: digests, downloadsDir: dir, fileName: name,
                     progress: { n in
+                        self.onHashProgress?(self)
                         let now = Date()
                         guard now.timeIntervalSince(last) >= IPSWDownloader.progressInterval || n == size else { return }
                         last = now
