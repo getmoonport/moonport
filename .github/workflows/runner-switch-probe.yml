@@ -1,0 +1,75 @@
+name: Linux queue switch probe
+on:
+  push:
+    branches: [ci/runner-switch-probe-20261217]
+    paths: [.github/workflows/runner-switch-probe.yml]
+permissions: {}
+
+jobs:
+  standard-fixture:
+    name: standard-fixture
+    # No runner carries this label. The job is a queue fixture, never an app build.
+    runs-on: [ubuntu-latest, moonport-queue-fixture-unassigned]
+    concurrency:
+      group: switch-probe-${{ github.run_id }}-${{ github.run_attempt }}
+      cancel-in-progress: false
+    steps:
+      - run: exit 1
+
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+    outputs:
+      fallback: ${{ steps.queue.outputs.fallback }}
+    steps:
+      - id: queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs
+        run: |
+          set -euo pipefail
+          queued_since=-1
+          deadline=$((SECONDS + 840))
+          while (( SECONDS < deadline )); do
+            status="$(gh api --paginate "$JOBS?per_page=100" --jq '.jobs[] | select(.name == "standard-fixture") | .status')" || status=
+            echo "elapsed=$SECONDS status=${status:-unknown}"
+            case "$status" in
+              queued)
+                if (( queued_since < 0 )); then queued_since=$SECONDS; fi
+                if (( SECONDS - queued_since >= 600 )); then
+                  echo 'fallback=true' >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+                ;;
+              in_progress|completed) exit 1 ;;
+              *) queued_since=-1 ;;
+            esac
+            sleep 10
+          done
+          exit 1
+
+  reserve-fixture:
+    needs: watch
+    if: ${{ !cancelled() && needs.watch.outputs.fallback == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    concurrency:
+      group: switch-probe-${{ github.run_id }}-${{ github.run_attempt }}
+      cancel-in-progress: true
+    steps:
+      - run: echo "Free Linux reserve executed"
+
+  probe-result:
+    needs: [standard-fixture, reserve-fixture]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - env:
+          STANDARD: ${{ needs.standard-fixture.result }}
+          RESERVE: ${{ needs.reserve-fixture.result }}
+        run: |
+          echo "standard=$STANDARD reserve=$RESERVE"
+          test "$STANDARD:$RESERVE" = cancelled:success
