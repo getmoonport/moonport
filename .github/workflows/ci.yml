@@ -1,4 +1,6 @@
 name: CI
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && format('CI macOS {0} @ {1}', inputs.lane, inputs.candidate) || '' }}
 
 on:
   # CI-SPEED: one run per PR commit. Branch pushes are covered by the pull_request
@@ -8,6 +10,17 @@ on:
   push:
     branches: [main, 'release/*']
   pull_request:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Exact PR merge commit
+        required: true
+        type: string
+      lane:
+        description: Runner for this child run
+        required: true
+        type: choice
+        options: [standard, xlarge]
 
 permissions:
   contents: read
@@ -17,7 +30,7 @@ permissions:
 # twice and neither run cancels the other (RELEASE-INTEGRITY: Release needs the release/*
 # push run).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.sha) }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'workflow_dispatch' && format('worker-{0}', github.run_id)) || github.event.pull_request.number || format('{0}-{1}', github.ref, github.sha) }}
   cancel-in-progress: true
 
 jobs:
@@ -69,18 +82,25 @@ jobs:
           fi
           echo "scope=$scope" >>"$GITHUB_OUTPUT"
 
-  build-and-check:
+  macos-standard:
+    name: macos-standard
     needs: pr-scope
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'docs') }}
+    if: >-
+      ${{ !cancelled() && github.event_name != 'workflow_dispatch' && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'docs') && !(github.event_name == 'pull_request' && github.repository == 'getmoonport/moonport' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) && (vars.MACOS_XLARGE_FALLBACK == 'true' || vars.MACOS_XLARGE_FALLBACK == 'standard-only')) }}
     # Same runner and Xcode as release.yml, via the shared select-xcode action: the one
     # pinned Xcode (the pin lives in the action), so CI builds with the toolchain the
     # release uses.
     runs-on: macos-latest
-
-    steps:
+    steps: &macos_checks
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.candidate || github.sha }}
           persist-credentials: false
+
+      - name: Verify exact source commit
+        env:
+          CANDIDATE: ${{ inputs.candidate || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE"
 
       - name: Assert the runner runs macOS >= 26
         # MIN-MACOS-26: the package's floor is macOS 26 and `swift test` runs the test
@@ -127,10 +147,123 @@ jobs:
           echo "swift-testing tests run (release): ${n:-none}"
           [ "${n:-0}" -gt 0 ] || { echo "::error::release swift test ran no swift-testing tests"; exit 1; }
 
+  macos-worker:
+    name: macos-worker
+    # Child runs are independent of the parent merge check and each other.
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.repository == 'getmoonport/moonport' && github.ref == 'refs/heads/main' && github.actor == 'github-actions[bot]' && ((inputs.lane == 'standard' && (vars.MACOS_XLARGE_FALLBACK == 'standard-only' || vars.MACOS_XLARGE_FALLBACK == 'true')) || (inputs.lane == 'xlarge' && vars.MACOS_XLARGE_FALLBACK == 'true')) }}
+    runs-on: ${{ inputs.lane == 'xlarge' && 'macos-26-xlarge' || 'macos-latest' }}
+    timeout-minutes: 35
+    steps: *macos_checks
+
+  route-macos:
+    needs: pr-scope
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'pull_request' && github.repository == 'getmoonport/moonport' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) && (vars.MACOS_XLARGE_FALLBACK == 'true' || vars.MACOS_XLARGE_FALLBACK == 'standard-only')) && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'docs') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: write
+    steps:
+      - name: Route one exact Release check without cancelling either worker
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          ALLOW_PAID: ${{ vars.MACOS_XLARGE_FALLBACK == 'true' }}
+          GH_PROMPT_DISABLED: '1'
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          export GH_PAGER=cat
+          api() { timeout 20s gh api -H "X-GitHub-Api-Version: 2026-03-10" "$@"; }
+          dispatch() {
+            local lane="$1" result
+            # Never retry this POST: a response can be lost after GitHub accepted it.
+            result="$(api --method POST "repos/$REPO/actions/workflows/ci.yml/dispatches" \
+              -f ref=main -f "inputs[candidate]=$CANDIDATE" -f "inputs[lane]=$lane" --jq '.workflow_run_id')" || return 1
+            [[ "$result" =~ ^[1-9][0-9]*$ ]] || return 1
+            printf "%s\n" "$result"
+          }
+          worker_state() {
+            api "repos/$REPO/actions/runs/$1/attempts/1/jobs" \
+              --jq '.jobs[] | select(.name == "macos-worker") | [.status, (.conclusion // "")] | join(":")'
+          }
+          run_status() {
+            api "repos/$REPO/actions/runs/$1" --jq '[.status, (.conclusion // "")] | join(":")'
+          }
+          describe() {
+            printf "%s: https://github.com/%s/actions/runs/%s\n" "$1" "$REPO" "$2" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          selected="$(dispatch standard)"
+          describe Standard "$selected"
+          consider_reserve="$ALLOW_PAID"
+          queued_since=-1
+          while (( SECONDS < 3480 )); do
+            state="$(worker_state "$selected")" || state=
+            case "$state" in
+              completed:*)
+                # A selected job failure is final. A successful job must also have a successful run.
+                if [[ "$state" != completed:success ]]; then
+                  echo "::error::Selected macOS worker ended with $state"
+                  exit 1
+                fi
+                if [[ "$(run_status "$selected")" == completed:success ]]; then exit 0; fi
+                ;;
+              in_progress:*) consider_reserve=false ;;
+              queued:*)
+                if (( queued_since < 0 )); then queued_since=$SECONDS; fi
+                if [[ "$consider_reserve" == true ]] && (( SECONDS - queued_since >= 600 )); then
+                  consider_reserve=false
+                  # Recheck immediately before dispatch. Never cancel a standard worker:
+                  # GitHub can start it between this read and the separate reserve request.
+                  if [[ "$(worker_state "$selected")" == queued: ]]; then
+                    if reserve="$(dispatch xlarge)"; then
+                      describe XLarge "$reserve"
+                      selected="$reserve"
+                    else
+                      echo "::warning::XLarge dispatch was not confirmed; keep waiting for the standard worker"
+                    fi
+                  fi
+                fi
+                ;;
+              *)
+                queued_since=-1
+                result="$(run_status "$selected")" || result=
+                if [[ "$result" == completed:* ]]; then
+                  echo "::error::Selected child run ended without a successful macOS worker ($result)"
+                  exit 1
+                fi
+                ;;
+            esac
+            sleep 10
+          done
+          echo "::error::Timed out waiting for the selected macOS worker"
+          exit 1
+
+  build-and-check:
+    needs: [pr-scope, macos-standard, route-macos]
+    # Keep the existing merge/release gate name and docs-only skip semantics.
+    if: >-
+      ${{ !cancelled() && github.event_name != 'workflow_dispatch' && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'docs') }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require the selected Release build and tests
+        env:
+          STANDARD: ${{ needs.macos-standard.result }}
+          ROUTED: ${{ needs.route-macos.result }}
+        run: |
+          set -euo pipefail
+          case "$STANDARD:$ROUTED" in
+            success:skipped|skipped:success) ;;
+            *) echo "::error::macOS Release checks did not pass (standard=$STANDARD, routed=$ROUTED)"; exit 1 ;;
+          esac
+
   agent-config:
     # Check the candidate instructions and classifier independently of pr-scope.
     # Older maintenance branches predate these checks.
-    if: ${{ !startsWith(github.base_ref, 'release/') && !startsWith(github.ref, 'refs/heads/release/') }}
+    if: ${{ github.event_name != 'workflow_dispatch' && !startsWith(github.base_ref, 'release/') && !startsWith(github.ref, 'refs/heads/release/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
