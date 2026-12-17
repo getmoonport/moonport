@@ -1,4 +1,6 @@
 name: CI
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && format('CI macOS {0} @ {1}', inputs.lane, inputs.candidate) || '' }}
 
 on:
   # CI-SPEED: one run per PR commit. Branch pushes are covered by the pull_request
