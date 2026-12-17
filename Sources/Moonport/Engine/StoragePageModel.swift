@@ -291,6 +291,7 @@ struct StorageDrive: Identifiable, Equatable {
     let title: String?
     let state: State
     let isInternalNVMe: Bool
+    let connection: StorageConnectionInfo?
     let metrics: StorageMetrics
 
     init(_ disk: SmartDisk, smartctlPresent: Bool) {
@@ -298,6 +299,7 @@ struct StorageDrive: Identifiable, Equatable {
         title = disk.title
         // The collector attaches the typed NVMe log to the exact device it read.
         isInternalNVMe = disk.device == "internal" && disk.health != nil
+        connection = disk.connection
         metrics = StorageMetrics(disk.health)
         let h = metrics.health
         let incomplete = h.criticalWarning == nil || h.mediaErrors == nil

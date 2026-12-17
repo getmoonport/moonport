@@ -793,11 +793,13 @@ final class ReportCollector: Sendable {
     /// The actual SMART/disks collection logic, factored out of `collectSmart()` so the
     /// live SMART refresh loop (AppModel) can call it directly without going through
     /// the `Outcome` plumbing (which mutates a `FullReport` rather than returning a value).
-    func collectSmartDisks() async -> [SmartDisk] {
-        await smartDisksReporting().disks
+    func collectSmartDisks(onConnection: (@Sendable (StorageConnectionReader.Reading, UInt64) -> Void)? = nil) async -> [SmartDisk] {
+        await smartDisksReporting(onConnection: onConnection).disks
     }
 
-    private func smartDisksReporting() async -> (disks: [SmartDisk], failures: [ParseFailure], lines: [ReaderStatusLine]) {
+    @concurrent
+    private func smartDisksReporting(onConnection: (@Sendable (StorageConnectionReader.Reading, UInt64) -> Void)? = nil)
+        async -> (disks: [SmartDisk], failures: [ParseFailure], lines: [ReaderStatusLine]) {
         var disks: [SmartDisk] = []
         var failures: [ParseFailure] = []
         var lines: [ReaderStatusLine] = []   // READER-STATUS S4: disk.internalInfo, disk.internalSmart, disk.externalList
@@ -810,7 +812,8 @@ final class ReportCollector: Sendable {
         var smartOut: CommandOutcome?
         var attrCount = 0
         if let info = infoOut.nonEmptyText {
-            let (status, media) = Parsers.diskutilSmart(plist: Data(info.utf8))
+            let plist = Data(info.utf8)
+            let (status, media) = Parsers.diskutilSmart(plist: plist)
             infoParsed = status != nil || media != nil
             if status == nil && media == nil, let f = ParseFailure(.diskutilInfo, device: "disk0", stdout: info) {
                 failures.append(f)
@@ -863,6 +866,11 @@ final class ReportCollector: Sendable {
                     }
                 }
             }
+            if let identity = StorageConnectionReader.decodeIdentity(plist: plist, device: "disk0", location: .internal) {
+                let reading = StorageConnectionReader.internalReading(identity: identity, health: disk.health)
+                disk.connection = reading.connection
+                onConnection?(reading, 0)
+            }
             disks.append(disk)
         }
         lines.append(ReaderStatusMac.commandLine(.diskInternalInfo, tool: "diskutil info -plist disk0",
@@ -880,8 +888,14 @@ final class ReportCollector: Sendable {
             for dev in devices {
                 var title = dev
                 var duStatus: String?
+                var identity: StorageConnectionReader.Identity?
+                let start = onConnection.map { _ in DispatchTime.now().uptimeNanoseconds }
+                let initialMedia = StorageConnectionReader.initialExternalMedia(device: dev)
+                let initialElapsed = start.map { DispatchTime.now().uptimeNanoseconds - $0 }
                 if let info = await ParsedCommand.diskutilInfo.run(device: dev).text {
-                    let (status, media) = Parsers.diskutilSmart(plist: Data(info.utf8))
+                    let plist = Data(info.utf8)
+                    let (status, media) = Parsers.diskutilSmart(plist: plist)
+                    identity = StorageConnectionReader.decodeIdentity(plist: plist, device: dev, location: .external)
                     duStatus = status
                     if status == nil && media == nil, let f = ParseFailure(.diskutilInfo, device: dev, stdout: info) {
                         failures.append(f)
@@ -907,8 +921,20 @@ final class ReportCollector: Sendable {
                         health = Parsers.smartctlHealth(json: Data(raw.utf8))
                     }
                 }
-                disks.append(makeExternalDisk(device: dev, title: title, duStatus: duStatus,
-                                              attrs: attrs, health: health, smartctlPresent: smartctl != nil))
+                var disk = makeExternalDisk(device: dev, title: title, duStatus: duStatus,
+                                            attrs: attrs, health: health, smartctlPresent: smartctl != nil)
+                if let identity {
+                    let finalStart = onConnection.map { _ in DispatchTime.now().uptimeNanoseconds }
+                    if let reading = StorageConnectionReader.externalReading(identity: identity, initial: initialMedia,
+                                                                              health: disk.health) {
+                        disk.connection = reading.connection
+                        if let initialElapsed, let finalStart {
+                            let nanos = initialElapsed + (DispatchTime.now().uptimeNanoseconds - finalStart)
+                            onConnection?(reading, nanos / 1_000)
+                        }
+                    }
+                }
+                disks.append(disk)
             }
         }
         lines.append(ReaderStatusMac.commandLine(.diskExternalList, tool: "diskutil list -plist external physical",

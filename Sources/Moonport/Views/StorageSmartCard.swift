@@ -13,7 +13,38 @@ extension StorageDrive {
 
     @MainActor var name: String { title ?? (id == "internal" ? L.storageInternalDrive : L.storageExternal) }
     @MainActor var location: String { id == "internal" ? L.storageInternal : L.storageExternal }
-    @MainActor var subtitle: String { "\(location) · \(isInternalNVMe ? "NVMe" : "—") · \(L.storageLink)" }
+    @MainActor var subtitle: String {
+        if id == "internal" {
+            let internalConnection = connection?.location == .internal ? connection : nil
+            let hasNVMe = internalConnection.map { $0.storageProtocol == .nvme } ?? isInternalNVMe
+            var facts: [String] = []
+            if hasNVMe { facts.append("NVMe") }
+            if internalConnection?.transport == .appleFabric { facts.append("Apple Fabric") }
+            return ([location] + (facts.isEmpty ? ["—"] : facts) + [L.storageLink]).joined(separator: " · ")
+        }
+
+        let externalConnection = connection?.location == .external ? connection : nil
+        let transport: String
+        switch externalConnection?.transport {
+        case .usb4: transport = "USB4"
+        case .usb: transport = "USB"
+        default: transport = "—"
+        }
+        let link: String
+        switch (externalConnection?.transport, externalConnection?.negotiatedBitsPerSecond) {
+        case (.usb4, 40_000_000_000): link = L.storageLinkGbitPerSecond(40)
+        case (.usb, let bitsPerSecond?):
+            if let speed = StorageConnectionReader.USBSpeed(bitsPerSecond: bitsPerSecond) {
+                if speed == .low { link = L.storageLinkLowSpeedUSB }
+                else if bitsPerSecond >= 1_000_000_000 { link = L.storageLinkGbitPerSecond(bitsPerSecond / 1_000_000_000) }
+                else { link = L.storageLinkMbitPerSecond(bitsPerSecond / 1_000_000) }
+            } else {
+                link = L.storageLink
+            }
+        default: link = L.storageLink
+        }
+        return [location, transport, link].joined(separator: " · ")
+    }
     @MainActor var verdict: String {
         switch state {
         case .failing: L.storageFailing

@@ -22,9 +22,11 @@ final class SmartToolsController {
         var findBrew: @MainActor () -> String?
         /// Records a destination read outside a pass; the coordinator passes `timeMachine.recordDestination(_:)`.
         var markTMUpdated: @MainActor (TMDestination??) -> Void
+        var invalidateCommittedConnections: @MainActor () -> Void = {}
 
         /// A function, not a `static let`: the Time Machine closure comes from the coordinator.
-        static func live(markTMUpdated: @escaping @MainActor (TMDestination??) -> Void) -> Dependencies {
+        static func live(markTMUpdated: @escaping @MainActor (TMDestination??) -> Void,
+                         invalidateCommittedConnections: @escaping @MainActor () -> Void = {}) -> Dependencies {
             Dependencies(
                 collect: {
                     let collector = ReportCollector()
@@ -44,7 +46,8 @@ final class SmartToolsController {
                 },
                 findSmartctl: { ReportCollector.findSmartctl() },
                 findBrew: { ReportCollector.findBrew() },
-                markTMUpdated: markTMUpdated)
+                markTMUpdated: markTMUpdated,
+                invalidateCommittedConnections: invalidateCommittedConnections)
         }
     }
 
@@ -74,6 +77,7 @@ final class SmartToolsController {
     @ObservationIgnored private(set) var volumeReadTask: Task<Void, Never>?
     /// A volume event arrived while paused; `resumeVolumeRead()` consumes it (`no-unseen-work`).
     @ObservationIgnored private var volumeReadPending = false
+    @ObservationIgnored private(set) var topologyGeneration: UInt64 = 0
 
     private let host: ReportHost
     private let time: TimeSource
@@ -108,11 +112,12 @@ final class SmartToolsController {
                 continue
             }
             let collectSp = PerfSignposts.begin(PerfSignposts.smartCollect)
+            let generation = topologyGeneration
             let (disks, tmDest) = await CommandRunner.$qos.withValue(.utility) { await self.deps.collect() }
             collectSp.end()
             guard !Task.isCancelled else { return }
             let landSp = PerfSignposts.begin(PerfSignposts.smartLand)
-            await land(disks: disks, tmDest: tmDest)
+            await land(disks: disks, tmDest: tmDest, generation: generation)
             landSp.end()
         }
     }
@@ -127,9 +132,10 @@ final class SmartToolsController {
         refreshTask = Task { [weak self] in
             guard let self else { return }
             defer { self.refreshing = false }
+            let generation = self.topologyGeneration
             let (disks, tmDest) = await self.deps.collect()
             guard !Task.isCancelled else { return }
-            await self.land(disks: disks, tmDest: tmDest)
+            await self.land(disks: disks, tmDest: tmDest, generation: generation)
         }
     }
 
@@ -137,12 +143,16 @@ final class SmartToolsController {
     /// No re-assess: the fast tick assesses every ~2 s and reads the committed report this lands in.
     /// `keepOldOnFailedRead` (volume events): an empty disk list (disk0 is always listed) or a failed destination
     /// read leaves the old value, so a busy `diskutil` during a mount burst does not blank a card.
-    private func land(disks: [SmartDisk], tmDest: TMDestination??, keepOldOnFailedRead: Bool = false) async {
+    private func land(disks: [SmartDisk], tmDest: TMDestination??, generation: UInt64,
+                      keepOldOnFailedRead: Bool = false) async {
         await host.refreshClaudeBackup()
         guard !Task.isCancelled else { return }
         host.afterPass { [weak self] in
             guard let self else { return }
-            let acceptsSMART = !(keepOldOnFailedRead && disks.isEmpty)
+            let current = generation == self.topologyGeneration
+            // A superseded volume plan also loses its destination landing. The other readers still update backup inputs.
+            if keepOldOnFailedRead && !current { return }
+            let acceptsSMART = current && !(keepOldOnFailedRead && disks.isEmpty)
             if acceptsSMART { self.host.write(\.smart, .some(disks)) }
             if !(keepOldOnFailedRead && tmDest == nil) { self.deps.markTMUpdated(tmDest) }
             if acceptsSMART { self.updatedAt = self.time.now() }
@@ -182,6 +192,9 @@ final class SmartToolsController {
     /// A relevant volume mounted or unmounted (`VolumeEvents.isRelevant` already passed). The newest event restarts the
     /// plan (debounce, read, follow-up read), so a burst costs one plan. Paused: nothing spawns; `resumeVolumeRead()` reads.
     func volumesChanged() {
+        topologyGeneration &+= 1
+        host.write(\.smart, Self.withoutExternalConnections(host.read().smart))
+        deps.invalidateCommittedConnections()
         volumeReadTask?.cancel()
         volumeReadTask = nil
         if host.isPaused() {
@@ -216,13 +229,27 @@ final class SmartToolsController {
             volumeReadPending = true
             return false
         }
+        let generation = topologyGeneration
         let (disks, tmDest) = await deps.collect()
         guard !Task.isCancelled else { return false }
-        await land(disks: disks, tmDest: tmDest, keepOldOnFailedRead: true)
+        await land(disks: disks, tmDest: tmDest, generation: generation, keepOldOnFailedRead: true)
         return !Task.isCancelled
     }
 
     // MARK: - Pass hooks
+
+    func clearStaleConnections(in report: inout FullReport, generation: UInt64) {
+        if generation != topologyGeneration { report.smart = Self.withoutExternalConnections(report.smart) }
+    }
+
+    static func withoutExternalConnections(_ disks: [SmartDisk]?) -> [SmartDisk]? {
+        disks?.map { disk in
+            guard disk.connection?.location == .external else { return disk }
+            var cleared = disk
+            cleared.connection = nil
+            return cleared
+        }
+    }
 
     /// The coordinator's report pass landed its `.smart` section (the pass writes `report` itself): stamp «updated».
     func markUpdated() { updatedAt = time.now() }
