@@ -63,7 +63,10 @@ protocol CPUStrings {
     func socGPUCores(_ n: Int) -> String
     var socTopByGPU: String { get }
     var socPowerLabel: String { get }
+    var socPowerHelp: String { get }
     var socPowerUnavailable: String { get }
+    func socPowerBatteryState(_ state: String) -> String
+    var socPowerBatteryUnknown: String { get }
     func socWatts(_ s: String) -> String
     var socPowerPrefix: String { get }
     var socChartMinus2: String { get }
@@ -249,9 +252,12 @@ extension StringsEN: CPUStrings {
     func socGPUCores(_ n: Int) -> String { "\(n) GPU cores" }
     var socTopByGPU: String { "top by GPU" }
     var socPowerLabel: String { "Power, whole Mac" }
+    var socPowerHelp: String { "Estimated power demand of the whole Mac." }
     var socPowerUnavailable: String { "Power, whole Mac: Not available on this Mac" }
+    func socPowerBatteryState(_ state: String) -> String { "Battery: \(state)." }
+    var socPowerBatteryUnknown: String { "Battery charging state unavailable." }
     func socWatts(_ s: String) -> String { "\(s) W" }
-    var socPowerPrefix: String { "Mac" }
+    var socPowerPrefix: String { "Whole Mac" }
     var socChartMinus2: String { "−2 min" }
     var socChartMinus1: String { "−1 min" }
     var socChartNow: String { "now" }
@@ -436,9 +442,12 @@ extension StringsRU: CPUStrings {
     func socGPUCores(_ n: Int) -> String { "\(n) " + ruPlural(n, "ядро", "ядра", "ядер") + " GPU" }
     var socTopByGPU: String { "топ по GPU" }
     var socPowerLabel: String { "Потребление всего Mac" }
+    var socPowerHelp: String { "Оценка энергопотребления всего Mac." }
     var socPowerUnavailable: String { "Потребление всего Mac: Недоступно на этом Mac" }
+    func socPowerBatteryState(_ state: String) -> String { "Аккумулятор: \(state)." }
+    var socPowerBatteryUnknown: String { "Состояние зарядки аккумулятора неизвестно." }
     func socWatts(_ s: String) -> String { "\(s) Вт" }
-    var socPowerPrefix: String { "Mac" }
+    var socPowerPrefix: String { "Весь Mac" }
     var socChartMinus2: String { "−2 мин" }
     var socChartMinus1: String { "−1 мин" }
     var socChartNow: String { "сейчас" }

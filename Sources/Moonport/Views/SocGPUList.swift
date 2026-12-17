@@ -8,6 +8,7 @@ import SwiftUI
 struct SocGPUList: View {
     let model: AppModel
     var enabled = true
+    @Environment(\.macDisplay) private var macDisplay
 
     private struct Presentation: Equatable {
         let shape: SocGPUListShape
@@ -15,16 +16,29 @@ struct SocGPUList: View {
     }
 
     var body: some View {
-        SocViewportContent(enabled: enabled, read: currentPresentation) { presentation, active in
-            list(shape: presentation?.shape ?? .notYet, scale: presentation?.scale, active: active)
+        if macDisplay.held {
+            let _ = macDisplay.access?("gpu", true)
+            let presentation = macDisplay.values?.gpu
+            list(shape: presentation?.shape ?? .notYet, scale: presentation?.scale, active: false)
+        } else {
+            SocViewportContent(enabled: enabled, read: currentPresentation) { presentation, active in
+                list(shape: presentation?.shape ?? .notYet, scale: presentation?.scale, active: active)
+            }
         }
     }
 
     private func currentPresentation() -> Presentation {
+        macDisplay.access?("gpu", false)
         let shape = model.socLive.gpuShape
         // Only the common scale depends on shares across rows.
-        let shares = shape.pids.prefix(5).map { model.socLive.gpuRowSlots[$0]?.row.sharePct }
-        return Presentation(shape: shape, scale: SocUsageScale.clients(shares: shares))
+        let pids = shape.pids.prefix(5)
+        let shares = pids.map { model.socLive.gpuRowSlots[$0]?.row.sharePct }
+        let scale = SocUsageScale.clients(shares: shares)
+        if let values = macDisplay.values {
+            if values.gpu?.shape != shape { values.rows = values.rows.filter { pids.contains($0.key) } }
+            values.gpu = (shape, scale)
+        }
+        return Presentation(shape: shape, scale: scale)
     }
 
     private func list(shape: SocGPUListShape, scale: Double?, active: Bool) -> some View {
@@ -42,7 +56,7 @@ struct SocGPUList: View {
                 switch shape {
                 // Clients without a previous sample are still collecting.
                 case .notYet, .rows([]):
-                    if active {
+                    if active || macDisplay.held {
                         SocWait().frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 case .empty:
@@ -91,6 +105,7 @@ private struct SocGPUSlotRow: View, Equatable {
     let pid: Int32
     let scale: Double?
     let enabled: Bool
+    @Environment(\.macDisplay) private var macDisplay
 
     private struct Presentation: Equatable {
         let row: SocGPUListModel.Row
@@ -102,17 +117,32 @@ private struct SocGPUSlotRow: View, Equatable {
     }
 
     var body: some View {
-        SocViewportContent(enabled: enabled, read: currentPresentation) { value, active in
-            if let presentation = value ?? nil {
-                SocGPURowView(row: presentation.row, marker: presentation.marker, active: active)
-            } else {
-                Color.clear.frame(height: 29).accessibilityHidden(true)
+        if macDisplay.held {
+            let _ = macDisplay.access?("gpuRow", true)
+            row(macDisplay.values?.rows[pid].map(presentation), active: false)
+        } else {
+            SocViewportContent(enabled: enabled, read: currentPresentation) { value, active in
+                row(value ?? nil, active: active)
             }
         }
     }
 
     private func currentPresentation() -> Presentation? {
-        guard let row = model.socLive.gpuRowSlots[pid]?.row else { return nil }
+        macDisplay.access?("gpuRow", false)
+        let row = model.socLive.gpuRowSlots[pid]?.row
+        macDisplay.values?.rows[pid] = row
+        return row.map(presentation)
+    }
+
+    @ViewBuilder private func row(_ presentation: Presentation?, active: Bool) -> some View {
+        if let presentation {
+            SocGPURowView(row: presentation.row, marker: presentation.marker, active: active)
+        } else {
+            Color.clear.frame(height: 29).accessibilityHidden(true)
+        }
+    }
+
+    private func presentation(_ row: GPUProcessRow) -> Presentation {
         return Presentation(row: SocGPUListModel.row(row), marker: SocUsageScale.clientMarker(share: row.sharePct, scale: scale))
     }
 }
@@ -122,6 +152,7 @@ struct SocGPURowView: View {
     let row: SocGPUListModel.Row
     var marker: Double? = nil
     var active = true
+    @Environment(\.macDisplay) private var macDisplay
 
     var body: some View {
         HStack(spacing: 12) {
@@ -132,7 +163,7 @@ struct SocGPURowView: View {
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .socHelp(row.name, active: active)
-                if active {
+                if active || macDisplay.held {
                     SocMarkerRail(fraction: marker, color: DS3.s6, midpoint: false)
                 } else {
                     Color.clear.frame(height: 9).accessibilityHidden(true)

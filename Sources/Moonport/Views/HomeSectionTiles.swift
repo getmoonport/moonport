@@ -8,10 +8,11 @@ import AppKit
 @MainActor
 struct HomeSectionsHeader: View {
     let model: AppModel
+    @Environment(\.macDisplay) private var macDisplay
 
     var body: some View {
         // Seven tiles on a Mac without a battery, eight otherwise (`HomeModel.tiles`).
-        let count = (model.battery ?? model.homeReport.battery) != nil ? 8 : 7
+        let count = sectionCount
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text(L.homeSections).font(.system(size: 18, weight: .bold)).tracking(-0.22)
             Text(L.homeSectionCount(count)).font(.system(size: 13)).foregroundStyle(DS3.muted)
@@ -19,6 +20,13 @@ struct HomeSectionsHeader: View {
         .padding(.top, 4)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
+    }
+
+    private var sectionCount: Int {
+        macDisplay.access?("header", macDisplay.held)
+        let hasBattery = macDisplay.held ? macDisplay.values?.home?.input.hasBattery == true
+            : (model.battery ?? model.homeReport.battery) != nil
+        return hasBattery ? 8 : 7
     }
 }
 
@@ -32,42 +40,64 @@ struct HomeSectionsGrid: View {
     var socFocus: FocusState<SocHomeReturn.Origin?>.Binding? = nil
     var socAccessibilityFocus: AccessibilityFocusState<SocHomeReturn.Origin?>.Binding? = nil
     var socActive = true
+    var socReadingsVisible = true
     @State private var lastSoc: HomeTile?
     @State private var socOnScreen: Bool?
     @Environment(\.ds3PointerTracker) private var tracker
+    @Environment(\.macDisplay) private var macDisplay
     @Environment(\.socInScrollViewport) private var scrollViewport
 
     var body: some View {
-        let tiles = HomeInput.tiles(model, narrow: tier.isNarrow, includeSoc: socActive)
+        let tiles = currentTiles
         // Equal columns (`equal-split-columns`) from a non-lazy layout: eight static tiles gain nothing from
         // laziness, and a lazy grid leaves the tiles below the fold out of the accessibility tree (the visual
         // and perf harnesses press `home-tile-*` by AX identifier without scrolling).
         EqualColumnsLayout(columns: tier.isNarrow ? 2 : 4, spacing: 16) {
             ForEach(Array(tiles.enumerated()), id: \.element.id) { i, tile in
-                Group {
-                    if tile.page == .cpu {
-                        if socActive {
-                            HomeSectionTile(tile: tile) {
-                                router.openSocFromHome(.sections, keyboard: NSApp.currentEvent?.type == .keyDown)
-                            }
-                            .homeSocFocus(.sections, focus: socFocus, accessibility: socAccessibilityFocus)
-                            .environment(\.ds3PointerTracker, (socOnScreen ?? !scrollViewport) ? tracker : nil)
-                            .onScrollVisibilityChange(threshold: 0.001) { socOnScreen = $0 }
-                            .onChange(of: tile, initial: true) { _, tile in lastSoc = tile }
-                        } else {
-                            HomeSectionTileBody(tile: lastSoc ?? tile, active: false)
-                                .environment(\.ds3PointerTracker, nil)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                        }
-                    } else {
-                        HomeSectionTile(tile: tile) { router.navigate(to: tile.destination) }
-                    }
+                if macDisplay.held {
+                    HomeSectionTileBody(tile: tile, active: false)
+                } else {
+                    liveTile(tile, index: i)
                 }
-                .homeEntrance(delay: 0.18 + 0.05 * Double(i),
-                              enabled: animatesEntrance && (tile.page != .cpu || socActive))
             }
         }
+    }
+
+    private var currentTiles: [HomeTile] {
+        macDisplay.access?("sections", macDisplay.held)
+        if macDisplay.held {
+            guard let input = macDisplay.values?.home?.input else { return [] }
+            let tasks = HomeModel.tasks(input.assessment, report: input.report, disk: input.disk, battery: input.battery)
+            return HomeModel.tiles(input, tasks: tasks, scan: HomeModel.scan(input.scan), narrow: tier.isNarrow)
+        }
+        return HomeInput.tiles(model, narrow: tier.isNarrow, includeSoc: socReadingsVisible)
+    }
+
+    private func liveTile(_ tile: HomeTile, index: Int) -> some View {
+        Group {
+            if tile.page == .cpu {
+                if socActive {
+                    HomeSectionTile(tile: tile) {
+                        router.openSocFromHome(.sections, keyboard: NSApp.currentEvent?.type == .keyDown)
+                    }
+                    .homeSocFocus(.sections, focus: socFocus, accessibility: socAccessibilityFocus)
+                    .environment(\.ds3PointerTracker, (socOnScreen ?? !scrollViewport) ? tracker : nil)
+                    .onScrollVisibilityChange(threshold: 0.001) { socOnScreen = $0 }
+                } else {
+                    HomeSectionTileBody(tile: socReadingsVisible ? tile : lastSoc ?? tile, active: false)
+                        .environment(\.ds3PointerTracker, nil)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            } else {
+                HomeSectionTile(tile: tile) { router.navigate(to: tile.destination) }
+            }
+        }
+        .onChange(of: tile.page == .cpu && socReadingsVisible ? tile : nil, initial: true) { _, tile in
+            if let tile { lastSoc = tile }
+        }
+        .homeEntrance(delay: 0.18 + 0.05 * Double(index),
+                      enabled: animatesEntrance && (tile.page != .cpu || socActive))
     }
 }
 
@@ -150,6 +180,8 @@ struct HomeSocStatusRow: View {
         switch row.kind {
         case .empty:
             Color.clear.frame(height: 23)
+        case .thermal(_, let text, let help) where row.rowTone == .green:
+            DS3Tag(tone: .green, text: text).socHelp(help, active: active)
         case .thermal(_, let text, let help), .highLoad(let text, let help), .status(let text, let help):
             content(text, help: help)
         }

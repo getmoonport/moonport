@@ -7,10 +7,43 @@
 
 import SwiftUI
 import AppKit
+import Observation
 
 // `Metric` (cpu | mem) lives in Engine/CPUPageModel.swift.
 
 // MARK: - Shared list card
+
+enum SocProcessExpansionTarget: Hashable {
+    case card, register, footer
+
+    static func reveal(card: CGRect, register: CGRect, viewportHeight: CGFloat) -> Self? {
+        guard viewportHeight > 0, card.height > 0, register.height > 0 else { return nil }
+        let target: Self = card.height <= viewportHeight ? .card : register.height <= viewportHeight ? .register : .footer
+        let bounds = target == .card ? card : register
+        if bounds.minY >= 0, bounds.maxY <= viewportHeight { return nil }
+        if target == .footer, abs(register.maxY - viewportHeight) < 1 { return nil }
+        return target
+    }
+
+    func scrollDelta(card: CGRect, register: CGRect, viewportHeight: CGFloat) -> CGFloat {
+        let bounds = self == .card ? card : register
+        if self == .footer { return bounds.maxY - viewportHeight }
+        return bounds.minY < 0 ? bounds.minY : bounds.maxY - viewportHeight
+    }
+}
+
+private struct SocProcessViewport: Equatable {
+    let frame: CGRect
+    let height: CGFloat
+    let request: Int
+
+    init?(_ geometry: GeometryProxy, request: Int) {
+        guard let viewport = geometry.bounds(of: .scrollView), viewport.height > 0 else { return nil }
+        frame = geometry.frame(in: .scrollView)
+        height = viewport.height
+        self.request = request
+    }
+}
 
 /// Visual fixture only (Tests/MoonportTests/ContentSnapshotTests.swift):
 /// one row shown expanded with a fixed detail.
@@ -19,393 +52,6 @@ struct ProcessRowFixture {
     let pid: Int32
     let detail: ProcDetail
     let phase: Phase
-}
-
-/// The two SoC selectors share the DS3 geometry and kinetic spring. AppKit
-/// acquires the drag axis before it takes the native button sequence.
-struct SocSegmented<Option: Hashable>: View {
-    let options: [Option]
-    @Binding var selection: Option
-    let label: String
-    var identifier: (Option) -> String? = { _ in nil }
-    let text: (Option) -> String
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.socReducedMotion) private var fixtureMotion
-    @Environment(\.socFrozen) private var frozen
-    @FocusState private var focused: Int?
-    @State private var visible = true
-    @State private var lens = KineticLensState()
-    @State private var sizes: [Int: CGSize] = [:]
-
-    private let metrics = DSSegmentedSize.section
-    private var widths: [CGFloat] { options.indices.map { sizes[$0]?.width ?? 0 } }
-    private var selected: Int { options.firstIndex(of: selection) ?? 0 }
-    private var height: CGFloat { sizes[selected]?.height ?? 0 }
-    private var moves: Bool { visible && !reduceMotion && !fixtureMotion && !frozen }
-
-    var body: some View {
-        HStack(spacing: metrics.gap) {
-            ForEach(Array(options.enumerated()), id: \.element) { index, option in
-                Button { select(index) } label: {
-                    Text(text(option)).font(metrics.font)
-                        .foregroundStyle(option == selection ? DS3.ink : DS3.muted)
-                        .lineLimit(1)
-                        .padding(.horizontal, metrics.hPad).padding(.vertical, metrics.vPad)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .focused($focused, equals: index)
-                .accessibilityLabel(text(option))
-                .accessibilityAddTraits(option == selection ? .isSelected : [])
-                .accessibilityIdentifier(identifier(option) ?? "", isEnabled: identifier(option) != nil)
-                .onGeometryChange(for: CGSize.self, of: { $0.size }) { sizes[index] = $0 }
-            }
-        }
-        .background {
-            let rest = KineticLensMotion.restBox(index: selected, widths: widths, gap: metrics.gap, height: height)
-            SocSegmentLens(lens: lens, rest: rest, dragged: box(at: Date()), moves: moves)
-                .accessibilityHidden(true).allowsHitTesting(false)
-        }
-        .padding(3)
-        .background {
-            Capsule(style: .circular).fill(DS3.field)
-                .ds3InsetRims(Capsule(style: .circular), ring: DS3.line, ringWidth: 1)
-        }
-        .gesture(SocSegmentDrag(changed: drag, ended: release, cancelled: cancel))
-        .onKeyPress(keys: [.leftArrow, .rightArrow, .home, .end, .return]) { press in
-            let key: KineticLensMotion.Key
-            switch press.key {
-            case .leftArrow: key = .left
-            case .rightArrow: key = .right
-            case .home: key = .home
-            case .end: key = .end
-            default:
-                guard let focused else { return .ignored }
-                select(focused)
-                return .handled
-            }
-            let index = lens.keyOrigin(focused: focused, selected: selected, enabled: Array(options.indices))
-            if let target = KineticLensMotion.keyTarget(key, committed: index, enabled: Array(options.indices)) {
-                select(target)
-                focused = target
-            }
-            return .handled
-        }
-        .onChange(of: selection) { _, option in
-            guard let index = options.firstIndex(of: option), lens.committed != index else { return }
-            lens.committed = index
-            lens.start = nil
-            lens.dragging = false
-        }
-        .onChange(of: sizes) { lens.start = nil }
-        .onChange(of: moves) { if !moves { lens.start = nil } }
-        .onChange(of: focused) { previous, next in
-            if previous != nil, next == nil { cancel() }
-        }
-        .onScrollVisibilityChange(threshold: 0.001) { onscreen in
-            visible = onscreen
-            if !onscreen { cancel(); lens.start = nil }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in cancel() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in cancel() }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(label)
-    }
-
-    private func box(at time: Date) -> CGRect {
-        lens.box(at: time, selected: selected, widths: widths, gap: metrics.gap, height: height)
-    }
-
-    private func select(_ index: Int) {
-        if NSApp.currentEvent?.type == .leftMouseUp { focused = nil }
-        if lens.dragging { cancel() }
-        if lens.clickTravel(index: index, selected: selected, at: Date(), widths: widths, gap: metrics.gap,
-                            height: height, animates: moves) != nil { selection = options[index] }
-    }
-
-    private func drag(_ dx: CGFloat, _ begins: Bool) {
-        guard visible, begins || lens.dragging else { return }
-        let centers = KineticLensMotion.centres(widths: widths, gap: metrics.gap)
-        guard let first = centers.first, let last = centers.last, last > first else { return }
-        if begins {
-            lens.originFraction = (box(at: Date()).midX - first) / (last - first)
-            lens.committedAtDragStart = lens.committedIndex(selected: selected)
-            lens.start = nil
-            lens.dragging = true
-        }
-        lens.dragFraction = min(1, max(0, lens.originFraction + dx / (last - first)))
-    }
-
-    private func release(_ velocity: CGFloat) {
-        guard lens.dragging else { return }
-        let time = Date()
-        let origin = box(at: time)
-        let centers = KineticLensMotion.centres(widths: widths, gap: metrics.gap)
-        let result = lens.endDrag(box: origin, velocity: moves ? velocity : 0, centres: centers,
-                                  enabled: Array(options.indices), selected: selected, at: time,
-                                  widths: widths, gap: metrics.gap, height: height, animates: moves)
-        lens.pulse = moves
-        if let result { selection = options[result] }
-    }
-
-    private func cancel() {
-        guard lens.dragging else { return }
-        let time = Date()
-        let origin = box(at: time)
-        let result = lens.cancelDrag(selected: selected, optionCount: options.count, gestureActive: true)
-        if result.restore { selection = options[result.target] }
-        if moves {
-            lens.travel(from: origin, toIndex: result.target, pulse: false, at: time,
-                        widths: widths, gap: metrics.gap, height: height)
-        } else {
-            lens.start = nil
-        }
-    }
-}
-
-private struct SocSegmentDrag: NSGestureRecognizerRepresentable {
-    let changed: (CGFloat, Bool) -> Void
-    let ended: (CGFloat) -> Void
-    let cancelled: () -> Void
-
-    func makeNSGestureRecognizer(context: Context) -> Recognizer {
-        let recognizer = Recognizer(target: nil, action: nil)
-        recognizer.delaysPrimaryMouseButtonEvents = true
-        return recognizer
-    }
-
-    func handleNSGestureRecognizerAction(_ recognizer: Recognizer, context: Context) {
-        switch recognizer.state {
-        case .began, .changed: changed(recognizer.dx, recognizer.state == .began)
-        case .ended: ended(recognizer.velocity)
-        case .cancelled: cancelled()
-        default: break
-        }
-    }
-
-    final class Recognizer: NSGestureRecognizer {
-        private var origin = CGPoint.zero
-        private var sample = StorageLensDrag(time: 0)
-        var dx: CGFloat = 0
-        var velocity: CGFloat = 0
-
-        override func mouseDown(with event: NSEvent) {
-            super.mouseDown(with: event)
-            origin = event.locationInWindow
-            sample = StorageLensDrag(time: event.timestamp)
-        }
-
-        override func mouseDragged(with event: NSEvent) {
-            super.mouseDragged(with: event)
-            dx = event.locationInWindow.x - origin.x
-            sample.update(dx: dx, dy: event.locationInWindow.y - origin.y, time: event.timestamp)
-            switch sample.axis {
-            case .pending: break
-            case .vertical: state = .failed
-            case .horizontal: state = state == .possible ? .began : .changed
-            }
-        }
-
-        override func mouseUp(with event: NSEvent) {
-            super.mouseUp(with: event)
-            velocity = sample.release(at: event.timestamp)
-            state = state == .possible ? .failed : .ended
-        }
-
-        override func mouseCancelled(with event: NSEvent) {
-            super.mouseCancelled(with: event)
-            state = state == .possible ? .failed : .cancelled
-        }
-    }
-}
-
-/// The lens paths are prepared when the target changes and played by Core Animation.
-private struct SocSegmentLens: NSViewRepresentable {
-    let lens: KineticLensState
-    let rest: CGRect
-    let dragged: CGRect
-    let moves: Bool
-
-    func makeNSView(context: Context) -> Surface { Surface() }
-    func updateNSView(_ view: Surface, context: Context) { view.apply(self) }
-    static func dismantleNSView(_ view: Surface, coordinator: ()) { view.stop() }
-
-    final class Surface: NSView {
-        override var isFlipped: Bool { true }
-        private let carrier = CALayer()
-        private let shadowGroup = CALayer()
-        private let cutout = CAShapeLayer()
-        private let face = CAShapeLayer()
-        private let highlight = CAShapeLayer()
-        private let shadows = DS3Shadow.lens.layers.map { _ in CALayer() }
-        private let liftShadow = CALayer()
-        private var target = CGRect.zero
-        private var generation: Int?
-        private var lifting = false
-        private var liftDeadline: CFTimeInterval?
-        private var travelling = false
-        private var envelope = CGRect.zero
-
-        override init(frame: NSRect) {
-            super.init(frame: frame)
-            wantsLayer = true
-            layerContentsRedrawPolicy = .never
-            layer?.addSublayer(carrier)
-            carrier.anchorPoint = .zero
-            carrier.addSublayer(shadowGroup)
-            shadowGroup.mask = cutout
-            cutout.fillRule = .evenOdd
-            cutout.fillColor = NSColor.black.cgColor
-            for layer in shadows + [liftShadow] { shadowGroup.addSublayer(layer) }
-            carrier.addSublayer(face)
-            carrier.addSublayer(highlight)
-            face.lineWidth = 0.5
-            highlight.lineWidth = 0.5
-            highlight.lineCap = .round
-            liftShadow.shadowRadius = 12
-            liftShadow.shadowOffset = CGSize(width: 0, height: 10)
-            liftShadow.shadowColor = NSColor.black.cgColor
-            updateColors()
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        override func viewDidChangeEffectiveAppearance() {
-            super.viewDidChangeEffectiveAppearance()
-            updateColors()
-        }
-
-        private func updateColors() {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            face.fillColor = ds3Resolve(DS3.lens, in: effectiveAppearance)
-            face.strokeColor = ds3Resolve(DS3.rimMid, in: effectiveAppearance)
-            highlight.strokeColor = ds3Resolve(DS3.rimHi.opacity(0.55), in: effectiveAppearance)
-            for (layer, style) in zip(shadows, DS3Shadow.lens.layers) {
-                layer.shadowColor = ds3Resolve(style.color, in: effectiveAppearance)
-                layer.shadowOffset = CGSize(width: 0, height: style.y)
-                layer.shadowRadius = style.radius
-                layer.shadowOpacity = 1
-            }
-            CATransaction.commit()
-        }
-
-        func stop() {
-            for layer in shadows + [liftShadow, cutout, carrier, face, highlight] { layer.removeAllAnimations() }
-        }
-
-        func apply(_ input: SocSegmentLens) {
-            let isDragging = input.lens.dragging
-            let lifts = isDragging && input.moves
-            let travel = input.moves && !isDragging && input.lens.start != nil
-            let next = if lifts { KineticLensMotion.liftedBox(input.dragged, compact: false) }
-                else if isDragging { input.dragged }
-                else { input.rest }
-            guard !next.isEmpty else { return }
-            guard next != target || generation != input.lens.generation || lifting != lifts || travelling != travel else { return }
-            let presented = carrier.presentation() ?? carrier
-            let from = CGRect(x: presented.position.x - presented.bounds.width / 2,
-                              y: presented.position.y - presented.bounds.height / 2,
-                              width: presented.bounds.width, height: presented.bounds.height)
-            let now = CACurrentMediaTime()
-            let previousLift = lifting
-            let shadowOpacity = liftShadow.presentation()?.shadowOpacity ?? liftShadow.shadowOpacity
-            let startsTravel = travel && generation != input.lens.generation && !target.isEmpty
-            if lifts && !lifting { liftDeadline = now + 0.40 }
-            let remainingLift = lifts ? max(0, (liftDeadline ?? now) - now) : 0
-            target = next
-            generation = input.lens.generation
-            lifting = lifts
-            travelling = travel
-            if !input.moves { stop() }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            if envelope.width < next.width + 96 || envelope.height < next.height + 96 {
-                let width = max(envelope.width, next.width + 120)
-                let height = max(envelope.height, next.height + 120)
-                envelope = CGRect(x: -width / 2, y: -height / 2, width: width, height: height)
-                for layer in shadows + [shadowGroup, cutout, liftShadow, face, highlight] {
-                    layer.anchorPoint = .zero
-                    layer.bounds = envelope
-                    layer.position = envelope.origin
-                }
-            }
-            if startsTravel {
-                let frames = (0...62).map { frame in
-                    KineticLensMotion.box(from: from, to: next, elapsed: Double(frame) / 100, pulse: input.lens.pulse)
-                }
-                place(frames, duration: KineticLensMotion.travel)
-            } else if remainingLift > 0, !from.isEmpty {
-                let start = CGRect(x: next.midX - from.width / 2, y: next.midY - from.height / 2,
-                                   width: from.width, height: from.height)
-                place([start, next], duration: remainingLift, lift: true)
-            } else {
-                place([next], duration: 0)
-            }
-            liftShadow.shadowOpacity = lifts ? 0.35 : 0
-            CATransaction.commit()
-            if previousLift != lifts && input.moves {
-                let fade = CABasicAnimation(keyPath: "shadowOpacity")
-                fade.fromValue = shadowOpacity
-                fade.toValue = liftShadow.shadowOpacity
-                fade.duration = 0.25
-                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                liftShadow.add(fade, forKey: "lift")
-            }
-        }
-
-        private func place(_ frames: [CGRect], duration: CFTimeInterval, lift: Bool = false) {
-            guard let last = frames.last else { return }
-            let local = frames.map { CGRect(x: -$0.width / 2, y: -$0.height / 2, width: $0.width, height: $0.height) }
-            let paths = local.map { KineticLensMotion.capsulePath(in: $0, inset: 0.25) }
-            let shields = paths.map { path in
-                let shield = CGMutablePath()
-                shield.addRect(envelope)
-                shield.addPath(path)
-                return shield
-            }
-            let highlights = local.map { rect in
-                let path = CGMutablePath()
-                path.move(to: CGPoint(x: rect.minX + rect.height / 2, y: rect.minY + 0.5))
-                path.addLine(to: CGPoint(x: rect.maxX - rect.height / 2, y: rect.minY + 0.5))
-                return path
-            }
-            carrier.bounds = CGRect(origin: .zero, size: last.size)
-            carrier.position = CGPoint(x: last.midX, y: last.midY)
-            face.path = paths.last
-            cutout.path = shields.last
-            highlight.path = highlights.last
-            animate(carrier, key: "bounds", values: frames.map { NSValue(rect: CGRect(origin: .zero, size: $0.size)) },
-                    duration: duration, lift: lift)
-            animate(carrier, key: "position", values: frames.map { NSValue(point: CGPoint(x: $0.midX, y: $0.midY)) },
-                    duration: duration, lift: lift)
-            animate(face, key: "path", values: paths, duration: duration, lift: lift)
-            animate(cutout, key: "path", values: shields, duration: duration, lift: lift)
-            animate(highlight, key: "path", values: highlights, duration: duration, lift: lift)
-            for (layer, style) in zip(shadows, DS3Shadow.lens.layers) {
-                let shapes = local.map { KineticLensMotion.capsulePath(in: $0, inset: style.inset) }
-                layer.shadowPath = shapes.last
-                animate(layer, key: "shadowPath", values: shapes, duration: duration, lift: lift)
-            }
-            liftShadow.shadowPath = paths.last
-            animate(liftShadow, key: "shadowPath", values: paths, duration: duration, lift: lift)
-        }
-
-        private func animate(_ layer: CALayer, key: String, values: [Any], duration: CFTimeInterval, lift: Bool) {
-            guard duration > 0 else {
-                layer.removeAnimation(forKey: key)
-                return
-            }
-            let animation = CAKeyframeAnimation(keyPath: key)
-            animation.values = values
-            animation.duration = duration
-            if lift { animation.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.68, 0.25, 1.2) }
-            layer.add(animation, forKey: key)
-        }
-    }
 }
 
 /// The SoC ranking mounts only the inspected detail. The old Memory card
@@ -430,94 +76,220 @@ struct SocProcessCard: View {
         let direction: CGFloat
     }
 
+    private struct Hover: Equatable {
+        let slot: Int
+        let row: SocRankState.RowID
+        let location: CGPoint
+    }
+
+    private struct InspectionRequest {
+        let row: SocRankState.RowID
+        let id: SocProcessID
+        let generation: UInt64
+    }
+
+    private struct PendingFocus {
+        let target: Focus
+        let origin: Focus?
+        let sortOrigin: Bool
+        let inputLoss: Int?
+    }
+
     let model: AppModel
     var transport: SocActionTransport? = nil
     var interactions: SocPageInteractions? = nil
     var restoration: SocRouteRestoration? = nil
     var seedFixtureInspection = true
+    var router: NavigationRouter? = nil
     var rowFixture: ProcessRowFixture? = nil
     var initialMetric: Metric = .cpu
+    var inputEligible = true
+    var canUseInput: () -> Bool = { true }
     var onConfirmShown: (Bool) -> Void = { _ in }
     var reveal: (SocRankState.RowID) -> Void = { _ in }
+    var revealExpansion: (SocProcessExpansionTarget, CGFloat) -> Void = { _, _ in }
+    var cancelExpansionReveal: () -> Void = {}
+    var onDisclosureFocus: (() -> Void)? = nil
+    var cover: SocProcessCover? = nil
+    var rendersCover: Bool = false
 
     @State private var rank = SocRankState()
     @State private var work: Task<Void, Never>?
     @State private var deferred: Sample?
     @State private var fold = SocFoldState()
     @State private var pendingInspection: SocRankState.Event?
-    @State private var pendingFocus: Focus?
+    @State private var deferredInspection: InspectionRequest?
+    @State private var pendingFocus: PendingFocus?
+    @State private var queuedFocus: PendingFocus?
+    @State private var focusTask: Task<Void, Never>?
     @State private var sampled = false
     @State private var retirement: Retirement?
     @State private var closingSurface: SocRankState.RowID?
+    @State private var hoverAtClose: Hover?
+    @State private var pointerAtClose: CGPoint?
+    @State private var openingFocusOrigin: Focus?
     @State private var sortSerial = 0
     @State private var sortChange: SortChange?
     @State private var outcome: (name: String, value: SocActionOutcome)?
-    @State private var hovering: Int?
+    @State private var hovering: Hover?
     @State private var lastHover: Int?
     @State private var hoverQuiet = true
     @State private var pressed: [Int: SocRankState.RowID] = [:]
-    @State private var panel = SocRankPanel.regular
+    @State private var livePanel: SocRankPanel = .regular
     @State private var initialized = false
     @State private var showingSeedResult = true
+    @State private var seedOutcome: (name: String, value: SocActionOutcome)?
     @State private var requestedReveal: SocRankState.RowID?
+    @State private var expansionRequest: Int?
+    @State private var expansionRouteSerial: Int?
+    @State private var expansionSerial = 0
+    @State private var keyboardExpansion = false
+    @State private var cardViewport: SocProcessViewport?
+    @State private var registerViewport: SocProcessViewport?
     @State private var onscreen = true
+    @State private var sortOnscreen = false
     @FocusState private var focus: Focus?
+    @AccessibilityFocusState private var accessibilityFocus: Focus?
+    @State private var sortFocused = false
     @Environment(\.colorSchemeContrast) private var systemContrast
     @Environment(\.ds3ContrastOverride) private var contrastOverride
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.socEffectiveReduceMotion) private var reduceMotion
     @Environment(\.socReducedMotion) private var fixtureMotion
     @Environment(\.socFrozen) private var frozen
+    @Environment(\.socInScrollViewport) private var scrollViewport
+    @Environment(\.macDisplay) private var macDisplay
     private var contrast: ColorSchemeContrast { contrastOverride ?? systemContrast }
-    private var moves: Bool { onscreen && !reduceMotion && !fixtureMotion && !frozen }
+    private var panel: SocRankPanel { cover?.panel ?? livePanel }
+    private var moves: Bool { inputEligible && onscreen && !reduceMotion && !fixtureMotion && !frozen }
+    private var expansionReady: Int? {
+        guard let request = expansionRequest, inputEligible, onscreen, rank.showsAll,
+              cardViewport?.request == request, registerViewport?.request == request else { return nil }
+        return request
+    }
+    private var sortUsable: Bool { inputEligible && (!scrollViewport || sortOnscreen) && retirement == nil }
     private var sample: Sample {
         Sample(cpu: model.topCPU, memory: model.topMem, count: model.processCount ?? 0, sampled: model.processesSampled)
     }
 
+    static func initialCover(_ model: AppModel) -> SocProcessCover {
+        var rank = SocRankState()
+        _ = rank.reduce(.update(cpu: model.topCPU, memory: model.topMem, sampledCount: model.processCount ?? 0))
+        if model.socInitialMemorySort { _ = rank.reduce(.sort(.mem)) }
+        if model.socInitialAllProcesses { _ = rank.reduce(.more) }
+        return SocProcessCover(rank: rank, sampled: model.processesSampled, panel: .regular,
+                               outcome: nil, showingSeedResult: false, loading: false)
+    }
+
     var body: some View {
-        let observed = onscreen || !initialized || rank.request != nil ? sample : nil
-        let current = initialized ? rank : observed.map(seeded) ?? rank
-        let initialResult = showingSeedResult ? model.socInitialProcessResult.map { (name: $0.0, value: $0.1) } : nil
+        if macDisplay.held {
+            let _ = macDisplay.access?("processes", true)
+            card(cover?.rank ?? SocRankState(), isSampled: cover?.sampled == true,
+                 displayOutcome: cover?.outcome, live: false)
+        } else if rendersCover {
+            let observed = cover == nil ? sample : nil
+            let current = cover?.rank ?? observed.map(seeded) ?? rank
+            let seed = (cover?.showingSeedResult ?? showingSeedResult)
+                ? model.socInitialProcessResult.map { (name: $0.0, value: $0.1) } : nil
+            let result = cover?.outcome ?? seed
+            if macDisplay.values != nil {
+                let _ = recordCover(current, sampled: cover?.sampled ?? observed?.sampled == true,
+                                    panel: cover?.panel ?? .regular, outcome: result, loading: cover?.loading == true)
+            }
+            card(current, isSampled: cover?.sampled ?? observed?.sampled == true, displayOutcome: result, live: false)
+        } else {
+            liveCard
+        }
+    }
+
+    private func card(_ current: SocRankState, isSampled: Bool,
+                      displayOutcome: (name: String, value: SocActionOutcome)?, live: Bool) -> some View {
+        let measuresExpansion = live ? expansionRequest : nil
         return SocCard(title: L.processesTitle, caption: caption(current), spacing: 12, trailing: {
-            SocSegmented(options: [.cpu, .mem], selection: Binding(get: { current.metric }, set: {
-                apply(.sort($0), restoresFocus: NSApp.currentEvent?.type == .keyDown)
-            }),
-                         label: L.socProcessSort, identifier: { $0 == .cpu ? "soc-sort-cpu" : "soc-sort-memory" }) {
-                $0 == .cpu ? L.socCPU : L.processSegMem
+            if live {
+                sortControl(current, live: true)
+                    .onScrollVisibilityChange(threshold: 0.001) { sortOnscreen = $0 }
+            } else {
+                sortControl(current, live: false)
             }
-            .focusable()
-            .focused($focus, equals: .sort)
-            .onKeyPress(keys: [.leftArrow, .rightArrow, .home, .end]) { press in
-                apply(.sort(press.key == .leftArrow || press.key == .home ? .cpu : .mem))
-                return .handled
-            }
-            .frame(minHeight: 34)
         }) {
             if current.rows.isEmpty {
-                if observed?.sampled ?? sampled {
+                if isSampled {
                     Text(L.socProcessEmpty).foregroundStyle(DS3.muted).frame(maxWidth: .infinity, minHeight: 170)
                 } else {
                     SocWait().frame(height: 170)
                 }
+            } else if live {
+                ranks(current)
+                    .onGeometryChange(for: SocProcessViewport?.self) { geometry in
+                        measuresExpansion.flatMap { SocProcessViewport(geometry, request: $0) }
+                    } action: { registerViewport = $0 }
             } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    register(current)
-                    footer(current)
-                }
+                ranks(current)
             }
-            if let outcome = outcome ?? initialResult {
-                Text(result(outcome.name, outcome.value))
+            if let displayOutcome {
+                Text(result(displayOutcome.name, displayOutcome.value))
                     .font(.system(size: 12.5)).foregroundStyle(DS3.inkSoft)
                     .accessibilityIdentifier("soc-process-result")
             }
         }
+    }
+
+    private func sortControl(_ current: SocRankState, live: Bool) -> some View {
+        DSSlidingSegmented(options: [.cpu, .mem], selection: Binding(get: { current.metric }, set: {
+            guard live else { return }
+            apply(.sort($0), restoresFocus: NSApp.currentEvent?.type == .keyDown)
+        }), size: .section, groupLabel: L.socProcessSort,
+                           identifier: { $0 == .cpu ? "soc-sort-cpu" : "soc-sort-memory" },
+                           kinetic: true, socActive: live && sortUsable, socFocus: live ? $sortFocused : nil,
+                           socCanUseInput: live ? { sortUsable && canUseInput() } : nil) {
+            $0 == .cpu ? L.socCPU : L.processSegMem
+        }
+        .frame(minHeight: 34)
+    }
+
+    private func ranks(_ current: SocRankState) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            register(current)
+            footer(current).id(SocProcessExpansionTarget.footer)
+        }
+        .id(SocProcessExpansionTarget.register)
+    }
+
+    private var liveCard: some View {
+        let observed: Sample? = if onscreen || !initialized || rank.request != nil {
+            liveSample
+        } else { nil }
+        let current = initialized ? rank : observed.map(seeded) ?? rank
+        let initialResult = showingSeedResult ? model.socInitialProcessResult.map { (name: $0.0, value: $0.1) } : nil
+        let measuresExpansion = expansionRequest
+        return card(current, isSampled: observed?.sampled ?? sampled,
+                    displayOutcome: outcome ?? initialResult, live: true)
+        .onGeometryChange(for: SocProcessViewport?.self) {
+            let geometry = $0
+            return measuresExpansion.flatMap { SocProcessViewport(geometry, request: $0) }
+        } action: { cardViewport = $0 }
+        .task(id: expansionReady) {
+            guard !Task.isCancelled, let request = expansionReady, request == expansionRequest,
+                  canUseInput(), interactions?.userScrolling != true,
+                  router?.navigationSerial == expansionRouteSerial,
+                  let cardViewport, let registerViewport else { return }
+            let target = SocProcessExpansionTarget.reveal(card: cardViewport.frame, register: registerViewport.frame,
+                                                          viewportHeight: cardViewport.height)
+            expansionRequest = nil
+            if let target {
+                revealExpansion(target, target.scrollDelta(card: cardViewport.frame, register: registerViewport.frame,
+                                                          viewportHeight: cardViewport.height))
+            }
+        }
         .onAppear {
+            seedOutcome = initialResult
             if !initialized {
                 rank = current
                 sampled = observed?.sampled == true
                 initialized = true
                 onConfirmShown(current.confirmsForce)
-                if current.confirmsForce { focus = .cancel }
-                else if seedFixtureInspection, model.socInitialProcessFocus, let first = current.visibleRows.first {
+                if !current.confirmsForce, inputEligible, seedFixtureInspection, model.socInitialProcessFocus,
+                   let first = current.visibleRows.first {
                     focus = .row(0, first.id)
                 }
                 if let restored = restoration?.processResult { outcome = (restored.name, restored.outcome) }
@@ -525,12 +297,14 @@ struct SocProcessCard: View {
                     apply(.restore(instance, held: restoration.processOrder), restoresFocus: false, animates: false)
                 }
             }
-            interactions?.processEscape = {
-                guard rank.inspectedID != nil || (rank.showsAll && rank.hasMore && (focus == .more || focus == .sort))
-                else { return false }
-                apply(.escape)
-                return true
+            macDisplay.values?.processes = heldProcesses()
+            restoration?.processCover = { [rank = $rank, sampled = $sampled, panel = $livePanel, outcome = $outcome,
+                                           seed = $showingSeedResult, seedOutcome = $seedOutcome, work = $work] in
+                SocProcessCover(rank: rank.wrappedValue, sampled: sampled.wrappedValue, panel: panel.wrappedValue,
+                                outcome: outcome.wrappedValue ?? (seed.wrappedValue ? seedOutcome.wrappedValue : nil),
+                                showingSeedResult: false, loading: work.wrappedValue != nil)
             }
+            installInteractions()
         }
         .onChange(of: observed) { _, next in
             guard let next else { return }
@@ -544,6 +318,18 @@ struct SocProcessCard: View {
         .onChange(of: onscreen ? interactions?.scrolling : nil) { _, scrolling in
             if scrolling == true { hoverQuiet = false }
         }
+        .onChange(of: onscreen ? interactions?.userScrolling : nil) { _, scrolling in
+            if scrolling == true { cancelExpansion() }
+        }
+        .onChange(of: inputEligible) { _, active in
+            installInteractions()
+            if active { startInspectionIfEligible() }
+            else { loseInput() }
+        }
+        .onChange(of: interactions?.inputLoss) {
+            loseInput()
+            startInspectionIfEligible()
+        }
         .task(id: onscreen ? interactions?.scrolling : nil) {
             guard onscreen, interactions?.scrolling == false, !hoverQuiet else { return }
             try? await Task.sleep(for: .seconds(0.12))
@@ -556,8 +342,11 @@ struct SocProcessCard: View {
                 lastHover = nil
                 hoverQuiet = true
                 pressed.removeAll()
-                pendingFocus = nil
+                discardFocus()
                 requestedReveal = nil
+                cancelExpansion()
+            } else {
+                startInspectionIfEligible()
             }
         }
         .onChange(of: moves) { _, moving in
@@ -565,17 +354,23 @@ struct SocProcessCard: View {
             if !moving, !fold.isSettled { settle(fold.generation) }
         }
         .onChange(of: focus) { previous, next in
-            if rank.confirmsForce, (previous == .cancel || previous == .finalForce),
-               next != .cancel && next != .finalForce { apply(.blur, restoresFocus: false) }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { event in
-            if let window = event.object as? NSWindow, window.isMainWindow {
-                pressed.removeAll()
-                hovering = nil
-                apply(.blur, restoresFocus: false)
+            if keyboardExpansion, previous == .more, next != .more {
+                if pendingFocus?.target == .more { discardFocus() }
+                cancelExpansion()
             }
+            if let pendingFocus, next != pendingFocus.origin { discardFocus() }
+            if let queuedFocus, next != queuedFocus.origin, next != queuedFocus.target { discardFocus() }
+            confirmationFocusChanged(from: previous, to: next)
+        }
+        .onChange(of: accessibilityFocus) { previous, next in
+            confirmationFocusChanged(from: previous, to: next)
+        }
+        .onChange(of: sortFocused) { previous, next in
+            if previous && !next { discardFocus() }
         }
         .onDisappear {
+            macDisplay.values?.processes = heldProcesses()
+            restoration?.processCover = nil
             if case .verified(let id)? = rank.inspectedID, !rank.confirmsForce, rank.request == nil {
                 restoration?.inspectedProcess = id
                 restoration?.processOrder = rank.frozenIdentities.compactMap {
@@ -594,12 +389,78 @@ struct SocProcessCard: View {
             retirement = nil
             closingSurface = nil
             deferred = nil
-            pendingFocus = nil
+            discardFocus()
             pendingInspection = nil
+            deferredInspection = nil
             requestedReveal = nil
+            cancelExpansion()
             _ = rank.reduce(.hidden)
             interactions?.processEscape = nil
+            interactions?.processDisclosure = nil
+            interactions?.processCancelExpansion = nil
+            interactions?.processDispatch = nil
             onConfirmShown(false)
+        }
+    }
+
+    private var liveSample: Sample {
+        macDisplay.access?("processes", false)
+        return sample
+    }
+
+    private func heldProcesses() -> SocProcessCover {
+        SocProcessCover(rank: rank, sampled: sampled, panel: livePanel,
+                        outcome: outcome ?? (showingSeedResult ? seedOutcome : nil),
+                        showingSeedResult: false, loading: work != nil)
+    }
+
+    private func recordCover(_ rank: SocRankState, sampled: Bool, panel: SocRankPanel,
+                             outcome: (name: String, value: SocActionOutcome)?, loading: Bool) {
+        macDisplay.values?.processes = SocProcessCover(rank: rank, sampled: sampled, panel: panel, outcome: outcome,
+                                                      showingSeedResult: false, loading: loading)
+    }
+
+    private func installInteractions() {
+        interactions?.processCancelExpansion = cancelExpansion
+        guard inputEligible else {
+            interactions?.processEscape = nil
+            interactions?.processDisclosure = nil
+            return
+        }
+        interactions?.processEscape = {
+            guard canUseInput() else { return false }
+            if rank.inspectedID != nil { apply(.escape); return true }
+            guard rank.showsAll, rank.hasMore, focus == .more || sortFocused else { return false }
+            toggleDisclosure(keyboard: true)
+            return true
+        }
+        interactions?.processDisclosure = toggleDisclosure
+    }
+
+    private func loseInput() {
+        rank.request?.dispatch.cancel()
+        if deferredInspection != nil {
+            work?.cancel()
+            work = nil
+        }
+        cancelExpansion()
+        requestedReveal = nil
+        discardFocus()
+        pressed.removeAll()
+        hovering = nil
+        sortFocused = false
+        focus = nil
+        accessibilityFocus = nil
+        apply(.inputLost, restoresFocus: false, animates: false)
+    }
+
+    private func confirmationFocusChanged(from previous: Focus?, to next: Focus?) {
+        guard rank.confirmsForce, next != .cancel, next != .finalForce else { return }
+        if previous == .force, next == openingFocusOrigin, openingFocusOrigin != nil { return }
+        if previous == .cancel || previous == .finalForce
+            || (previous != nil && previous == openingFocusOrigin)
+            || (next != nil && next != .force) {
+            apply(.blur, restoresFocus: false)
         }
     }
 
@@ -627,12 +488,12 @@ struct SocProcessCard: View {
     }
 
     private func register(_ state: SocRankState) -> some View {
-        VStack(spacing: 3) {
+        let register = VStack(spacing: 3) {
             SocRankColumns(panel: panel) {
                 Text(L.socProcessName).padding(.leading, SocRankColumns.identityInset)
                 if !panel.usesStack {
                     Text(panel == .short ? L.socProcessShortMeter : relativeMetric(state.metric))
-                        .help(L.socProcessMeterHelp)
+                        .socHelp(L.socProcessMeterHelp, active: !macDisplay.held)
                 }
                 Text(L.socCPU).frame(maxWidth: .infinity, alignment: .trailing)
                 Text(L.processSegMem).frame(maxWidth: .infinity, alignment: .trailing)
@@ -652,27 +513,48 @@ struct SocProcessCard: View {
         // the inspection shadow (radius 4, offset 2) room inside the clip.
         .geometryGroup()
         .clipped()
-        .backgroundPreferenceValue(SocRankBounds.self) { anchors in
-            if onscreen, let slot = hovering ?? (seedFixtureInspection && model.socInitialProcessHover ? 0 : lastHover),
+        return Group {
+            if macDisplay.held || rendersCover {
+                register.background(DS3.row, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            } else {
+                liveRegister(register, state: state)
+            }
+        }
+    }
+
+    private func liveRegister<Content: View>(_ register: Content, state: SocRankState) -> some View {
+        register.backgroundPreferenceValue(SocRankBounds.self) { anchors in
+            if onscreen, let slot = hovering?.slot ?? (seedFixtureInspection && model.socInitialProcessHover ? 0 : lastHover),
                let anchor = anchors[slot] {
                 GeometryReader { geometry in
-                    let visible = state.inspectedID == nil && fold.isSettled && hoverQuiet
-                        && interactions?.scrolling != true
+                    let pointerHover = hoverQuiet && interactions?.scrolling != true
                         && (hovering != nil || (seedFixtureInspection && model.socInitialProcessHover))
                     let frame = geometry[anchor]
+                    let rowVisible = geometry.bounds(of: .scrollView).map { viewport in
+                        let origin = geometry.frame(in: .scrollView).origin
+                        return viewport.intersects(frame.offsetBy(dx: origin.x, dy: origin.y))
+                    } ?? true
+                    let handoff = closingSurface.map { closing in
+                        guard let hovering, hovering.slot == slot, state.visibleRows.indices.contains(slot),
+                              state.visibleRows[slot].id == hovering.row else { return false }
+                        return hovering.row == closing || (hovering != hoverAtClose && hovering.location != pointerAtClose)
+                    } ?? false
+                    let visible = state.inspectedID == nil && (fold.isSettled || handoff) && pointerHover && rowVisible
                     RoundedRectangle(cornerRadius: 16, style: .continuous).fill(DS3.lens)
                         .shadow(color: .black.opacity(0.067), radius: 2, y: 1)
                         .frame(width: frame.width, height: frame.height)
                         .offset(x: frame.minX, y: frame.minY)
                         .animation(moves ? .timingCurve(0.2, 0.7, 0.2, 1, duration: 0.38) : nil, value: slot)
                         .opacity(visible ? 1 : 0)
-                        .animation(moves ? SocMotion.hover : nil, value: visible)
+                        .animation(moves ? SocMotion.hover : nil, value: pointerHover)
                 }
                 .accessibilityHidden(true).allowsHitTesting(false)
             }
         }
         .background(DS3.row, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .onGeometryChange(for: SocRankPanel.self) { SocRankPanel(width: $0.size.width) } action: { panel = $0 }
+        .onGeometryChange(for: SocRankPanel.self) { SocRankPanel(width: $0.size.width) } action: {
+            if !rendersCover { livePanel = $0 }
+        }
     }
 
     private func rankSlot(_ slot: Int, row: SocRankState.Row, state: SocRankState) -> some View {
@@ -686,9 +568,34 @@ struct SocProcessCard: View {
                             color: contrast == .increased ? SocPalette.rankingContrast : SocPalette.ranking,
                             height: panel.usesStack ? 5 : 9)
         let contour = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let label =
+        VStack(spacing: 3) {
+            SocRankColumns(panel: panel) {
+                HStack(spacing: SocRankColumns.identityGap) {
+                    SocRankChevron(open: open, moves: moves)
+                    Text(String(format: "%02d", slot + 1)).font(.system(size: 12, weight: .medium))
+                        .monospacedDigit().frame(width: SocRankColumns.rankWidth)
+                    Text(row.entry.name).font(.system(size: 14, weight: .semibold)).tracking(-0.08)
+                        .lineLimit(1).truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .modifier(rankSwap(slot, row))
+                if !panel.usesStack { meter }
+                metric(cpu, selected: state.metric == .cpu).modifier(rankSwap(slot, row))
+                metric(memory, selected: state.metric == .mem).modifier(rankSwap(slot, row))
+            }
+            if panel.usesStack { meter }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .frame(minHeight: 38)
+        .contentShape(Rectangle())
         return VStack(alignment: .leading, spacing: 0) {
-            Button {
-                guard retirement == nil else { return }
+            if macDisplay.held {
+                label
+            } else {
+                Button {
+                guard inputEligible, canUseInput(), retirement == nil else { return }
+                cancelExpansion()
                 if NSApp.currentEvent?.type == .leftMouseUp {
                     guard rank.visibleRows.indices.contains(slot), pressed[slot] == row.id,
                           rank.visibleRows[slot].id == row.id else { return }
@@ -698,29 +605,11 @@ struct SocProcessCard: View {
                 requestedReveal = open ? nil : row.id
                 apply(.open(row.id), restoresFocus: keyboard)
             } label: {
-                VStack(spacing: 3) {
-                    SocRankColumns(panel: panel) {
-                        HStack(spacing: SocRankColumns.identityGap) {
-                            SocRankChevron(open: open, moves: moves)
-                            Text(String(format: "%02d", slot + 1)).font(.system(size: 12, weight: .medium))
-                                .monospacedDigit().frame(width: SocRankColumns.rankWidth)
-                            Text(row.entry.name).font(.system(size: 14, weight: .semibold)).tracking(-0.08)
-                                .lineLimit(1).truncationMode(.tail)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .modifier(rankSwap(slot, row))
-                        if !panel.usesStack { meter }
-                        metric(cpu, selected: state.metric == .cpu).modifier(rankSwap(slot, row))
-                        metric(memory, selected: state.metric == .mem).modifier(rankSwap(slot, row))
-                    }
-                    if panel.usesStack { meter }
-                }
-                .padding(.horizontal, 8).padding(.vertical, 6)
-                .frame(minHeight: 38)
-                .contentShape(Rectangle())
+                label
             }
             .buttonStyle(SocRankDisclosureStyle())
             .focused($focus, equals: .row(slot, row.id))
+            .accessibilityFocused($accessibilityFocus, equals: .row(slot, row.id))
             .anchorPreference(key: SocRankBounds.self, value: .bounds) { onscreen ? [slot: $0] : [:] }
             .accessibilityLabel(L.socProcessRow(slot + 1, row.entry.name, cpu, memory))
             .accessibilityValue(open ? L.socCollapse : "")
@@ -728,9 +617,11 @@ struct SocProcessCard: View {
             .accessibilityIdentifier("soc-process-rank-\(slot + 1)")
             .help(row.entry.name)
             .onHover { entered in
-                guard onscreen else { return }
-                if entered { hovering = slot; lastHover = slot }
-                else if hovering == slot { hovering = nil }
+                guard inputEligible, onscreen else { return }
+                if entered {
+                    hovering = Hover(slot: slot, row: row.id, location: NSEvent.mouseLocation)
+                    lastHover = slot
+                } else if hovering?.slot == slot, hovering?.row == row.id { hovering = nil }
             }
             .simultaneousGesture(DragGesture(minimumDistance: 0)
                 .onChanged { _ in if pressed[slot] == nil { pressed[slot] = row.id } }
@@ -743,11 +634,15 @@ struct SocProcessCard: View {
                     }
                 })
 
-            if open {
+            }
+            if open && macDisplay.held {
+                details(row, state: state)
+            } else if open {
                 details(row, state: state)
                     .opacity(departing ? 0 : 1)
                     .transition(moves ? .socFold(entrance: 0.17, delay: 0.038, exit: 0.12, lift: -5) : .identity)
-                    .disabled(departing || !fold.isSettled)
+                    .disabled(departing)
+                    .allowsHitTesting(fold.isSettled)
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { _ in
                         if !moves { revealIfReady() }
                     }
@@ -760,24 +655,36 @@ struct SocProcessCard: View {
         .opacity(departing ? 0 : 1)
         .allowsHitTesting(!departing)
         .accessibilityHidden(departing)
-        .transition(moves && slot >= 4 ? .socFold(entrance: 0.17, delay: 0, exit: 0.12) : .identity)
+        // Lay out the expanded rows at their intrinsic height immediately so the reveal
+        // can use the final card bounds while the rows enter. Keep the clipped removal.
+        .transition(moves && slot >= 4 ? .asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.17)),
+                     removal: .socFold(entrance: 0.17, delay: 0, exit: 0.12)) : .identity)
         .background(alignment: .bottom) { Color.clear.frame(height: 1).id(row.id) }
         .background {
             if open || closingSurface == row.id {
-                SocInspectionSurface()
-                    .allowsHitTesting(false).accessibilityHidden(true)
-            } else if pressed[slot] == row.id || (seedFixtureInspection && slot == 0 && model.socInitialProcessPress) {
+                if rendersCover {
+                    contour.fill(DS3.row)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                } else {
+                    SocInspectionSurface()
+                        .opacity(open ? 1 : 0)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            } else if !macDisplay.held && (pressed[slot] == row.id
+                                           || (seedFixtureInspection && slot == 0 && model.socInitialProcessPress)) {
                 contour.fill(DS3.accent.opacity(0.14))
             }
         }
         .overlay {
-            if focus == .row(slot, row.id) || (seedFixtureInspection && !initialized && slot == 0 && model.socInitialProcessFocus) {
+            if !macDisplay.held && (focus == .row(slot, row.id)
+                                    || (seedFixtureInspection && !initialized && slot == 0 && model.socInitialProcessFocus)) {
                 contour.strokeBorder(DS3.accentInk, lineWidth: 2).allowsHitTesting(false)
             }
         }
     }
 
     private func rankSwap(_ slot: Int, _ row: SocRankState.Row) -> SocRankSwap {
+        guard !macDisplay.held else { return SocRankSwap(trigger: 0, delay: 0, offset: 0, moves: false) }
         let previous = sortChange.flatMap { $0.previous.indices.contains(slot) ? $0.previous[slot] : nil }
         return SocRankSwap(trigger: sortSerial, delay: min(0.056, 0.014 * Double(slot)),
                            offset: previous == row.id ? 0 : 7 * (sortChange?.direction ?? 0), moves: moves)
@@ -803,7 +710,7 @@ struct SocProcessCard: View {
             if panel.usesStack { Text(L.socProcessMeterHelp) }
         }
         .font(.system(size: 12.5)).foregroundStyle(DS3.muted)
-        .help(L.socProcessFoot)
+        .socHelp(L.socProcessFoot, active: !macDisplay.held)
     }
 
     private func relativeMetric(_ metric: Metric) -> String {
@@ -813,35 +720,58 @@ struct SocProcessCard: View {
     @ViewBuilder private func disclosure(_ state: SocRankState) -> some View {
         if state.hasMore {
             let name = state.showsAll ? L.socCollapse : L.socProcessMore(state.rows.count - 4)
-            Button { apply(.more, restoresFocus: NSApp.currentEvent?.type == .keyDown) } label: {
-                HStack(spacing: 6) {
-                    Text(name).offset(y: -1.25)
+            let label = HStack(spacing: 6) {
+                    Text(name)
                     Image(systemName: "chevron.down").font(.system(size: 12))
                         .rotationEffect(.degrees(state.showsAll ? 180 : 0))
                         .animation(moves ? .timingCurve(0.25, 1.15, 0.4, 1, duration: 0.40) : nil, value: state.showsAll)
                 }
+            if macDisplay.held {
+                label.font(.system(size: 12.5, weight: .semibold))
+                    .padding(.horizontal, 12).frame(height: 29)
+                    .overlay { Capsule().strokeBorder(DS3.lineStrong, lineWidth: 1) }
+            } else {
+                Button { toggleDisclosure(keyboard: NSApp.currentEvent?.type == .keyDown) } label: { label }
+                    .buttonStyle(DS3ButtonStyle(kind: .outline, height: 29, hPad: 12, fontSize: 12.5))
+                    .focused($focus, equals: .more)
+                    .accessibilityFocused($accessibilityFocus, equals: .more)
+                    .accessibilityLabel(name)
+                    .accessibilityIdentifier("soc-process-more")
             }
-            .buttonStyle(DS3ButtonStyle(kind: .outline, height: 29, hPad: 12, fontSize: 12.5))
-            .focused($focus, equals: .more)
-            .accessibilityLabel(name)
-            .accessibilityIdentifier("soc-process-more")
         }
+    }
+
+    private func toggleDisclosure(keyboard: Bool) {
+        guard inputEligible, canUseInput(), rank.hasMore, retirement == nil else { return }
+        cancelExpansion()
+        keyboardExpansion = keyboard
+        if !rank.showsAll, onscreen, interactions?.userScrolling != true {
+            expansionSerial &+= 1
+            expansionRouteSerial = router?.navigationSerial
+            expansionRequest = expansionSerial
+        }
+        apply(.more, restoresFocus: keyboard)
+    }
+
+    private func cancelExpansion() {
+        expansionRequest = nil
+        cancelExpansionReveal()
     }
 
     @ViewBuilder private func details(_ row: SocRankState.Row, state: SocRankState) -> some View {
         let inspection = state.inspection
         let fixture = rowFixture?.pid == row.entry.pid ? rowFixture : nil
-        let detail = inspection?.detail ?? fixture?.detail
+        let coverDetail = row.id == state.inspectedID ? cover?.detail : nil
+        let detail = rendersCover ? coverDetail : (inspection?.detail ?? fixture?.detail)
         let path = detail?.path ?? "—"
-        let showsConfirmation = state.confirmsForce || fixture?.phase == .confirm
+        let showsConfirmation = !rendersCover && (state.confirmsForce || fixture?.phase == .confirm)
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 9) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(L.processDetailPath).font(.system(size: 12.5)).foregroundStyle(DS3.muted)
-                    Text(pathLabel(path)).font(.system(size: 13))
-                        .lineSpacing(3)
-                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                        .accessibilityLabel(path)
+                    let value = Text(pathLabel(path)).font(.system(size: 13))
+                        .lineSpacing(3).fixedSize(horizontal: false, vertical: true).accessibilityLabel(path)
+                    if macDisplay.held { value } else { value.textSelection(.enabled) }
                 }
                 .frame(minHeight: 19, alignment: .leading)
                 ViewThatFits(in: .horizontal) {
@@ -890,7 +820,29 @@ struct SocProcessCard: View {
     }
 
     @ViewBuilder private func actions(_ row: SocRankState.Row, state: SocRankState) -> some View {
-        if state.request != nil || (rowFixture?.pid == row.entry.pid && rowFixture?.phase == .quitting) {
+        if rendersCover {
+            if cover?.quitting == true {
+                Text(L.processQuitting).font(.system(size: 12.5)).foregroundStyle(DS3.muted)
+            } else if let cover, cover.canQuit || cover.canForce {
+                HStack(spacing: 7) {
+                    if cover.canQuit {
+                        if macDisplay.held { actionLabel(L.processQuit) }
+                        else { action(L.processQuit, label: L.socProcessQuitLabel(row.entry.name), target: .quit) {} }
+                    }
+                    if cover.canForce {
+                        if macDisplay.held { actionLabel(L.socProcessForce, forceRequest: true) }
+                        else {
+                            action(L.socProcessForce, label: L.socProcessForceLabel(row.entry.name), target: .force,
+                                   forceRequest: true) {}
+                        }
+                    }
+                }
+                .allowsHitTesting(false)
+            } else {
+                Text(cover?.loading == true ? L.processLoadingDetails : L.socProcessReadOnly)
+                    .font(.system(size: 12.5)).foregroundStyle(DS3.muted)
+            }
+        } else if state.request != nil || (rowFixture?.pid == row.entry.pid && rowFixture?.phase == .quitting) {
             Text(L.processQuitting).font(.system(size: 12.5)).foregroundStyle(DS3.muted)
         } else if let inspection = state.inspection, inspection.canQuit || inspection.canForce {
             HStack(spacing: 7) {
@@ -931,22 +883,34 @@ struct SocProcessCard: View {
                     in: RoundedRectangle(cornerRadius: 17, style: .continuous))
         .overlay { RoundedRectangle(cornerRadius: 17, style: .continuous).strokeBorder(DS3.lineStrong, lineWidth: 1) }
         .accessibilityIdentifier("soc-process-confirm")
+        .onAppear {
+            guard inputEligible, canUseInput(), rank.confirmsForce || model.socInitialConfirmation else { return }
+            focus = .cancel
+            accessibilityFocus = .cancel
+        }
     }
 
     private func action(_ title: String, label: String, target: Focus, question: String? = nil,
                         forceRequest: Bool = false, final: Bool = false, perform: @escaping () -> Void) -> some View {
-        Button(action: perform) {
-            Text(title).font(.system(size: 12.5, weight: .semibold)).offset(y: -1)
-                .foregroundStyle(final ? .white : forceRequest ? DS3.hotInk : DS3.ink)
-                .padding(.horizontal, 13).frame(minHeight: 30)
-                .background(final ? SocPalette.danger : forceRequest ? DS3.hot.opacity(0.14) : DS3.chip, in: Capsule())
-                .overlay { Capsule().strokeBorder(forceRequest ? DS3.hot.opacity(0.25) : DS3.lineStrong, lineWidth: 1) }
-                .contentShape(Rectangle())
+        Button {
+            if inputEligible && canUseInput() && fold.isSettled { perform() }
+        } label: {
+            actionLabel(title, forceRequest: forceRequest, final: final)
         }
         .buttonStyle(SocPressStyle())
         .focused($focus, equals: target)
+        .accessibilityFocused($accessibilityFocus, equals: target)
         .accessibilityLabel(label)
         .accessibilityHint(question ?? "")
+    }
+
+    private func actionLabel(_ title: String, forceRequest: Bool = false, final: Bool = false) -> some View {
+        Text(title).font(.system(size: 12.5, weight: .semibold)).offset(y: -1)
+            .foregroundStyle(final ? .white : forceRequest ? DS3.hotInk : DS3.ink)
+            .padding(.horizontal, 13).frame(minHeight: 30)
+            .background(final ? SocPalette.danger : forceRequest ? DS3.hot.opacity(0.14) : DS3.chip, in: Capsule())
+            .overlay { Capsule().strokeBorder(forceRequest ? DS3.hot.opacity(0.25) : DS3.lineStrong, lineWidth: 1) }
+            .contentShape(Rectangle())
     }
 
     private func apply(_ event: SocRankState.Event, restoresFocus: Bool = true, animates: Bool = true) {
@@ -954,9 +918,14 @@ struct SocProcessCard: View {
         if case .sort(let metric) = event, metric == rank.metric { return }
         switch event {
         case .open, .sort, .action, .confirm:
+            guard inputEligible, canUseInput() else { return }
+            discardFocus()
+            cancelExpansion()
             outcome = nil
             restoration?.processResult = nil
             showingSeedResult = false
+        case .close, .more, .escape, .cancel, .blur, .inputLost:
+            discardFocus()
         default: break
         }
         var next = rank
@@ -965,6 +934,8 @@ struct SocProcessCard: View {
             work?.cancel()
             work = nil
             pendingInspection = nil
+            deferredInspection = nil
+            interactions?.processDispatch = nil
         }
         if next.metric != rank.metric {
             sortChange = SortChange(previous: rank.visibleRows.map(\.id), direction: next.metric == .mem ? 1 : -1)
@@ -974,18 +945,32 @@ struct SocProcessCard: View {
         for effect in effects {
             switch effect {
             case let .inspect(row, id, generation):
-                guard let transport else { continue }
-                work = Task { @MainActor in
-                    let detail = await model.inspectSocProcess(id, transport: transport)
-                    guard !Task.isCancelled, rank.inspectedID == row, rank.requestGeneration == generation else { return }
-                    let reply = SocRankState.Event.inspected(row, generation, detail)
-                    if fold.isSettled { showInspection(reply) }
-                    else { pendingInspection = reply }
-                }
+                deferredInspection = InspectionRequest(row: row, id: id, generation: generation)
+                startInspectionIfEligible()
             case let .request(request, inspection, confirmed):
                 guard let transport,
                       let name = rank.rows.first(where: { $0.id == request.row })?.entry.name else { continue }
+                interactions?.processDispatch = request.dispatch
+                if let router {
+                    // Navigation revokes a pending send at the router write,
+                    // before a deferred SwiftUI update can unmount this card.
+                    withObservationTracking {
+                        _ = router.isReportShown
+                        _ = router.mode
+                        _ = router.destination
+                    } onChange: { [weak dispatch = request.dispatch] in
+                        dispatch?.cancel()
+                    }
+                }
                 work = Task { @MainActor in
+                    guard !Task.isCancelled, canUseInput() else {
+                        if rank.request == request {
+                            work = nil
+                            interactions?.processDispatch = nil
+                            apply(.completion(request, .cancelled), restoresFocus: false, animates: false)
+                        }
+                        return
+                    }
                     let value = await model.requestSocProcess(request.action, inspection: inspection,
                                                               confirmed: confirmed, transport: transport,
                                                               dispatch: request.dispatch) {
@@ -995,6 +980,7 @@ struct SocProcessCard: View {
                     }
                     guard !Task.isCancelled, rank.request == request else { return }
                     work = nil
+                    interactions?.processDispatch = nil
                     guard retirement?.request != request else { return }
                     apply(.completion(request, value))
                     guard rank.result == value else { return }
@@ -1006,24 +992,69 @@ struct SocProcessCard: View {
         }
     }
 
+    private func startInspectionIfEligible() {
+        guard inputEligible, onscreen, canUseInput(), work == nil, let request = deferredInspection, let transport else { return }
+        work = Task { @MainActor in
+            guard !Task.isCancelled, canUseInput(), rank.inspectedID == request.row,
+                  rank.requestGeneration == request.generation else { return }
+            let detail = await model.inspectSocProcess(request.id, transport: transport)
+            guard !Task.isCancelled, rank.inspectedID == request.row, rank.requestGeneration == request.generation else { return }
+            deferredInspection = nil
+            let reply = SocRankState.Event.inspected(request.row, request.generation, detail)
+            if fold.isSettled { showInspection(reply) }
+            else { pendingInspection = reply }
+        }
+    }
+
     private func commit(_ next: SocRankState, effects: [SocRankState.Effect], restoresFocus: Bool, animates: Bool = true) {
         let detailChanged = rank.inspectedID != next.inspectedID
         let moreChanged = rank.showsAll != next.showsAll
+        if moreChanged && !next.showsAll { cancelExpansion() }
         let confirmationChanged = rank.confirmsForce != next.confirmsForce
         let duration: Double? = if moreChanged { next.showsAll ? 0.45 : 0.26 }
             else if confirmationChanged { next.confirmsForce ? 0.35 : 0.26 }
             else if detailChanged { next.inspectedID == nil ? 0.26 : 0.35 }
             else { nil }
 
-        if duration != nil { pendingFocus = nil }
-        if detailChanged { closingSurface = next.inspectedID == nil && moves && animates ? rank.inspectedID : nil }
-        if restoresFocus && onscreen {
-            for effect in effects {
-                if case .focus(let target) = effect { pendingFocus = viewFocus(target, in: next) }
+        if duration != nil { discardFocus() }
+        if detailChanged {
+            closingSurface = next.inspectedID == nil && moves && animates ? rank.inspectedID : nil
+            hoverAtClose = hovering
+            pointerAtClose = closingSurface == nil ? nil : NSEvent.mouseLocation
+        }
+        if confirmationChanged {
+            openingFocusOrigin = nil
+            if next.confirmsForce, let row = next.inspectedID, let slot = next.visibleRows.firstIndex(where: { $0.id == row }) {
+                // The row stays mounted when the Force button is replaced.
+                // It gives both focus systems an observable departure before
+                // the incoming Cancel button takes focus.
+                let origin = Focus.row(slot, row)
+                openingFocusOrigin = origin
+                if focus == .force { focus = origin }
+                if accessibilityFocus == .force { accessibilityFocus = origin }
             }
-            if pendingFocus == nil, case let .row(slot, id)? = focus,
+        }
+        if restoresFocus && onscreen {
+            var target: Focus?
+            for effect in effects {
+                if case .focus(let intent) = effect { target = viewFocus(intent, in: next) }
+            }
+            if target == nil, case let .row(slot, id)? = focus,
                !next.visibleRows.indices.contains(slot) || next.visibleRows[slot].id != id {
-                pendingFocus = viewFocus(next.focusAfterUpdate(for: id), in: next)
+                target = viewFocus(next.focusAfterUpdate(for: id), in: next)
+            }
+            if let target, target != .cancel, (confirmationChanged || detailChanged),
+               let id = rank.inspectedID, let slot = next.visibleRows.firstIndex(where: { $0.id == id }),
+               let focus, [.quit, .force, .cancel, .finalForce].contains(focus) {
+                // Keep focus on a mounted control while the old action row
+                // leaves. A later Tab away from this row cancels the transfer.
+                self.focus = .row(slot, id)
+            }
+            // Cancel is focused when the confirmation mounts. The shared sort
+            // selector already moved focus for its own keyboard interaction.
+            if let target, target != .cancel, target != .sort || !sortFocused {
+                pendingFocus = PendingFocus(target: target, origin: focus, sortOrigin: sortFocused,
+                                            inputLoss: interactions?.inputLoss)
             }
         }
         if detailChanged, requestedReveal != next.inspectedID { requestedReveal = nil }
@@ -1047,6 +1078,8 @@ struct SocProcessCard: View {
     private func settle(_ token: Int) {
         guard fold.settle(token) else { return }
         closingSurface = nil
+        hoverAtClose = nil
+        pointerAtClose = nil
         settleContent(afterLayout: moves)
     }
 
@@ -1056,24 +1089,45 @@ struct SocProcessCard: View {
             if case let .inspected(row, generation, _) = reply,
                rank.inspectedID == row, rank.requestGeneration == generation { showInspection(reply) }
         }
-        if let target = pendingFocus {
+        if let pending = pendingFocus {
             pendingFocus = nil
-            if case let .row(slot, id) = target {
-                let previous = focus
-                Task { @MainActor in
-                    guard onscreen, rank.visibleRows.indices.contains(slot), rank.visibleRows[slot].id == id,
-                          focus == nil || focus == previous else { return }
-                    focus = target
+            focusTask?.cancel()
+            queuedFocus = pending
+            focusTask = Task { @MainActor in
+                guard !Task.isCancelled else { return }
+                defer { queuedFocus = nil; focusTask = nil }
+                guard inputEligible, onscreen, canUseInput(), pending.inputLoss == interactions?.inputLoss,
+                      focus == pending.origin, sortFocused == pending.sortOrigin else { return }
+                switch pending.target {
+                case .row(let slot, let id):
+                    guard rank.visibleRows.indices.contains(slot), rank.visibleRows[slot].id == id else { return }
+                case .more:
+                    guard rank.hasMore else { return }
+                case .sort:
+                    guard sortUsable else { return }
+                default: break
                 }
-            } else {
-                focus = target
+                if pending.target == .sort {
+                    focus = nil
+                    sortFocused = true
+                } else {
+                    focus = pending.target
+                    if pending.target == .more { onDisclosureFocus?() }
+                }
             }
         }
         if afterLayout { revealIfReady() }
     }
 
+    private func discardFocus() {
+        pendingFocus = nil
+        queuedFocus = nil
+        focusTask?.cancel()
+        focusTask = nil
+    }
+
     private func revealIfReady() {
-        if fold.isSettled, let row = requestedReveal, rank.inspectedID == row {
+        if inputEligible, fold.isSettled, let row = requestedReveal, rank.inspectedID == row {
             requestedReveal = nil
             reveal(row)
         }
@@ -1140,7 +1194,7 @@ struct SocProcessCard: View {
 }
 
 /// Cached paint with fixed corners and shadow extents while the row height changes.
-private struct SocInspectionSurface: NSViewRepresentable {
+struct SocInspectionSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> Surface { Surface() }
     func updateNSView(_ view: Surface, context: Context) {}
 
@@ -1268,27 +1322,6 @@ private struct SocRankSwap: ViewModifier {
             }
         } else {
             content
-        }
-    }
-}
-
-private enum SocRankPanel: Equatable {
-    case regular, compact, short, stacked, narrow, micro
-
-    init(width: CGFloat) {
-        self = width < 380 ? .micro : width < 460 ? .narrow : width < 590 ? .stacked
-            : width < 610 ? .short : width < 755 ? .compact : .regular
-    }
-
-    var usesStack: Bool { self == .stacked || self == .narrow || self == .micro }
-    var detailSidePadding: CGFloat { self == .regular ? 12 : self == .narrow || self == .micro ? 9 : 10 }
-
-    var detailIndent: CGFloat {
-        switch self {
-        case .regular, .compact: return 42
-        case .short: return 39
-        case .stacked: return 15
-        case .narrow, .micro: return 0
         }
     }
 }

@@ -109,94 +109,180 @@ struct HomeView: View {
     var returnDuration: Double? = nil
     var resumesHome = false
     var socEntriesActive = true
+    var socReadingsVisible = true
+    var layoutEligible = true
+    var canFocus = true
+    var batteryEligible = true
+    var canReadBattery: () -> Bool = { true }
+    var onLayoutReady: () -> Void = {}
+    var placementGeneration = 0
+    var canPlace: @MainActor () -> Bool = { true }
+    var coverOffset: CGFloat? = nil
+    var coverShowAll: Bool? = nil
     @State private var position = ScrollPosition(edge: .top)
     @State private var pendingFocus: PendingFocus?
     @State private var returnRevealed = false
     @State private var initialReturn: Double?
     @State private var initialLayout = true
+    @State private var placedGeneration: Int?
+    @Environment(\.macDisplay) private var macDisplay
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.socFrozen) private var frozen
     @FocusState private var focus: SocHomeReturn.Origin?
     @AccessibilityFocusState private var accessibilityFocus: SocHomeReturn.Origin?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                HomeScanBannerSlot(model: model)
-                HomeAttentionSlot(model: model, router: router, width: width, animatesEntrance: animatesEntrance)
-                nowSlot
-                HomeSectionsHeader(model: model)
-                HomeSectionsGrid(model: model, router: router, tier: tier, animatesEntrance: animatesEntrance,
-                                 socFocus: $focus, socAccessibilityFocus: $accessibilityFocus, socActive: socEntriesActive)
-                    .id(SocHomeReturn.Origin.sections)
+        Group {
+            if let coverOffset {
+                pageStack
+                    .fixedSize(horizontal: false, vertical: true)
+                    .offset(y: -coverOffset)
+                    .environment(\.socInScrollViewport, false)
+            } else {
+                livePage
             }
-            .scrollTargetLayout()
-            .padding(.top, 26)
-            .padding(.horizontal, 28)
-            .padding(.bottom, 36)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .environment(\.socInScrollViewport, true)
+        }
+        .environment(\.socReducedMotion, fixtureReducedMotion)
+    }
+
+    private var fixtureReducedMotion: Bool {
+        macDisplay.held ? macDisplay.values?.reduced == true : model.socFixtureReducedMotion
+    }
+
+    private var fixtureSections: Bool {
+        macDisplay.held ? macDisplay.values?.sections == true : model.socFixtureRevealSections
+    }
+
+    private var needsInitialPlacement: Bool {
+        initialLayout || placedGeneration != placementGeneration
+    }
+
+    private var targetsSections: Bool {
+        needsInitialPlacement && layoutEligible && router.socHomeReturn == nil && !resumesHome && fixtureSections
+    }
+
+    private var pageStack: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HomeScanBannerSlot(model: model)
+            HomeAttentionSlot(model: model, router: router, width: width, animatesEntrance: animatesEntrance,
+                              coverShowAll: coverOffset == nil ? nil : (coverShowAll ?? false))
+            nowSlot
+            HomeSectionsHeader(model: model)
+            HomeSectionsGrid(model: model, router: router, tier: tier, animatesEntrance: animatesEntrance,
+                             socFocus: $focus, socAccessibilityFocus: $accessibilityFocus, socActive: socEntriesActive,
+                             socReadingsVisible: socReadingsVisible)
+                .id(SocHomeReturn.Origin.sections)
+                .anchorPreference(key: MacTargetBounds.self, value: .bounds) { targetsSections ? $0 : nil }
+        }
+        .scrollTargetLayout()
+        .padding(.top, 26)
+        .padding(.horizontal, 28)
+        .padding(.bottom, 36)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var livePage: some View {
+        let serial = router.navigationSerial
+        let generation = placementGeneration
+        let held = macDisplay.held
+        let returning = router.socHomeReturn
+        let duration = initialReturn ?? returnDuration
+        let seedSections = targetsSections
+        return ScrollView {
+            pageStack
+                .macLanding(enabled: layoutEligible && (needsInitialPlacement || returning != nil),
+                            generation: generation, serial: serial, needsTarget: seedSections) { landing in
+                    guard canPlace(), serial == router.navigationSerial, router.mode == .mac,
+                          router.destination.page == .home, router.socHomeReturn == returning,
+                          needsInitialPlacement || returning != nil else { return }
+                    let desired = returning?.scrollY ?? (resumesHome ? router.homeScrollY : landing.top ?? 0)
+                    let target = min(max(0, desired), landing.limit)
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = held
+                    withTransaction(transaction) {
+                        if abs(landing.y - target) >= 1 {
+                            position.scrollTo(y: target)
+                            return
+                        }
+                        let entry = router.consumeSocHomeReturn(serial: serial)
+                        router.homeScrollY = max(0, landing.y)
+                        initialLayout = false
+                        placedGeneration = generation
+                        if let entry {
+                            if held {
+                                pendingFocus = PendingFocus(entry: entry, serial: serial, generation: generation)
+                            } else if canFocus {
+                                accessibilityFocus = entry.origin
+                                if entry.keyboard { focus = entry.origin }
+                            }
+                        }
+                        onLayoutReady()
+                        if held || duration == nil || reduceMotion || fixtureReducedMotion || frozen {
+                            returnRevealed = true
+                        }
+                    }
+                    if !returnRevealed, let duration, duration > 0 {
+                        withAnimation(.easeOut(duration: duration)) { returnRevealed = true }
+                    }
+                }
+                .background {
+                    if !held && layoutEligible {
+                        Color.clear.onGeometryChange(for: CGFloat?.self) { geometry in
+                            let content = geometry.frame(in: .scrollView)
+                            guard let viewport = geometry.bounds(of: .scrollView),
+                                  content.height.isFinite, content.minY.isFinite, viewport.height.isFinite,
+                                  content.height > 0, viewport.height > 0 else { return nil }
+                            return -content.minY
+                        } action: { y in
+                            guard let y, !held, !needsInitialPlacement, canPlace(), serial == router.navigationSerial,
+                                  router.socHomeReturn == nil else { return }
+                            router.homeScrollY = max(0, y)
+                        }
+                        .id([generation, serial])
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
+                }
+                .environment(\.socInScrollViewport, true)
         }
         .scrollPosition($position)
-        .opacity((initialReturn ?? returnDuration ?? 0) > 0 && !reduceMotion && !model.socFixtureReducedMotion
+        .scrollDisabled(!canFocus)
+        .opacity(!held && (duration ?? 0) > 0 && !reduceMotion && !fixtureReducedMotion
                  && !frozen && !returnRevealed ? 0.5 : 1)
-        .onAppear { initialReturn = returnDuration }
-        .onScrollGeometryChange(for: HomeScrollGeometry?.self) { geometry in
-            guard socEntriesActive, geometry.containerSize.height > 0, geometry.contentSize.height > 0 else { return nil }
-            return HomeScrollGeometry(y: geometry.contentOffset.y + geometry.contentInsets.top,
-                                      limit: max(0, geometry.contentSize.height + geometry.contentInsets.top
-                                                 + geometry.contentInsets.bottom - geometry.containerSize.height))
-        } action: { _, geometry in
-            guard let geometry, socEntriesActive else { return }
-            let previousY = router.homeScrollY
-            router.homeScrollY = max(0, geometry.y)
-            if let returning = router.consumeSocHomeReturn(serial: router.navigationSerial) {
-                let target = min(max(0, returning.scrollY), geometry.limit)
-                pendingFocus = PendingFocus(entry: returning, y: target)
-                if abs(geometry.y - target) >= 1 { position.scrollTo(y: target) }
-            } else if initialLayout, resumesHome {
-                let target = min(max(0, previousY), geometry.limit)
-                if abs(geometry.y - target) >= 1 { position.scrollTo(y: target) }
-            }
-            initialLayout = false
-            if let pendingFocus, abs(geometry.y - pendingFocus.y) < 1 {
-                accessibilityFocus = pendingFocus.entry.origin
-                if pendingFocus.entry.keyboard { focus = pendingFocus.entry.origin }
+        .onAppear { if !held { initialReturn = returnDuration } }
+        .onChange(of: held) { _, held in
+            if !held, let pendingFocus {
+                if pendingFocus.serial == router.navigationSerial, pendingFocus.generation == generation,
+                   canFocus, canReadBattery() {
+                    accessibilityFocus = pendingFocus.entry.origin
+                    if pendingFocus.entry.keyboard { focus = pendingFocus.entry.origin }
+                }
                 self.pendingFocus = nil
             }
-            if !returnRevealed, pendingFocus == nil {
-                if let duration = initialReturn ?? returnDuration, duration > 0,
-                   !reduceMotion, !model.socFixtureReducedMotion, !frozen {
-                    withAnimation(.easeOut(duration: duration)) { returnRevealed = true }
-                } else {
-                    returnRevealed = true
-                }
-            }
         }
-        .task {
-            if socEntriesActive && model.socFixtureRevealSections {
-                position.scrollTo(id: SocHomeReturn.Origin.sections, anchor: .top)
-            }
+        .onChange(of: serial) { pendingFocus = nil }
+        .onChange(of: generation) { pendingFocus = nil }
+        .task(id: !held && batteryEligible ? generation : nil) {
+            guard !Task.isCancelled, !held, layoutEligible, batteryEligible, canReadBattery(),
+                  serial == router.navigationSerial, !router.isReportShown, router.mode == .mac,
+                  router.destination.page == .home else { return }
+            macDisplay.access?("battery", false)
             await model.readBatteryOnceForHome()
         }
-        .environment(\.socReducedMotion, model.socFixtureReducedMotion)
     }
 
     private var nowSlot: some View {
         HomeNowCard(model: model, router: router, tier: tier, animatesEntrance: animatesEntrance,
-                    socFocus: $focus, socAccessibilityFocus: $accessibilityFocus, socActive: socEntriesActive)
+                    socFocus: $focus, socAccessibilityFocus: $accessibilityFocus, socActive: socEntriesActive,
+                    socReadingsVisible: socReadingsVisible)
             .id(SocHomeReturn.Origin.now)
     }
 }
 
 private struct PendingFocus {
     let entry: SocHomeReturn
-    let y: CGFloat
-}
-
-private struct HomeScrollGeometry: Equatable {
-    let y: CGFloat
-    let limit: CGFloat
+    let serial: Int
+    let generation: Int
 }
 
 extension View {

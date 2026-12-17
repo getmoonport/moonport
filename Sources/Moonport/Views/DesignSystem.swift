@@ -367,8 +367,13 @@ struct DSSlidingSegmented<T: Hashable>: View {
     /// stretch-and-spring thumb, unchanged.
     private let kinetic: Bool
     @Environment(\.storageIsLive) private var storageIsLive
+    @Environment(\.socFrozen) private var socFrozen
+    @Environment(\.socReducedMotion) private var socReducedMotion
     private let storageStyle: Bool
     private let compactLift: Bool
+    private let socActive: Bool?
+    private let socFocus: Binding<Bool>?
+    private let socCanUseInput: (() -> Bool)?
     @State private var segmentVisible = true
     @State private var lens = KineticLensState()
     @FocusState private var focusedIndex: Int?
@@ -378,7 +383,9 @@ struct DSSlidingSegmented<T: Hashable>: View {
          groupLabel: String? = nil,
          identifier: @escaping (T) -> String? = { _ in nil },
          disabled: @escaping (T) -> Bool = { _ in false }, disabledHelp: String? = nil,
-         onReselect: ((T) -> Void)? = nil, kinetic: Bool = false, storageStyle: Bool = false, compactLift: Bool = false, label: @escaping (T) -> String) {
+         onReselect: ((T) -> Void)? = nil, kinetic: Bool = false, storageStyle: Bool = false, compactLift: Bool = false,
+         socActive: Bool? = nil, socFocus: Binding<Bool>? = nil, socCanUseInput: (() -> Bool)? = nil,
+         label: @escaping (T) -> String) {
         self.options = options
         self._selection = selection
         self.size = size
@@ -390,6 +397,9 @@ struct DSSlidingSegmented<T: Hashable>: View {
         self.compactLift = compactLift
         self.kinetic = kinetic
         self.storageStyle = storageStyle
+        self.socActive = socActive
+        self.socFocus = socFocus
+        self.socCanUseInput = socCanUseInput
         self.label = label
     }
 
@@ -408,6 +418,7 @@ struct DSSlidingSegmented<T: Hashable>: View {
 
     private func segmentButton(_ index: Int, _ option: T) -> some View {
         Button {
+            if socActive != nil && isPointerEvent { focusedIndex = nil }
             select(option)
         } label: {
             segmentLabel(option)
@@ -456,8 +467,9 @@ struct DSSlidingSegmented<T: Hashable>: View {
     }
 
     var body: some View {
-        if kinetic && storageStyle && !storageIsLive {
+        if kinetic && (socActive == false || (storageStyle && !storageIsLive)) {
             settledStorageBody
+                .accessibilityHidden(socActive == false)
         } else if kinetic && storageStyle {
             kineticBody
                 .gesture(StorageLensGesture(changed: storageChanged, ended: storageEnded, cancelled: cancelDrag))
@@ -509,7 +521,7 @@ struct DSSlidingSegmented<T: Hashable>: View {
     }
 
     private func select(_ option: T) {
-        guard !disabled(option) else { return }
+        guard !disabled(option), socCanUseInput?() != false else { return }
         if kinetic { selectKinetic(option); return }
         guard option != selection else {
             onReselect?(option)
@@ -542,7 +554,17 @@ struct DSSlidingSegmented<T: Hashable>: View {
 
 extension DSSlidingSegmented {
     /// Reduce Motion or a frozen snapshot: the lens snaps and does not lift.
-    private var snaps: Bool { reduceMotion || DS3Motion.isFrozen || (storageStyle && !segmentVisible) }
+    private var snaps: Bool {
+        reduceMotion || DS3Motion.isFrozen || (storageStyle && !segmentVisible)
+            || (socActive != nil && (socFrozen || socReducedMotion))
+    }
+
+    private var isPointerEvent: Bool {
+        switch NSApp.currentEvent?.type {
+        case .leftMouseDown, .leftMouseUp, .leftMouseDragged: true
+        default: false
+        }
+    }
 
     private var widthArray: [CGFloat] { options.indices.map { widths[$0] ?? 0 } }
 
@@ -581,6 +603,13 @@ extension DSSlidingSegmented {
             ForEach(Array(options.enumerated()), id: \.element) { index, option in
                 segmentButton(index, option)
                     .focused($focusedIndex, equals: index)
+                    .focusEffectDisabled(socActive != nil)
+                    .overlay {
+                        if socActive != nil, focusedIndex == index {
+                            Capsule(style: .circular).strokeBorder(DS3.accentInk, lineWidth: 2)
+                                .allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }
             }
         }
         .coordinateSpace(.named("ds-kinetic"))
@@ -597,6 +626,10 @@ extension DSSlidingSegmented {
                     let box = lensBox(at: Date())
                     thumb.frame(width: box.width, height: box.height)
                         .offset(x: containerPadding + box.minX, y: containerPadding + box.minY)
+                } else if socActive != nil && snaps {
+                    let box = lensBox(at: Date())
+                    thumb.frame(width: box.width, height: box.height)
+                        .offset(x: containerPadding + box.minX, y: containerPadding + box.minY)
                 } else { kineticThumb }
             }
         }
@@ -607,8 +640,9 @@ extension DSSlidingSegmented {
                 .onEnded { dragEnded($0) }, including: storageStyle ? .subviews : .all
         )
         .onKeyPress(keys: [.leftArrow, .rightArrow, .home, .end, .return]) { press in
+            guard socCanUseInput?() != false else { return .ignored }
             if press.key == .return {
-                guard storageStyle, let focusedIndex else { return .ignored }
+                guard storageStyle || socActive != nil, let focusedIndex else { return .ignored }
                 select(options[focusedIndex])
                 return .handled
             }
@@ -617,6 +651,16 @@ extension DSSlidingSegmented {
         .onChange(of: dragActive) { _, active in
             guard !active else { return }
             if lens.dragging { cancelDrag() } else { lens.rejected = false }
+        }
+        .onChange(of: focusedIndex) { _, index in
+            guard socActive != nil else { return }
+            if index != nil && isPointerEvent { focusedIndex = nil }
+            let isFocused = focusedIndex != nil
+            if socFocus?.wrappedValue != isFocused { socFocus?.wrappedValue = isFocused }
+        }
+        .onChange(of: socFocus?.wrappedValue, initial: true) { _, requested in
+            if requested == true && focusedIndex == nil { focusedIndex = committedIndex }
+            else if requested == false { focusedIndex = nil }
         }
         .onChange(of: widths) { _, _ in retarget() }
         .onChange(of: selection) { _, new in
@@ -632,15 +676,26 @@ extension DSSlidingSegmented {
                 if storageStyle { stopStorageLens() } else { lens.start = nil }
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in cancelDrag() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            if socActive == nil { cancelDrag() }
+            else { revokeSocInput() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-            cancelDrag()
+            if socActive == nil { cancelDrag() }
+            else { revokeSocInput() }
         }
         .task(id: storageStyle && lens.start == nil ? nil : lens.generation) {
             guard lens.start != nil else { return }
             let generation = lens.generation
             try? await Task.sleep(for: .seconds(KineticLensMotion.travel))
             if !Task.isCancelled, lens.generation == generation { lens.start = nil }
+        }
+        .onDisappear {
+            if socActive != nil {
+                lens = KineticLensState()
+                focusedIndex = nil
+                socFocus?.wrappedValue = false
+            }
         }
         .modifier(DSOptionalAXGroupLabel(label: groupLabel))
     }
@@ -702,7 +757,7 @@ extension DSSlidingSegmented {
     }
 
     private func dragChanged(_ v: DragGesture.Value) {
-        if lens.rejected { return }
+        guard !lens.rejected, socCanUseInput?() != false else { return }
         let dx = v.translation.width, dy = v.translation.height
         let centres = KineticLensMotion.centres(widths: widthArray, gap: size.gap)
         guard let first = centres.first, let last = centres.last, last > first else { return }
@@ -712,6 +767,7 @@ extension DSSlidingSegmented {
                 lens.rejected = true
                 return
             }
+            if socActive != nil { focusedIndex = nil }
             let presented = lensBox(at: Date())
             lens.originFraction = min(max((presented.midX - first) / (last - first), 0), 1)
             lens.dragging = true
@@ -726,6 +782,7 @@ extension DSSlidingSegmented {
     private func dragEnded(_ v: DragGesture.Value) {
         defer { lens.rejected = false }
         guard lens.dragging else { return }
+        guard socCanUseInput?() != false else { revokeSocInput(); return }
         let now = Date()
         let box = lensBox(at: now)
         let stale = lens.lastChange.map { now.timeIntervalSince($0) > KineticLensMotion.staleVelocity } ?? true
@@ -747,6 +804,15 @@ extension DSSlidingSegmented {
         let r = lens.cancelDrag(selected: selectedIndex, optionCount: options.count, gestureActive: storageStyle || dragActive)
         if r.restore { selection = options[r.target] }
         travel(from: box, to: r.target, pulse: false, at: Date())
+    }
+
+    private func revokeSocInput() {
+        // Native key loss is delivered even if SwiftUI coalesces a rapid regain.
+        // Discard the rest of this gesture and settle without starting a travel.
+        _ = lens.cancelDrag(selected: selectedIndex, optionCount: options.count, gestureActive: dragActive)
+        lens.start = nil
+        focusedIndex = nil
+        socFocus?.wrappedValue = false
     }
 
     // MARK: Keys, width changes

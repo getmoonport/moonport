@@ -38,18 +38,34 @@ struct SocSensorsCard: View {
         return (committed, latched)
     }
 
-    var body: some View {
+    @Environment(\.macDisplay) private var macDisplay
+
+    @MainActor static func readings(_ model: AppModel)
+        -> (state: SensorsState, tiers: SocSensorsModel.PresentationRows?, superGroup: Bool) {
         let state = model.socLive.sensors
         let groupNames = model.socLive.coreSlots?.map(\.group.name) ?? []
         let tiers: SocSensorsModel.PresentationRows? = if case .rows(let readings) = state {
             SocSensorsModel.presentationRows(readings, verifiedGroupNames: model.socFixtureHasCombinedCPU ? [] : groupNames,
                                              gpuIsIdle: model.socGPUIsExplicitlyIdle)
         } else { nil }
+        return (state, tiers, groupNames.contains("Super"))
+    }
+
+    private var currentReadings: (state: SensorsState, tiers: SocSensorsModel.PresentationRows?, superGroup: Bool) {
+        macDisplay.access?("sensors", macDisplay.held)
+        if macDisplay.held { return macDisplay.values?.sensors ?? (.notYet, nil, false) }
+        let readings = Self.readings(model)
+        macDisplay.values?.sensors = readings
+        return readings
+    }
+
+    var body: some View {
+        let (state, tiers, hasSuper) = currentReadings
         let hasPrimary = tiers?.chip.isEmpty == false
         SocCard(title: L.socSensorsTitle, caption: hasPrimary ? L.socSensorPrimaryCaption : nil, trailing: {
             if hasPrimary {
                 Text("0–100 °C").font(.system(size: 12.5)).foregroundStyle(DS3.muted).monospacedDigit()
-                    .help(L.socSensorRange)
+                    .socHelp(L.socSensorRange, active: !macDisplay.held)
             }
         }) {
             switch state {
@@ -59,7 +75,7 @@ struct SocSensorsCard: View {
                 Text(L.socSensorsUnavailable).font(.system(size: 13)).foregroundStyle(DS3.muted)
                     .multilineTextAlignment(.center).frame(maxWidth: .infinity, minHeight: 104)
             case .rows:
-                if let tiers { readings(tiers, hasSuper: groupNames.contains("Super")) }
+                if let tiers { readings(tiers, hasSuper: hasSuper) }
             }
         }
     }
@@ -76,7 +92,7 @@ struct SocSensorsCard: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel(L.socSensorChip)
                 .accessibilityHint(hasSuper ? "\(L.socSensorRange) \(L.socSensorNoSuper)" : L.socSensorRange)
-                .help(hasSuper ? L.socSensorNoSuper : L.socSensorRange)
+                .socHelp(hasSuper ? L.socSensorNoSuper : L.socSensorRange, active: !macDisplay.held)
             }
             if !tiers.other.isEmpty {
                 SocDividedColumns(count: tiers.other.count, spacing: width < 925 ? 20 : width < 1100 ? 24 : 34) {
@@ -98,6 +114,7 @@ private struct SocSensorReading: View {
     let primary: Bool
     let compact: Bool
     var stacked = false
+    @Environment(\.macDisplay) private var macDisplay
 
     var body: some View {
         let fullName = SocSensorsModel.presentationName(row.id)
@@ -142,7 +159,7 @@ private struct SocSensorReading: View {
             }
         }
         .focusable(row.celsius == nil)
-        .help(help)
+        .socHelp(help, active: !macDisplay.held)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(fullName), \(value)\(row.celsius == nil ? "" : " °C")")
         .accessibilityHint(help)

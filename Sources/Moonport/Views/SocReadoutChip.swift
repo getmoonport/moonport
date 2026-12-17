@@ -4,10 +4,11 @@
 // in Stage 4. All values come from `SocReadout.make` (Engine/SocPageModel.swift); this file only draws them.
 //
 // Nothing here is measured: every width is a parameter, so no size feeds back into layout
-// (`no-measured-size-feedback`). The only animations are the tint colour of a segment and the position of the
-// gauge marker, both on views whose size does not depend on the animated value (`animation-value-size-coupling`).
+// (`no-measured-size-feedback`). The bolt animates only its compositor layer.
 
 import SwiftUI
+import AppKit
+import QuartzCore
 
 extension CPUNoteTone {
     /// Fill colour of the tone: gauge zones, rail steps, tint.
@@ -44,10 +45,18 @@ struct SocReadoutChip: View {
     let narrow: Bool
     /// The page-bar state tag is showing (it is hidden in the OK state).
     let tagVisible: Bool
+    @Environment(\.socEffectsVisible) private var effectsVisible
+    @Environment(\.macDisplay) private var macDisplay
+    @Environment(\.socEffectiveReduceMotion) private var reduceMotion
+    @Environment(\.socReducedMotion) private var fixtureMotion
+    @Environment(\.socFrozen) private var frozen
+
+    fileprivate static let charging = Color(light: Color(hex: 0xFFCC00), dark: Color(hex: 0xFFD60A))
 
     var body: some View {
-        let r = SocReadout.make(socTempC: model.socTempC, thermal: model.thermal, powerW: model.socLive.powerW,
-                                narrow: narrow, tagVisible: tagVisible)
+        let inputs = readings
+        let r = SocReadout.make(socTempC: inputs.temperature, thermal: inputs.thermal, powerW: inputs.watts,
+                                narrow: narrow, tagVisible: tagVisible, batteryState: inputs.battery)
         let tempTone: CPUNoteTone = r.temperature.map { $0.zone == 2 ? .hot : ($0.zone == 1 ? .amber : .green) } ?? .green
         HStack(spacing: 0) {
             temperature(r.temperature, tone: tempTone)
@@ -59,7 +68,8 @@ struct SocReadoutChip: View {
                     SocThermalRail(step: -1, tone: DS3.muted, stepWidth: 7)
                     Text("—").foregroundStyle(DS3.muted)
                 }
-                .segmentText().padding(.horizontal, narrow ? 10 : 12).help(L.socThermalUnknown)
+                .segmentText().padding(.horizontal, narrow ? 10 : 12)
+                .socHelp(L.socThermalUnknown, active: !macDisplay.held && effectsVisible)
             }
             divider
             power(r.power)
@@ -101,6 +111,14 @@ struct SocReadoutChip: View {
         return Text("\(Text(t.value))\(Text(" \(word)").baselineOffset(Self.segmentWordLift))")
     }
 
+    private var readings: (temperature: Int?, thermal: ThermalLevel?, watts: Double?, battery: BatteryChargeState?) {
+        macDisplay.access?("chip", macDisplay.held)
+        if macDisplay.held { return macDisplay.values?.chip ?? (nil, nil, nil, nil) }
+        let inputs = (model.socTempC, model.thermal, model.socLive.powerW, model.battery?.state)
+        macDisplay.values?.chip = inputs
+        return inputs
+    }
+
     private func temperature(_ t: SocReadout.Temperature?, tone: CPUNoteTone) -> some View {
         HStack(spacing: narrow ? 6 : 8) {
             Text(L.socSensorChip).fontWeight(.medium).foregroundStyle(DS3.muted).offset(y: -0.75)
@@ -116,7 +134,8 @@ struct SocReadoutChip: View {
         .padding(.horizontal, narrow ? 10 : 12)
         .frame(maxHeight: .infinity)
         .background { tint(tone) }
-        .hoverTip(t == nil ? L.socTemperatureUnavailable : L.socTemperatureHelp)
+        .modifier(SocPowerHover(active: !macDisplay.held && effectsVisible,
+                                text: t == nil ? L.socTemperatureUnavailable : L.socTemperatureHelp))
     }
 
     private func thermal(_ th: SocReadout.Thermal) -> some View {
@@ -128,23 +147,41 @@ struct SocReadoutChip: View {
         .padding(.horizontal, narrow ? 10 : 12)
         .frame(maxHeight: .infinity)
         .background { tint(th.tone) }
-        .hoverTip(th.help)
+        .modifier(SocPowerHover(active: !macDisplay.held && effectsVisible, text: th.help))
     }
 
     private func power(_ p: SocReadout.Power) -> some View {
-        HStack(spacing: narrow ? 6 : 8) {
-            Image(systemName: "bolt.fill").foregroundStyle(DS3.muted).accessibilityHidden(true)
-            if let prefix = p.prefix {
-                Text(prefix).fontWeight(.medium).baselineOffset(Self.wordLift(size: 13, weight: .medium)).foregroundStyle(DS3.muted)
-                    .offset(y: -0.75)
-            }
-            Text(p.value).font(.system(size: 14, weight: .semibold)).foregroundStyle(p.available ? DS3.ink : DS3.muted)
-                .offset(y: -0.75)
+        let pulse = p.isCharging && effectsVisible && !reduceMotion && !fixtureMotion && !frozen
+        return HStack(spacing: narrow ? 6 : 8) {
+            Self.bolt(ink: p.isCharging ? Self.charging : DS3.muted, charging: p.isCharging)
+                .opacity(pulse ? 0 : 1)
+                .overlay {
+                    if pulse {
+                        SocPowerPulse().frame(width: SocPowerPulseView.side, height: SocPowerPulseView.side)
+                    }
+                }
+                .accessibilityHidden(true)
+            powerText(p)
         }
         .segmentText()
         .padding(.horizontal, narrow ? 10 : 12)
         .frame(maxHeight: .infinity)
-        .hoverTip(p.help)
+        .modifier(SocPowerHover(active: !macDisplay.held && effectsVisible, text: "\(p.help) \(p.batteryStatus)"))
+    }
+
+    fileprivate static func bolt(ink: Color, charging: Bool) -> some View {
+        Image(systemName: "bolt.fill")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(ink)
+            .shadow(color: charging ? ink.opacity(0.6) : .clear, radius: 6)
+    }
+
+    private func powerText(_ p: SocReadout.Power) -> Text {
+        let value = Text(p.value).font(.system(size: 14, weight: .semibold))
+            .foregroundColor(p.available ? DS3.ink : DS3.muted)
+        guard let prefix = p.prefix else { return value }
+        let context = Text("\(prefix) · ").fontWeight(.medium).foregroundColor(DS3.muted)
+        return Text("\(context)\(value)")
     }
 
     /// One spoken sentence for the three segments, in reading order.
@@ -158,7 +195,144 @@ struct SocReadoutChip: View {
         if let th = r.thermal { parts.append(L.socThermalPrefix + th.word) }
         else { parts.append(L.socThermalUnknown) }
         parts.append(r.power.available ? "\(L.socPowerLabel) \(r.power.value)" : L.socPowerUnavailable)
+        parts.append(r.power.batteryStatus)
         return parts.joined(separator: ", ")
+    }
+}
+
+private struct SocPowerPulse: NSViewRepresentable {
+    func makeNSView(context: Context) -> SocPowerPulseView { SocPowerPulseView() }
+    func updateNSView(_ view: SocPowerPulseView, context: Context) {}
+    static func dismantleNSView(_ view: SocPowerPulseView, coordinator: ()) { view.detach() }
+}
+
+final class SocPowerPulseView: NSView {
+    static let side: CGFloat = 32
+    private static let key = "soc.charging"
+    private let paint = CALayer()
+    private var renderedAppearance: NSAppearance.Name?
+    private var renderedScale: CGFloat?
+    private var observers: [NSObjectProtocol] = []
+
+    var pulseCount: Int { paint.animation(forKey: Self.key) == nil ? 0 : 1 }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        layer?.addSublayer(paint)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        paint.frame = bounds
+        CATransaction.commit()
+        updatePaint()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updatePaint()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updatePaint()
+    }
+
+    private func updatePaint() {
+        let appearance = effectiveAppearance
+        let scale = window?.backingScaleFactor ?? 2
+        guard appearance.name != renderedAppearance || scale != renderedScale else { return }
+        let ink = Color(cgColor: ds3Resolve(SocReadoutChip.charging, in: appearance))
+        let size = CGSize(width: Self.side, height: Self.side)
+        let pixels = Int((Self.side * scale).rounded())
+        let glyph = SocReadoutChip.bolt(ink: ink, charging: true).frame(width: size.width, height: size.height)
+        guard let image = DS3SpriteCache.render(glyph, scale: scale, size: size,
+                                               pixelsWide: pixels, pixelsHigh: pixels) else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        paint.contentsScale = scale
+        paint.contents = image
+        CATransaction.commit()
+        renderedAppearance = appearance.name
+        renderedScale = scale
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if window !== newWindow { detach() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        detach()
+        guard let window else { return }
+        let center = NotificationCenter.default
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                     NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
+                     NSWindow.didDeminiaturizeNotification, NSWindow.willCloseNotification,
+                     NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            let application = name == NSApplication.didBecomeActiveNotification
+                || name == NSApplication.didResignActiveNotification
+            observers.append(center.addObserver(forName: name, object: application ? nil : window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if name == NSWindow.willCloseNotification { self.detach() }
+                    else { self.updateWindowEligibility() }
+                }
+            })
+        }
+        updateWindowEligibility()
+    }
+
+    private func updateWindowEligibility() {
+        setPulsing(NSApp.isActive && window?.isKeyWindow == true && window?.isVisible == true
+                   && window?.isMiniaturized == false && window?.occlusionState.contains(.visible) == true)
+    }
+
+    /// One explicit group on a pre-rendered glyph. The model layer stays at full size and opacity.
+    func setPulsing(_ eligible: Bool) {
+        guard eligible else { paint.removeAnimation(forKey: Self.key); return }
+        guard pulseCount == 0 else { return }
+        let opacity = CABasicAnimation(keyPath: "opacity")
+        opacity.fromValue = 0.6
+        opacity.toValue = 1
+        opacity.duration = 2
+        let scale = CABasicAnimation(keyPath: "transform.scale")
+        scale.fromValue = 0.95
+        scale.toValue = 1.05
+        scale.duration = 2
+        let pulse = CAAnimationGroup()
+        pulse.animations = [opacity, scale]
+        pulse.duration = 2
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        paint.add(pulse, forKey: Self.key)
+    }
+
+    func detach() {
+        setPulsing(false)
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+    }
+}
+
+private struct SocPowerHover: ViewModifier {
+    let active: Bool
+    let text: String
+
+    func body(content: Content) -> some View {
+        if active { content.hoverTip(text) }
+        else { content }
     }
 }
 

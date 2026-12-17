@@ -16,20 +16,40 @@ struct SocCoresCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.socReducedMotion) private var fixtureMotion
     @Environment(\.socFrozen) private var frozen
-    private var expanded: Bool { disclosure ?? restoration?.coresExpanded ?? model.socInitialCoreDisclosure }
-    private var moves: Bool { onscreen && !reduceMotion && !fixtureMotion && !frozen }
+    @Environment(\.macDisplay) private var macDisplay
+    @Environment(\.socEffectsVisible) private var effectsVisible
+    private var expanded: Bool {
+        if macDisplay.held { return restoration?.coresExpanded ?? macDisplay.values?.expandedCores ?? false }
+        return disclosure ?? restoration?.coresExpanded ?? model.socInitialCoreDisclosure
+    }
+    private var moves: Bool { !macDisplay.held && effectsVisible && onscreen && !reduceMotion && !fixtureMotion && !frozen }
 
     var body: some View {
-        SocViewportContent(enabled: enabled, retained: restoration?.coresPresentation,
-                           onRead: { restoration?.coresPresentation = $0 }, read: currentPresentation) { value, active in
-            card(value ?? SocCoresPresentation(), active: active)
+        if macDisplay.held {
+            let _ = macDisplay.access?("cores", true)
+            card(restoration?.coresPresentation ?? SocCoresPresentation(), active: false)
+        } else {
+            SocViewportContent(enabled: enabled, retained: restoration?.coresPresentation,
+                               onRead: { restoration?.coresPresentation = $0 }, read: currentPresentation) { value, active in
+                liveCard(value ?? SocCoresPresentation(), active: active)
+            }
         }
     }
 
     private func currentPresentation() -> SocCoresPresentation {
+        macDisplay.access?("cores", false)
         let sampler = model.socLive
-        return SocCoresPresentation(groups: sampler.coreSlots?.map(\.group) ?? [], failed: sampler.coreLoadsFailed,
-                                    hasReading: sampler.hasCoreReading)
+        let value = SocCoresPresentation(groups: sampler.coreSlots?.map(\.group) ?? [], failed: sampler.coreLoadsFailed,
+                                         hasReading: sampler.hasCoreReading)
+        if let values = macDisplay.values {
+            let shape = value.groups.map(\.coreIndices)
+            if restoration?.coresPresentation?.groups.map(\.coreIndices) != shape {
+                values.headings = values.headings.filter { shape.contains($0.key) }
+                values.loads.removeAll()
+            }
+            restoration?.coresPresentation = value
+        }
+        return value
     }
 
     private func card(_ presentation: SocCoresPresentation, active: Bool) -> some View {
@@ -37,13 +57,13 @@ struct SocCoresCard: View {
         let gap: CGFloat = width < 1040 && groups.count >= 3 ? 28 : width < 1160 || groups.count >= 3 ? 36 : 48
         return SocCard(title: L.socCoresTitle, caption: presentation.failed ? L.socCoreOffline : L.socGroupAverage, trailing: {
             if presentation.canDisclose {
-                if active { toggle }
+                if active && effectsVisible { toggle }
                 else { toggleLabel.accessibilityHidden(true) }
             }
         }) {
             if groups.isEmpty || (!presentation.hasReading && !presentation.failed) {
                 Group {
-                    if active { SocWait() }
+                    if active || macDisplay.held { SocWait() }
                     else { Color.clear.accessibilityHidden(true) }
                 }
                 .frame(height: 56)
@@ -51,7 +71,7 @@ struct SocCoresCard: View {
                 VStack(alignment: .leading, spacing: 0) {
                     SocDividedColumns(count: groups.count, spacing: gap) {
                         ForEach(groups, id: \.coreIndices) { group in
-                            SocCoreGroupHeading(group: group, sampler: model.socLive, compact: width < 1040,
+                            SocCoreGroupHeading(group: group, sampler: macDisplay.held ? nil : model.socLive, compact: width < 1040,
                                                 failed: presentation.failed, enabled: active)
                         }
                     }
@@ -65,7 +85,11 @@ struct SocCoresCard: View {
                 }
             }
         }
-        .onChange(of: active, initial: true) { _, visible in
+    }
+
+    private func liveCard(_ presentation: SocCoresPresentation, active: Bool) -> some View {
+        card(presentation, active: active)
+        .onChange(of: active && effectsVisible, initial: true) { _, visible in
             onscreen = visible
             if visible {
                 interactions?.coresEscape = {
@@ -98,7 +122,7 @@ struct SocCoresCard: View {
 
     private var toggleLabel: some View {
         HStack(spacing: 6) {
-            Text(expanded ? L.socCollapse : L.socCoresDisclose).offset(y: -1.25)
+            Text(expanded ? L.socCollapse : L.socCoresDisclose)
             Image(systemName: "chevron.down").rotationEffect(.degrees(expanded ? 180 : 0)).font(.system(size: 12))
         }
         .font(.system(size: 12.5, weight: .semibold))
@@ -136,7 +160,7 @@ struct SocCoresCard: View {
                         ForEach(0..<groupColumns, id: \.self) { column in
                             let cellIndex = row * groupColumns + column
                             if group.coreIndices.indices.contains(cellIndex) {
-                                SocCoreCell(group: group, index: cellIndex, sampler: model.socLive, enabled: active)
+                                SocCoreCell(group: group, index: cellIndex, sampler: macDisplay.held ? nil : model.socLive, enabled: active)
                             } else {
                                 Color.clear.frame(height: 29).accessibilityHidden(true)
                             }
@@ -191,10 +215,11 @@ struct SocDividedColumns<Content: View>: View {
 
 private struct SocCoreGroupHeading: View {
     let group: CoreGroup
-    let sampler: SocLiveSampler
+    let sampler: SocLiveSampler?
     let compact: Bool
     let failed: Bool
     let enabled: Bool
+    @Environment(\.macDisplay) private var macDisplay
 
     private struct Readings: Equatable {
         let mean: Double?
@@ -202,11 +227,21 @@ private struct SocCoreGroupHeading: View {
     }
 
     var body: some View {
-        SocViewportContent(enabled: enabled, read: {
-            let slot = sampler.coreSlots?.first { $0.group.coreIndices == group.coreIndices }
-            return Readings(mean: failed ? nil : sampler.groupMeans[group.coreIndices], frequency: slot?.frequency ?? .notYet)
-        }) { value, active in
-            heading(value, active: active)
+        if macDisplay.held {
+            let _ = macDisplay.access?("heading", true)
+            let saved = macDisplay.values?.headings[group.coreIndices]
+            heading(saved.map { Readings(mean: failed ? nil : $0.mean, frequency: $0.frequency) }, active: false)
+        } else {
+            SocViewportContent(enabled: enabled, read: {
+                macDisplay.access?("heading", false)
+                let slot = sampler?.coreSlots?.first { $0.group.coreIndices == group.coreIndices }
+                let mean = failed ? nil : sampler?.groupMeans[group.coreIndices]
+                let frequency = slot?.frequency ?? .notYet
+                macDisplay.values?.headings[group.coreIndices] = (mean, frequency)
+                return Readings(mean: mean, frequency: frequency)
+            }) { value, active in
+                heading(value, active: active)
+            }
         }
     }
 
@@ -237,7 +272,7 @@ private struct SocCoreGroupHeading: View {
                 }
             }
             .frame(minHeight: 42)
-            if active && !failed {
+            if (active || macDisplay.held) && !failed {
                 SocRail(fraction: mean.map { $0 / 100 }, color: color, height: 7,
                         dashedWhenMissing: true, outlined: group.name == "Efficiency")
             } else {
@@ -253,16 +288,26 @@ private struct SocCoreGroupHeading: View {
 private struct SocCoreCell: View {
     let group: CoreGroup
     let index: Int
-    let sampler: SocLiveSampler
+    let sampler: SocLiveSampler?
     let enabled: Bool
+    @Environment(\.macDisplay) private var macDisplay
 
     var body: some View {
-        SocViewportContent(enabled: enabled, read: {
-            guard let slot = sampler.coreSlots?.first(where: { $0.group.coreIndices == group.coreIndices }),
-                  slot.cells.indices.contains(index) else { return nil as Int? }
-            return slot.cells[index].load
-        }) { value, active in
-            cell(value ?? nil, active: active)
+        if macDisplay.held {
+            let _ = macDisplay.access?("cell", true)
+            let key = group.coreIndices.indices.contains(index) ? group.coreIndices[index] : nil
+            cell(key.flatMap { macDisplay.values?.loads[$0] }, active: false)
+        } else {
+            SocViewportContent(enabled: enabled, read: {
+                macDisplay.access?("cell", false)
+                guard group.coreIndices.indices.contains(index) else { return nil as Int? }
+                let slot = sampler?.coreSlots?.first { $0.group.coreIndices == group.coreIndices }
+                let load = slot.flatMap { $0.cells.indices.contains(index) ? $0.cells[index].load : nil }
+                macDisplay.values?.loads[group.coreIndices[index]] = load
+                return load
+            }) { value, active in
+                cell(value ?? nil, active: active)
+            }
         }
     }
 
@@ -278,7 +323,7 @@ private struct SocCoreCell: View {
                     .foregroundStyle(load == nil ? DS3.muted : DS3.ink)
             }
             .lineLimit(1)
-            if active {
+            if active || macDisplay.held {
                 SocRail(fraction: load.map { Double($0) / 100 }, color: SocCoresCard.groupColor(group.name),
                         height: 5, dashedWhenMissing: true)
                     .accessibilityIdentifier("soc-core-bar")

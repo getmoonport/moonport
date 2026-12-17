@@ -24,10 +24,14 @@ struct SocReadout: Equatable {
         let help: String           // the app's existing long thermal text
     }
     struct Power: Equatable {
-        let prefix: String?        // "Mac"; dropped when the bar is narrow and the state tag is visible
+        let prefix: String?        // "Whole Mac"; dropped when the bar is narrow and the state tag is visible
         let value: String          // "6.8 W" or "—"
         let help: String
+        let batteryStatus: String
         let available: Bool
+        let isCharging: Bool
+
+        var text: String { prefix.map { "\($0) · \(value)" } ?? value }
     }
 
     let temperature: Temperature?
@@ -46,9 +50,10 @@ struct SocReadout: Equatable {
     static var warmMarkerX: Double { markerX(celsius: CPULoad.socWarmC) }
 
     /// Shortening order (owner decision 2026-11-05): below 1000 pt the thermal segment shows the word only; below
-    /// 1000 pt with the state tag visible the power segment also loses its "Mac" prefix (the sub line then drops
+    /// 1000 pt with the state tag visible the power segment also loses its prefix (the sub line then drops
     /// "updates every N s" through `CPUPageModel`). The power segment is never dropped.
-    @MainActor static func make(socTempC: Int?, thermal: ThermalLevel?, powerW: Double?, narrow: Bool, tagVisible: Bool) -> SocReadout {
+    @MainActor static func make(socTempC: Int?, thermal: ThermalLevel?, powerW: Double?, narrow: Bool, tagVisible: Bool,
+                               batteryState: BatteryChargeState? = nil) -> SocReadout {
         var temperature: Temperature? = nil
         if let t = socTempC {
             let level = CPULoad.socLevel(t, thermal: thermal)
@@ -67,14 +72,17 @@ struct SocReadout: Equatable {
             }
             thermalSegment = Thermal(word: word, full: full, text: narrow ? word : full, step: step, tone: tone, help: help)
         }
-        let power: Power
-        if let w = powerW {
-            power = Power(prefix: (narrow && tagVisible) ? nil : L.socPowerPrefix,
-                          value: L.socWatts(fmtFixed(w, decimals: SocDisplay.powerDecimals)), help: L.socPowerLabel, available: true)
-        } else {
-            power = Power(prefix: (narrow && tagVisible) ? nil : L.socPowerPrefix,
-                          value: "—", help: L.socPowerUnavailable, available: false)
+        let batteryStatus: String
+        switch batteryState {
+        case nil, .other:
+            batteryStatus = L.socPowerBatteryUnknown
+        case let state?:
+            batteryStatus = L.socPowerBatteryState(state.localizedText)
         }
+        let power = Power(prefix: (narrow && tagVisible) ? nil : L.socPowerPrefix,
+                          value: powerW.map { L.socWatts(fmtFixed($0, decimals: SocDisplay.powerDecimals)) } ?? "—",
+                          help: powerW == nil ? L.socPowerUnavailable : L.socPowerHelp,
+                          batteryStatus: batteryStatus, available: powerW != nil, isCharging: batteryState == .charging)
         return SocReadout(temperature: temperature, thermal: thermalSegment, power: power)
     }
 }
@@ -339,21 +347,6 @@ enum SocHistoryTimeline {
         }
     }
 
-    enum Side: Equatable { case left, right }
-    struct Placement: Equatable { let side: Side; let originX: Double; let width: Double }
-
-    static func placement(at x: Double, plot: ClosedRange<Double>, boxWidth: Double, previous: Side?) -> Placement {
-        let position = min(plot.upperBound, max(plot.lowerBound, x))
-        let left = position - plot.lowerBound, right = plot.upperBound - position
-        let width = min(plot.upperBound - plot.lowerBound, max(0, boxWidth))
-        let preferred = previous ?? (right >= left ? .right : .left)
-        let available = preferred == .left ? left : right
-        let opposite = preferred == .left ? right : left
-        let side: Side = available < width + 12 && opposite > available
-            ? (preferred == .left ? .right : .left) : preferred
-        let proposed = side == .left ? position - width - 12 : position + 12
-        return Placement(side: side, originX: min(plot.upperBound - width, max(plot.lowerBound, proposed)), width: width)
-    }
 }
 
 enum SocChartModel {

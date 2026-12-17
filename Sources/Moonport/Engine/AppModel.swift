@@ -102,7 +102,11 @@ final class AppModel {
     var socReadingAt: Date { fixtureNow ?? lastCPUSampleAt ?? .distantPast }
     var socR18Fixture: SocR18Fixture?
     @ObservationIgnored private var socPageOwners: Set<UUID> = []
+    @ObservationIgnored private var activeSocPageOwners: Set<UUID> = []
     @ObservationIgnored private var socPageSamplerTask: Task<Void, Never>?
+    @ObservationIgnored private var socPageRunID: UUID?
+    @ObservationIgnored private var socGateObservationID: UUID?
+    @ObservationIgnored private var socGateReconcileTask: Task<Void, Never>?
     var socUsesFixture: Bool { socActionMode == .fixture }
     var socChipName: String? { socR18Fixture == nil ? headerSystem?.chip : socR18Fixture?.chip }
     var socActiveCPUCount: Int {
@@ -110,20 +114,83 @@ final class AppModel {
         return ncpu
     }
 
-    /// A rapid re-entry waits for the previous sampler to relinquish its
-    /// baseline. Multiple visible windows share that one sampler.
-    func attachSocPage(_ owner: UUID) {
-        guard socPageOwners.insert(owner).inserted, socPageOwners.count == 1 else { return }
-        let closing = socPageSamplerTask
-        socPageSamplerTask = Task { [weak self] in
-            await closing?.value
-            guard !Task.isCancelled, let self else { return }
-            await self.socLive.run()
+    func attachSocPage(_ owner: UUID, active: Bool = true) {
+        guard socPageOwners.insert(owner).inserted else { return }
+        if active { activeSocPageOwners.insert(owner) }
+        if socPageOwners.count == 1 {
+            let observation = UUID()
+            socGateObservationID = observation
+            observeSocGate(observation)
         }
+        reconcileSocPageSampler()
+    }
+
+    func setSocPageActive(_ owner: UUID, active: Bool) {
+        guard socPageOwners.contains(owner) else { return }
+        let changed = active ? activeSocPageOwners.insert(owner).inserted : activeSocPageOwners.remove(owner) != nil
+        if changed { reconcileSocPageSampler() }
     }
 
     func detachSocPage(_ owner: UUID) {
-        guard socPageOwners.remove(owner) != nil, socPageOwners.isEmpty else { return }
+        guard socPageOwners.remove(owner) != nil else { return }
+        activeSocPageOwners.remove(owner)
+        if socPageOwners.isEmpty {
+            socGateObservationID = nil
+            socGateReconcileTask?.cancel()
+            socGateReconcileTask = nil
+            stopSocPageSampler()
+            socLive.endVisit()
+        } else {
+            reconcileSocPageSampler()
+        }
+    }
+
+    private func observeSocGate(_ observation: UUID) {
+        let wasVisible = withObservationTracking { gate.state == .visible } onChange: { [weak self] in
+            // The gate changes on MainActor. Its will-set callback catches even a hidden edge
+            // that would be lost if the gate were read only after hopping to a task.
+            MainActor.assumeIsolated {
+                guard let self, self.socGateObservationID == observation else { return }
+                if self.gate.state == .visible { self.stopSocPageSampler() }
+                self.socGateReconcileTask = Task { @MainActor [weak self] in
+                    guard !Task.isCancelled, let self, self.socGateObservationID == observation else { return }
+                    self.socGateReconcileTask = nil
+                    self.observeSocGate(observation)
+                    self.reconcileSocPageSampler()
+                }
+            }
+        }
+        if !wasVisible { stopSocPageSampler() }
+    }
+
+    private func reconcileSocPageSampler() {
+        guard !activeSocPageOwners.isEmpty, gate.state == .visible else {
+            stopSocPageSampler()
+            return
+        }
+        // The observation is one-shot. Wait until it is armed again before
+        // starting a run, even when a local owner changes in the meantime.
+        guard socGateReconcileTask == nil, socPageRunID == nil, !socLive.isFixtureLocked else { return }
+        let run = UUID()
+        socPageRunID = run
+        let closing = socPageSamplerTask
+        socPageSamplerTask = Task { [weak self] in
+            await closing?.value
+            guard !Task.isCancelled, let self, self.socPageRunID == run else { return }
+            await self.socLive.run { [weak self] in
+                guard let self else { return false }
+                return self.socPageRunID == run && self.gate.state == .visible && !self.activeSocPageOwners.isEmpty
+            }
+            guard self.socPageRunID == run else { return }
+            self.socPageRunID = nil
+            self.socPageSamplerTask = nil
+        }
+    }
+
+    private func stopSocPageSampler() {
+        guard socPageRunID != nil else { return }
+        socPageRunID = nil
+        socLive.suspend()
         socPageSamplerTask?.cancel()
     }
     var socCurrentCPU: CPUUsage? {
@@ -377,7 +444,7 @@ final class AppModel {
     let history: HistoryController
 
     /// SOC-DETAILS D22: the SoC page tick (per-core load, frequency, whole-Mac power, top GPU processes). Idle until the
-    /// SoC page's `.task` runs `socLive.run()`; it reads nothing while the page is closed, the app is in the background
+    /// Selected SoC routes share one sampler. It reads nothing while the page is closed, the app is in the background
     /// or the window is hidden.
     let socLive: SocLiveSampler
 
