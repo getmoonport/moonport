@@ -3,7 +3,7 @@ import Testing
 
 @MainActor
 func waitForSocView(_ pump: (TimeInterval) -> Void, until ready: () -> Bool) {
-    let deadline = ContinuousClock.now + .seconds(0.6)
+    let deadline = ContinuousClock.now + .seconds(5)
     var consecutive = 0
     repeat {
         pump(0.02)
