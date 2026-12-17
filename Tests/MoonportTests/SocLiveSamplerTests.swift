@@ -690,34 +690,34 @@ extension SerialTests {
             let homeBars = host.barViews
             #expect(host.hoverViews == 0)
             router.isReportShown = true
-            host.settle()
+            waitForSocView(host.settle) { host.stillViews == 1 && host.barViews == 0 }
             #expect(host.barViews == 0 && host.stillViews == 1, "Home leaves only the inert viewport beneath Report")
             router.isReportShown = false
-            host.settle()
+            waitForSocView(host.settle) { host.stillViews == 0 && host.barViews == homeBars }
             #expect(host.barViews == homeBars && host.stillViews == 0)
             router.navigate(to: Destination(.cpu))
-            host.settle()
+            waitForSocView(host.settle) { host.hoverViews == 1 && host.barViews > 0 }
             #expect(host.hoverViews == 1)
             let collapsedBars = host.barViews
             #expect(collapsedBars > 0, "the CPU breakdown mounts without individual core tracks")
             #expect(!model.socLive.isRunning && model.socLive.readCount == 0)
             router.isReportShown = true
-            host.settle()
+            waitForSocView(host.settle) { host.stillViews == 1 && host.barViews == 0 }
             #expect(host.hoverViews == 0 && host.barViews == 0 && host.stillViews == 1)
             #expect(!model.socLive.isRunning && model.socLive.readCount == 0)
             router.isReportShown = false
-            host.settle()
+            waitForSocView(host.settle) { host.hoverViews == 1 && host.barViews == collapsedBars }
             #expect(host.hoverViews == 1 && host.barViews == collapsedBars && host.stillViews == 0)
             router.back()
-            host.settle()
+            waitForSocView(host.settle) { host.hoverViews == 0 && host.barViews == homeBars }
             #expect(host.hoverViews == 0 && host.barViews == homeBars)
 
             model.applySocR18Fixture(try #require(SocR18Fixture(state: "per-core")))
             router.navigate(to: Destination(.cpu))
-            host.settle()
+            waitForSocView(host.settle) { host.hoverViews == 1 }
             #expect(host.hoverViews == 1)
             router.back()
-            host.settle()
+            waitForSocView(host.settle) { host.hoverViews == 0 && host.barViews == homeBars }
             #expect(host.hoverViews == 0 && host.barViews == homeBars)
             #expect(!model.socLive.isRunning && model.socLive.readCount == 0)
         }
@@ -752,12 +752,12 @@ extension SerialTests {
 
             #expect(host.hoverViews == 1)
             probe.target = .cores
-            host.settle()
+            waitForSocView(host.settle) { host.barViews >= 8 && probe.presented == 10 }
             #expect(host.hoverViews == 0 && host.barViews >= 8, "visible disclosure mounts its core tracks")
             #expect(probe.presented == 10 && probe.reads > 0)
 
             probe.target = .end
-            host.settle()
+            waitForSocView(host.settle) { host.hoverViews == 0 && host.barViews == 0 }
             let hiddenReads = probe.reads
             let height = try #require(probe.contentHeight)
             #expect(host.hoverViews == 0 && host.barViews == 0)
@@ -771,10 +771,10 @@ extension SerialTests {
             #expect(probe.contentHeight == height && host.hoverViews == 0 && host.barViews == 0)
 
             probe.target = .cores
-            host.settle()
+            waitForSocView(host.settle) { probe.presented == 20 }
             #expect(probe.reads > hiddenReads && probe.presented == 20 && host.barViews == 0)
             probe.target = .usage
-            host.settle()
+            waitForSocView(host.settle) { host.hoverViews == 1 && host.barViews > 0 }
             #expect(host.hoverViews == 1 && host.barViews > 0)
         }
 
@@ -800,7 +800,7 @@ extension SerialTests {
             #expect(host.hoverViews == 0 && restoration.usageLayout?.waiting == true)
 
             model.applySocR18Fixture(try #require(SocR18Fixture(state: "normal")), pinLocale: false)
-            host.settle()
+            waitForSocView(host.settle) { host.hoverViews == 1 }
             #expect(host.hoverViews == 1)
             let initial = try #require(model.socChartCache.series)
             let layout = try #require(restoration.usageLayout)
@@ -909,10 +909,10 @@ extension SerialTests {
                 let saved = router.homeScrollY
                 try #require(before > 0 && abs(saved - before) < 1)
                 router.isReportShown = true
-                host.settle()
+                waitForSocView(host.settle) { host.stillViews == 1 && host.scrollY == nil }
                 #expect(host.stillViews == 1 && host.scrollY == nil && router.homeScrollY == saved)
                 router.isReportShown = false
-                host.settle()
+                waitForSocView(host.settle) { host.stillViews == 0 && host.scrollY != nil }
                 let after = try #require(host.scrollY)
                 #expect(host.stillViews == 0 && abs(after - before) < 1 && abs(router.homeScrollY - before) < 1)
                 #expect(fake.total == 0)
@@ -946,14 +946,14 @@ extension SerialTests {
             #expect(savedY > 800 && host.hoverViews == 0)
 
             router.isReportShown = true
-            host.settle()
+            waitForSocView(host.settle) { host.barViews == 0 && restoration.appeared }
             #expect(host.barViews == 0 && restoration.appeared)
             model.gpuUtil = nil
             model.gpuHistory = []
             model.load = [80, 40, 20]
             model.socLive.applyFixture(SocLiveFixture(cores: nil, gpuRows: .unavailable, sensors: model.socLive.sensors))
             router.isReportShown = false
-            host.settle()
+            waitForSocView(host.settle) { host.scrollY.map { abs($0 - before) < 1 } == true }
             #expect(router.socRouteRestoration === restoration && restoration.coresExpanded == true)
             #expect(restoration.coresPresentation == cores && restoration.usageLayout?.hasGPU == true)
             let restoredY = try #require(restoration.scrollY)
@@ -976,7 +976,7 @@ extension SerialTests {
             #expect(abs(expandedY - tallerViewportY) < 1, "a larger range must not retrigger the original target")
 
             router.navigate(to: Destination(.cpu, focus: .cpu))
-            host.settle()
+            waitForSocView(host.settle) { host.hoverViews == 1 && (host.scrollY ?? .infinity) < 40 }
             let usageY = try #require(restoration.scrollY)
             #expect(usageY < 40 && host.hoverViews == 1)
             #expect(restoration.usageLayout?.hasGPU == false)
@@ -1179,18 +1179,18 @@ extension SerialTests {
                 try #require(openOffset > 300)
                 try host.scroll(to: 0)
                 router.isReportShown = true
-                host.settle()
+                waitForSocView(host.settle) { host.stillViews == 1 }
                 #expect(host.stillViews == 1)
                 router.navigate(to: destination)
-                host.settle()
+                waitForSocView(host.settle) { host.stillViews == 0 && host.scrollY.map { abs($0 - openOffset) < 1 } == true }
                 let linkedOffset = try #require(host.scrollY)
                 #expect(host.stillViews == 0 && abs(linkedOffset - openOffset) < 1)
                 #expect(router.socRouteRestoration.pendingFocus(in: destination, serial: router.navigationSerial) == nil)
                 try host.scroll(to: 140)
                 router.isReportShown = true
-                host.settle()
+                waitForSocView(host.settle) { host.stillViews == 1 }
                 router.isReportShown = false
-                host.settle()
+                waitForSocView(host.settle) { host.stillViews == 0 && host.scrollY.map { abs($0 - 140) < 1 } == true }
                 let resumedOffset = try #require(host.scrollY)
                 #expect(abs(resumedOffset - 140) < 1 && host.stillViews == 0)
             }
@@ -1209,7 +1209,7 @@ extension SerialTests {
                 defer { host.close() }
                 #expect(router.homeScrollY == 0)
                 probe.value = 1
-                host.settle()
+                waitForSocView(host.settle) { router.homeScrollY > 140 }
                 #expect(router.homeScrollY > 140)
                 try host.scroll(to: 120)
                 probe.value = 0
