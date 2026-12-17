@@ -24,10 +24,14 @@ struct SocReadout: Equatable {
         let help: String           // the app's existing long thermal text
     }
     struct Power: Equatable {
-        let prefix: String?        // "Mac"; dropped when the bar is narrow and the state tag is visible
+        let prefix: String?        // "Whole Mac"; dropped when the bar is narrow and the state tag is visible
         let value: String          // "6.8 W" or "—"
         let help: String
+        let batteryStatus: String
         let available: Bool
+        let isCharging: Bool
+
+        var text: String { prefix.map { "\($0) · \(value)" } ?? value }
     }
 
     let temperature: Temperature?
@@ -46,9 +50,10 @@ struct SocReadout: Equatable {
     static var warmMarkerX: Double { markerX(celsius: CPULoad.socWarmC) }
 
     /// Shortening order (owner decision 2026-11-05): below 1000 pt the thermal segment shows the word only; below
-    /// 1000 pt with the state tag visible the power segment also loses its "Mac" prefix (the sub line then drops
+    /// 1000 pt with the state tag visible the power segment also loses its prefix (the sub line then drops
     /// "updates every N s" through `CPUPageModel`). The power segment is never dropped.
-    @MainActor static func make(socTempC: Int?, thermal: ThermalLevel?, powerW: Double?, narrow: Bool, tagVisible: Bool) -> SocReadout {
+    @MainActor static func make(socTempC: Int?, thermal: ThermalLevel?, powerW: Double?, narrow: Bool, tagVisible: Bool,
+                               batteryState: BatteryChargeState? = nil) -> SocReadout {
         var temperature: Temperature? = nil
         if let t = socTempC {
             let level = CPULoad.socLevel(t, thermal: thermal)
@@ -67,14 +72,17 @@ struct SocReadout: Equatable {
             }
             thermalSegment = Thermal(word: word, full: full, text: narrow ? word : full, step: step, tone: tone, help: help)
         }
-        let power: Power
-        if let w = powerW {
-            power = Power(prefix: (narrow && tagVisible) ? nil : L.socPowerPrefix,
-                          value: L.socWatts(fmtFixed(w, decimals: SocDisplay.powerDecimals)), help: L.socPowerLabel, available: true)
-        } else {
-            power = Power(prefix: (narrow && tagVisible) ? nil : L.socPowerPrefix,
-                          value: "—", help: L.socPowerUnavailable, available: false)
+        let batteryStatus: String
+        switch batteryState {
+        case nil, .other:
+            batteryStatus = L.socPowerBatteryUnknown
+        case let state?:
+            batteryStatus = L.socPowerBatteryState(state.localizedText)
         }
+        let power = Power(prefix: (narrow && tagVisible) ? nil : L.socPowerPrefix,
+                          value: powerW.map { L.socWatts(fmtFixed($0, decimals: SocDisplay.powerDecimals)) } ?? "—",
+                          help: powerW == nil ? L.socPowerUnavailable : L.socPowerHelp,
+                          batteryStatus: batteryStatus, available: powerW != nil, isCharging: batteryState == .charging)
         return SocReadout(temperature: temperature, thermal: thermalSegment, power: power)
     }
 }
@@ -112,8 +120,49 @@ struct SocLoadAverage: Equatable {
     /// 2 decimals each, "—" for all three when the reading is missing.
     @MainActor static func make(load: [Double]?) -> SocLoadAverage {
         guard let l = load, l.count == 3 else { return SocLoadAverage(one: "—", five: "—", fifteen: "—", available: false) }
-        return SocLoadAverage(one: fmtFixed(l[0], decimals: 2), five: fmtFixed(l[1], decimals: 2),
-                              fifteen: fmtFixed(l[2], decimals: 2), available: true)
+        let labels = l.map { SocUsageScale.validTaskAverage($0) ? fmtFixed($0, decimals: 2) : "—" }
+        return SocLoadAverage(one: labels[0], five: labels[1], fifteen: labels[2],
+                              available: l.contains(where: SocUsageScale.validTaskAverage))
+    }
+}
+
+enum SocUsageScale {
+    static func validTaskAverage(_ value: Double) -> Bool { value.isFinite && value >= 0 }
+
+    static func tasks(values: [Double], cores: Int) -> Int? {
+        guard let highest = values.filter(validTaskAverage).max(),
+              let ceiling = Int(exactly: highest.rounded(.up)) else { return nil }
+        let extent = max(cores, ceiling)
+        return extent > 0 ? extent : nil
+    }
+
+    static func validClientShare(_ value: Double) -> Bool { value.isFinite && (0...101).contains(value) }
+
+    static func clients(shares: [Double?]) -> Double? {
+        guard let highest = shares.compactMap({ $0 }).filter(validClientShare).max() else { return nil }
+        return [1, 10, 100, 101].first { $0 >= highest }
+    }
+
+    static func clientMarker(share: Double?, scale: Double?) -> Double? {
+        guard let share, validClientShare(share), (share * 10).rounded() > 0,
+              let scale, scale.isFinite, scale >= share else { return nil }
+        return share / scale
+    }
+}
+
+enum SocGroupSummary {
+    static func mean(_ loads: [Double?]) -> Double? {
+        guard !loads.isEmpty else { return nil }
+        var total = 0.0
+        for load in loads {
+            guard let load, load.isFinite, (0...100).contains(load) else { return nil }
+            total += load
+        }
+        return total / Double(loads.count)
+    }
+
+    static func wholePercent(_ mean: Double) -> Int {
+        Int(mean.rounded(.toNearestOrAwayFromZero))
     }
 }
 
@@ -201,11 +250,11 @@ struct SocGPUListModel: Equatable {
 
     /// "8 GPU cores · top by GPU", or "top by GPU" when the core count is unknown.
     @MainActor static func caption(coreCount: Int?) -> String {
-        coreCount.map { "\(L.socGPUCores($0)) · \(L.socTopByGPU)" } ?? L.socTopByGPU
+        coreCount.flatMap { $0 > 0 ? "\(L.socGPUCores($0)) · \(L.socTopByGPU)" : nil } ?? L.socTopByGPU
     }
 
     @MainActor static func row(_ r: GPUProcessRow) -> Row {
-        guard let share = r.sharePct else {
+        guard let share = r.sharePct, SocUsageScale.validClientShare(share) else {
             return Row(id: r.id, name: r.name, valueText: "—", muted: true, fraction: 0)
         }
         let text = fmtFixed(share, decimals: SocDisplay.shareDecimals)
@@ -239,6 +288,65 @@ struct SocChartSeries: Equatable {
     let state: SocChartState
     /// −2 min, −1 min, now.
     let xLabels: [String]
+    var timeline: [SocHistoryTimeline.Point] = []
+}
+
+enum SocHistoryTimeline {
+    struct Point: Equatable {
+        let sample: SocChartSample
+        let breakCPU: Bool
+        let breakGPU: Bool
+    }
+
+    static func points(cpu: [(Date, Double)], gpu: [(Date, Int?)], now: Date, interval: Int) -> [Point] {
+        let start = now.addingTimeInterval(-SocChartModel.windowSeconds)
+        func retained<Value>(_ input: [(Date, Value)]) -> [Date: Value] {
+            var indexed: [Date: Value] = [:]
+            for (date, value) in input where (start...now).contains(date) {
+                indexed.updateValue(value, forKey: date)
+            }
+            let dates = indexed.keys.sorted().suffix(AppModel.historyLimit)
+            return Dictionary(uniqueKeysWithValues: dates.map { ($0, indexed[$0]!) })
+        }
+        let cpuAt = retained(cpu), gpuAt = retained(gpu)
+        let gap = SocChartModel.gapIntervals * Double(max(1, interval))
+        var previous: SocChartSample?
+        return Set(cpuAt.keys).union(gpuAt.keys).sorted().map { date in
+            let sample = SocChartSample(t: date, cpu: cpuAt[date], gpu: (gpuAt[date] ?? nil).map(Double.init))
+            let longGap = previous.map { date.timeIntervalSince($0.t) > gap } ?? true
+            let point = Point(sample: sample,
+                              breakCPU: longGap || previous?.cpu == nil || sample.cpu == nil,
+                              breakGPU: longGap || previous?.gpu == nil || sample.gpu == nil)
+            previous = sample
+            return point
+        }
+    }
+
+    static func nearest(to time: Date, in points: [SocChartSample]) -> SocChartSample? {
+        points.min {
+            let a = abs($0.t.timeIntervalSince(time)), b = abs($1.t.timeIntervalSince(time))
+            return a == b ? $0.t < $1.t : a < b
+        }
+    }
+
+    /// A replaced sample at the same timestamp invalidates the pin too.
+    static func retainedPin(_ pin: SocChartSample?, in points: [SocChartSample]) -> SocChartSample? {
+        pin.flatMap { points.contains($0) ? $0 : nil }
+    }
+
+    enum PinMove { case previous, next, first, last }
+
+    static func movePin(_ pin: SocChartSample?, _ move: PinMove, in points: [SocChartSample]) -> SocChartSample? {
+        guard let last = points.indices.last else { return nil }
+        let index = pin.flatMap { points.firstIndex(of: $0) } ?? last
+        switch move {
+        case .previous: return points[max(0, index - 1)]
+        case .next: return points[min(last, index + 1)]
+        case .first: return points[0]
+        case .last: return points[last]
+        }
+    }
+
 }
 
 enum SocChartModel {
@@ -255,25 +363,26 @@ enum SocChartModel {
     @MainActor static func series(cpu: [(Date, Double)], gpu: [(Date, Int?)], now: Date, interval: Int) -> SocChartSeries {
         let start = now.addingTimeInterval(-windowSeconds)
         let maxGap = gapIntervals * Double(max(1, interval))
-        func inWindow(_ t: Date) -> Bool { t >= start && t <= now }
-        let cpuSamples = cpu.filter { inWindow($0.0) }.sorted { $0.0 < $1.0 }.map { (t: $0.0, v: Optional($0.1)) }
-        let gpuSamples = gpu.filter { inWindow($0.0) }.sorted { $0.0 < $1.0 }.map { (t: $0.0, v: $0.1.map(Double.init)) }
+        let timeline = SocHistoryTimeline.points(cpu: cpu, gpu: gpu, now: now, interval: interval)
+        let samples = timeline.map(\.sample)
+        let cpuSamples = samples.map { (t: $0.t, v: $0.cpu) }
+        let gpuSamples = samples.map { (t: $0.t, v: $0.gpu) }
 
-        let instants = Set(cpuSamples.map(\.t) + gpuSamples.map(\.t))
-        let cpuCount = cpuSamples.count
-        let gpuCount = gpuSamples.filter { $0.v != nil }.count
+        let hasCPU = samples.contains { $0.cpu != nil }
+        let hasGPU = samples.contains { $0.gpu != nil }
         let state: SocChartState
-        if instants.count < 2 { state = .collecting }
-        else if cpuCount == 0 && gpuCount == 0 { state = .unavailable }
-        else if gpuCount == 0 { state = .gpuMissing }
-        else if let oldest = instants.min(), oldest > start.addingTimeInterval(Double(max(1, interval))) { state = .partial }
+        if samples.count < 2 { state = .collecting }
+        else if !hasCPU && !hasGPU { state = .unavailable }
+        else if !hasGPU { state = .gpuMissing }
+        else if let oldest = samples.first?.t, oldest > start.addingTimeInterval(Double(max(1, interval))) { state = .partial }
         else { state = .full }
 
         return SocChartSeries(windowStart: start, windowEnd: now,
                               cpu: segments(cpuSamples, maxGap: maxGap, prefix: "cpu"),
                               gpu: segments(gpuSamples, maxGap: maxGap, prefix: "gpu"),
                               state: state,
-                              xLabels: [L.socChartMinus2, L.socChartMinus1, L.socChartNow])
+                              xLabels: [L.socChartMinus2, L.socChartMinus1, L.socChartNow],
+                              timeline: timeline)
     }
 
     /// Pure. `samples` sorted by time.
@@ -319,6 +428,7 @@ extension SocChartSeries {
     /// while the chart shows no marks (`.collecting`, `.unavailable`).
     var hoverSamples: [SocChartSample] {
         guard state != .collecting, state != .unavailable else { return [] }
+        if !timeline.isEmpty { return timeline.map(\.sample) }
         var cpuAt: [Date: Double] = [:], gpuAt: [Date: Double] = [:]
         for s in cpu { for p in s.points { cpuAt[p.t] = p.v } }
         for s in gpu { for p in s.points { gpuAt[p.t] = p.v } }
@@ -350,14 +460,66 @@ extension SocChartModel {
     }
 }
 
+/// The upper Usage region reads readiness while visible and retains the resulting layout.
+struct SocChartReadiness {
+    let collecting: Bool
+    let hasGPU: Bool
+
+    init(cpu: [(Date, Double)], gpu: [(Date, Int?)], now: Date) {
+        let window = now.addingTimeInterval(-SocChartModel.windowSeconds)...now
+        var first: Date?
+        var hasSecond = false
+        func record(_ date: Date) {
+            if let first { hasSecond = hasSecond || date != first }
+            else { first = date }
+        }
+        for (date, _) in cpu where window.contains(date) { record(date) }
+        var seenGPU = Set<Date>()
+        var validGPU = false
+        for (date, value) in gpu.reversed() where window.contains(date) && seenGPU.insert(date).inserted {
+            record(date)
+            if value != nil { validGPU = true }
+        }
+        collecting = !hasSecond
+        hasGPU = validGPU
+    }
+}
+
+/// Reuse the prepared series across width, motion and view updates for the same inputs.
+@MainActor
+final class SocChartCache {
+    private var cpu: [(Date, Double)] = []
+    private var gpu: [(Date, Int?)] = []
+    private var interval: Int?
+    private(set) var series: SocChartSeries?
+
+    func resolve(cpu: [(Date, Double)], gpu: [(Date, Int?)], now: Date, interval: Int) -> SocChartSeries {
+        let labels = [L.socChartMinus2, L.socChartMinus1, L.socChartNow]
+        if let series, series.windowEnd == now, series.xLabels == labels, self.interval == interval,
+           self.cpu.elementsEqual(cpu, by: ==), self.gpu.elementsEqual(gpu, by: ==) {
+            return series
+        }
+        let prepared = SocChartModel.series(cpu: cpu, gpu: gpu, now: now, interval: interval)
+        self.cpu = cpu
+        self.gpu = gpu
+        self.interval = interval
+        series = prepared
+        return prepared
+    }
+}
+
 extension AppModel {
-    /// The chart's series from the kept histories at the last sample time (`fixtureNow` under the visual fixture).
-    /// Read inside the chart card's body only, so it is evaluated once per tick (the card re-runs when `cpuHistory`
-    /// or `gpuHistory` change).
+    private var socChartTime: Date { now(or: gpuHistory.last?.0 ?? lastSampleAt) }
+
+    var socChartReadiness: SocChartReadiness {
+        SocChartReadiness(cpu: cpuHistory, gpu: gpuHistory, now: socChartTime)
+    }
+
+    /// Read by the mounted plot only.
     var socChartSeries: SocChartSeries {
         let sp = PerfSignposts.begin(PerfSignposts.cpuChartSeries)
         defer { sp.end() }
-        return SocChartModel.series(cpu: cpuHistory, gpu: gpuHistory, now: now(or: lastSampleAt),
-                                    interval: settings.fastIntervalSeconds)
+        return socChartCache.resolve(cpu: cpuHistory, gpu: gpuHistory, now: socChartTime,
+                                     interval: settings.fastIntervalSeconds)
     }
 }

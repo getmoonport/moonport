@@ -453,3 +453,179 @@ extension SerialTests {
         }
     }
 }
+
+extension SerialTests.StorageControllerTests {
+    @Test func submittedTrashReconcilesOnceAndAcceptsNewTrash() async {
+        let (controller, host, fake, _) = make { $0.storedSizes = FakeStorage.sizes(countedAt: self.t0 - 10) }
+        let old = overlay(controller)
+        var reads = 0, completions = 0
+        let actions = StorageTrashActions(count: { _ in }, empty: { done in done(.emptied); done(.emptied) })
+        controller.submitTrash(using: actions, requestDiskRead: { reads += 1 }) { _ in completions += 1 }
+        #expect(controller.trashPhase == .refreshing && reads == 1 && completions == 1)
+        #expect(host.mergeCalls == 0 && fake.sizesSaves.isEmpty)
+        #expect(overlay(controller).homeDirs == old.homeDirs && controller.trashFreedBytes == nil)
+        controller.submitTrash(using: actions, requestDiskRead: { reads += 1 }) { _ in completions += 1 }
+        controller.retryFolderCount()
+        controller.refreshNow()
+        fake.sizesResult?.homeDirs.removeAll { $0.path.hasSuffix("/.Trash") }
+        let fresh = DirSize(path: FileManager.default.homeDirectoryForCurrentUser.path + "/.Trash", bytes: 100)
+        fake.sizesResult?.homeDirs.append(fresh)
+        await controller.sizeCountTask?.value
+        #expect(fake.countTriggers == [.button] && host.mergeCalls == 1 && reads == 1 && completions == 1)
+        #expect(fake.sizesSaves.count == 1 && fake.sizesSaves.first?.homeDirs.last == fresh)
+        #expect(overlay(controller).homeDirs?.last == fresh && controller.trashPhase == .idle)
+    }
+
+    @Test func submittedTrashDiscardsAnOlderCountBeforeSavingOrMerging() async {
+        let (controller, host, fake, _) = make {
+            $0.storedSizes = FakeStorage.sizes(countedAt: self.t0 - 10)
+            $0.holdCount = true
+            $0.denied = Array(ProtectedLocations.table.prefix(3))
+        }
+        controller.reprobeProtectedLocations()
+        controller.refreshNow()
+        await settle { fake.countParked }
+        let old = controller.sizeCountTask
+        var reads = 0
+        controller.submitTrash(using: .init(count: { _ in }, empty: { $0(.emptied) }),
+                               requestDiskRead: { reads += 1 }) { _ in }
+        fake.denied = Array(fake.denied.prefix(2))
+        controller.reprobeProtectedLocations()
+        controller.retryFolderCount()
+        #expect(controller.isCountingSizes && fake.countTriggers.count == 1 && reads == 1)
+        fake.releaseCount()
+        await old?.value
+        await settle { fake.countTriggers.count == 2 }
+        #expect(host.mergeCalls == 0 && host.blockCalls == [quiet, quiet] && fake.sizesSaves.isEmpty)
+        #expect(overlay(controller).folderSizesCountedAt == t0 - 10)
+        fake.denied = []
+        fake.sizesResult?.homeDirs.removeAll { $0.path.hasSuffix("/.Trash") }
+        fake.releaseCount()
+        await controller.sizeCountTask?.value
+        #expect(host.mergeCalls == 1 && fake.sizesSaves.count == 1 && controller.fdaDenied.isEmpty)
+        #expect(fake.countTriggers == [.button, .button] && !controller.isCountingSizes)
+        #expect(overlay(controller).homeDirs?.contains { $0.path.hasSuffix("/.Trash") } == false)
+    }
+
+    @Test func diskAdviceUsesColdCacheAndIgnoresSmartOnlyWrites() async throws {
+        let (defaults, name) = makeIsolatedDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { removeIsolatedDefaults(defaults, name); try? FileManager.default.removeItem(at: dir) }
+        let cached = FakeStorage.sizes(countedAt: t0)
+        try FolderSizesCacheStore.save(cached, to: dir.appendingPathComponent("folder_sizes_cache.json"))
+        let model = AppModel(dataDirectory: dir, settings: AppSettings(defaults: defaults))
+        model.storage.presentation.lowPercent = 20
+        model.disk = DiskInfo(size: 250_000_000_000, avail: 30_000_000_000)
+        var recounted = cached
+        recounted.homeDirs.removeAll { $0.path.hasSuffix("/.Trash") }
+        recounted.countedAt = t0 + 60
+        model.storage.applyStorageActions(StorageTrashActions(count: { _ in }, empty: { _ in }),
+                                          count: { recounted }, install: {})
+        #expect(model.report.homeDirs == nil && model.report.homeCaches == nil)
+        let note = try #require(model.storageDisk.note)
+        #expect(note.contains(L.storageDownloads) && note.contains(L.storageCaches) && note.contains(L.storageTrashLabel))
+
+        let invalidated = Mutex(false)
+        withObservationTracking { _ = model.storageDisk.note } onChange: { invalidated.withLock { $0 = true } }
+        model.reportHost.write(\.smart, [SmartDisk(device: "internal", title: "Internal", status: .verified)])
+        #expect(!invalidated.withLock { $0 }, "A SMART write does not invalidate Disk advice")
+        #expect(model.storageDisk.note == note)
+
+        model.storage.refreshNow()
+        let count = try #require(model.storage.sizeCountTask)
+        await count.value
+        #expect(invalidated.withLock { $0 }, "The authoritative count invalidates Disk advice")
+        #expect(model.report.homeDirs == recounted.homeDirs)
+        let updated = try #require(model.storageDisk.note)
+        #expect(updated.contains(L.storageDownloads) && updated.contains(L.storageCaches))
+        #expect(!updated.contains(L.storageTrashLabel))
+    }
+
+    @Test func diskAdviceExcludesOnlyUnreconciledTrash() async throws {
+        let (defaults, name) = makeIsolatedDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { removeIsolatedDefaults(defaults, name); try? FileManager.default.removeItem(at: dir) }
+        let model = AppModel(dataDirectory: dir, settings: AppSettings(defaults: defaults))
+        let storage = model.storage
+        storage.presentation.lowPercent = 20
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var old = FakeStorage.sizes(countedAt: t0)
+        old.homeDirs = [DirSize(path: home + "/Downloads", bytes: 4_000_000_000),
+                        DirSize(path: home + "/.Trash", bytes: 2_000_000_000)]
+        old.homeCaches = DirSize(path: home + "/Library/Caches", bytes: 1_000_000_000)
+        storage.applyFixture(folderSizes: old)
+        var result: FolderSizes?
+        var reads = 0
+        let actions = StorageTrashActions(count: { _ in }, empty: { $0(.emptied) })
+        storage.applyStorageActions(actions, count: { result }, install: {})
+        func check(_ bytes: Int64?) {
+            for available: Int64 in [10_000_000_000, 30_000_000_000] {
+                model.disk = DiskInfo(size: 250_000_000_000, avail: available)
+                let note = model.storageDisk.note ?? ""
+                #expect(note.contains(L.storageDownloads) && note.contains(L.storageCaches))
+                #expect(note.contains(L.storageTrashLabel) == (bytes != nil))
+                if let bytes { #expect(note.contains(L.storageFreeItem(L.storageTrashLabel, fmtCapacity(bytes)))) }
+            }
+            model.disk?.avail = 120_000_000_000
+            #expect(model.storageDisk.note == nil)
+        }
+        storage.submitTrash(using: .init(count: { _ in }, empty: { $0(.cancelled) }), requestDiskRead: { reads += 1 }) { _ in }
+        check(2_000_000_000)
+        #expect(reads == 0 && !storage.isCountingSizes)
+        storage.refreshNow()
+        let obsolete = storage.sizeCountTask
+        storage.submitTrash(using: actions, requestDiskRead: { reads += 1 }) { _ in }
+        check(nil)
+        await obsolete?.value
+        await storage.sizeCountTask?.value
+        #expect(reads == 1 && storage.trashPhase == .stale && model.report.homeDirs == old.homeDirs)
+        check(nil)
+        result = old
+        result?.homeDirs[1].bytes = 3_000_000_000
+        storage.retryFolderCount()
+        #expect(storage.trashPhase == .refreshing)
+        check(nil)
+        await storage.sizeCountTask?.value
+        check(3_000_000_000)
+        result?.homeDirs.removeLast()
+        storage.submitTrash(using: actions, requestDiskRead: { reads += 1 }) { _ in }
+        check(nil)
+        await storage.sizeCountTask?.value
+        #expect(storage.trashPhase == .idle && model.report.homeDirs == result?.homeDirs)
+        check(nil)
+    }
+
+    @Test func reconciliationFailureIsStaleUntilRetry() async {
+        let (controller, host, fake, _) = make {
+            $0.storedSizes = FakeStorage.sizes(countedAt: self.t0 - 10)
+            $0.sizesResult = nil
+        }
+        controller.submitTrash(using: .init(count: { _ in }, empty: { $0(.emptied) }), requestDiskRead: {}) { _ in }
+        await controller.sizeCountTask?.value
+        #expect(controller.trashPhase == .stale && fake.sizesSaves.isEmpty && host.mergeCalls == 1)
+        #expect(overlay(controller).homeDirs == fake.storedSizes?.homeDirs)
+        #expect(host.blockCalls.last == .fail(.folders, .noReading))
+        fake.sizesResult = FakeStorage.sizes(countedAt: t0)
+        controller.retryFolderCount()
+        #expect(controller.trashPhase == .refreshing)
+        await controller.sizeCountTask?.value
+        #expect(controller.trashPhase == .idle && fake.sizesSaves.count == 1 && host.mergeCalls == 2)
+    }
+
+    @Test func stopInvalidatesBothPendingAndFreshReconciliation() async {
+        for pending in [false, true] {
+            let (controller, host, fake, _) = make { $0.holdCount = true }
+            if pending { controller.refreshNow() }
+            controller.submitTrash(using: .init(count: { _ in }, empty: { $0(.emptied) }), requestDiskRead: {}) { _ in }
+            await settle { fake.countParked }
+            let running = controller.sizeCountTask
+            controller.stop()
+            fake.releaseCount()
+            await running?.value
+            #expect(controller.trashPhase == .idle && !controller.isCountingSizes)
+            #expect(fake.sizesSaves.isEmpty && host.mergeCalls == 0 && fake.countTriggers == [.button])
+        }
+    }
+}

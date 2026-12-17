@@ -2,7 +2,7 @@
 // SOC-DETAILS Stage 3 (D9, design 7.6 / 7.9): the SoC chart hover (one rule, one marker per series, a three-line tooltip)
 // as Core Animation layers over the Swift Charts image, so a pointer move never touches the chart (gpu-per-frame).
 // Surface and markers are rendered once per appearance/scale by ImageRenderer; the text is drawn with Core Text once per
-// sample change. Positions are instant; appear and leave are opacity only, 0.12 s (Reduce Motion plays the same fade).
+// sample change. The tooltip pops and slides like History, with a fade under Reduce Motion.
 // A separate file from HistoryHoverView on purpose (D24): two markers, three lines, an 80 pt box and a placement by the
 // topmost marker. The pure snap (`HistoryHoverMath.nearestIndex`) and `HistoryHoverArt.render` are shared.
 
@@ -18,24 +18,30 @@ struct SocChartHoverFrame: Equatable {
     /// Absolute overlay-space y of the CPU / GPU marker of every sample, nil where that series has no value.
     let cpuYs: [CGFloat?]
     let gpuYs: [CGFloat?]
+
+    func contains(_ point: CGPoint) -> Bool {
+        plot.contains(point)
+    }
+
+    /// The sample nearest to the pointer within the visible plot, including the gap between lanes.
+    func snapIndex(at point: CGPoint, bounds: CGRect, visibleRect: CGRect) -> Int? {
+        guard contains(point), HistoryHoverMath.isOverChart(point, bounds: bounds, visibleRect: visibleRect) else { return nil }
+        return HistoryHoverMath.nearestIndex(xs: xs, x: point.x)
+    }
 }
 
 /// Pure placement of the tooltip (unit-tested in `SocChartHoverTests`). All values are in overlay coordinates, y down.
 enum SocChartHoverPlacement {
     static let boxSize = CGSize(width: 168, height: 80)
-    static let gap: CGFloat = 14
-    static let flipShare: CGFloat = 0.38
 
-    /// Top-left of the tooltip box: centred on the rule at `x`, clamped to the plot horizontally; `gap` above the
-    /// topmost marker, flipped `gap` below it when that marker is in the top `flipShare` of the plot (design 7.6).
-    /// Without a marker the tooltip sits at the middle of the plot.
-    static func tooltipOrigin(x: CGFloat, markerYs: [CGFloat], plot: CGRect, boxSize: CGSize = SocChartHoverPlacement.boxSize,
-                              gap: CGFloat = SocChartHoverPlacement.gap,
-                              flipShare: CGFloat = SocChartHoverPlacement.flipShare) -> CGPoint {
-        let top = markerYs.min() ?? plot.midY
-        let left = min(max(plot.minX, x - boxSize.width / 2), max(plot.minX, plot.maxX - boxSize.width))
-        let below = plot.height > 0 && (top - plot.minY) < plot.height * flipShare
-        return CGPoint(x: left, y: below ? top + gap : top - gap - boxSize.height)
+    @MainActor static func tooltipOrigin(x: CGFloat, markerYs: [CGFloat], plot: CGRect, boxSize: CGSize = Self.boxSize,
+                              overlay: CGRect? = nil) -> CGPoint {
+        let point = CGPoint(x: x - plot.minX, y: (markerYs.min() ?? plot.midY) - plot.minY)
+        let origin = ChartGeometry.tooltipOrigin(point: point, plot: plot.size, size: boxSize, gap: HistoryHoverArt.gap)
+        let verticalBounds = plot.height < boxSize.height ? overlay ?? plot : plot
+        let top = min(max(verticalBounds.minY, plot.minY + origin.y),
+                      max(verticalBounds.minY, verticalBounds.maxY - boxSize.height))
+        return CGPoint(x: plot.minX + origin.x, y: top)
     }
 }
 
@@ -44,16 +50,26 @@ struct SocChartHoverLayer: NSViewRepresentable {
     let samples: [SocChartSample]
     let reduceMotion: Bool
     let initialHover: Int?
+    var pinInitialHover = true
+    var now: Date? = nil
+    var includeGPU = true
+    var interactions: SocPageInteractions? = nil
+    var tracksPointer = true
+    var animatesPointer = true
 
     func makeNSView(context: Context) -> SocChartHoverView {
         let v = SocChartHoverView()
-        v.update(frame: frame, samples: samples, reduceMotion: reduceMotion, initialHover: initialHover)
+        updateNSView(v, context: context)
         return v
     }
 
     func updateNSView(_ nsView: SocChartHoverView, context: Context) {
-        nsView.update(frame: frame, samples: samples, reduceMotion: reduceMotion, initialHover: initialHover)
+        nsView.update(frame: frame, samples: samples, reduceMotion: reduceMotion, initialHover: initialHover,
+                      pinInitialHover: pinInitialHover, now: now, includeGPU: includeGPU, interactions: interactions,
+                      tracksPointer: tracksPointer, animatesPointer: animatesPointer)
     }
+
+    static func dismantleNSView(_ nsView: SocChartHoverView, coordinator: ()) { nsView.detach() }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SocChartHoverView, context: Context) -> CGSize? {
         func finite(_ v: CGFloat?) -> CGFloat {
@@ -75,7 +91,7 @@ enum SocChartHoverArt {
     /// Box 168 × 80, radius 16, `overlay` fill (no blur), rims and the pop shadow of the History tooltip; padded by the
     /// shadow's reach (`HistoryHoverArt.surfacePad`).
     static func surface(p: HistoryHoverArt.Palette, appearance: NSAppearance, width: CGFloat = SocChartHoverPlacement.boxSize.width) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         let box = CGSize(width: width, height: SocChartHoverPlacement.boxSize.height)
         return Color.clear
             .frame(width: box.width, height: box.height)
@@ -126,6 +142,7 @@ final class SocChartHoverTextLayer: CALayer {
     private var text: SocChartTooltipText?
     private var names: (cpu: String, gpu: String) = ("", "")
     private var colors: Colors?
+    private var showsGPU = true
 
     override init() { super.init() }
 
@@ -135,6 +152,7 @@ final class SocChartHoverTextLayer: CALayer {
             text = o.text
             names = o.names
             colors = o.colors
+            showsGPU = o.showsGPU
         }
     }
 
@@ -142,10 +160,11 @@ final class SocChartHoverTextLayer: CALayer {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     /// Sets the content and marks the layer for one redraw (at the next commit).
-    func set(text: SocChartTooltipText, cpuName: String, gpuName: String, colors: Colors, scale: CGFloat) {
+    func set(text: SocChartTooltipText, cpuName: String, gpuName: String, colors: Colors, scale: CGFloat, showsGPU: Bool) {
         self.text = text
         self.names = (cpuName, gpuName)
         self.colors = colors
+        self.showsGPU = showsGPU
         contentsScale = scale
         setNeedsDisplay()
     }
@@ -159,9 +178,10 @@ final class SocChartHoverTextLayer: CALayer {
         func w(_ s: String, _ f: NSFont) -> CGFloat {
             CGFloat(CTLineGetTypographicBounds(line(s, font: f, color: CGColor(gray: 0, alpha: 1)), nil, nil, nil))
         }
-        return SocChartHoverArt.boxWidth(
+        let rows = SocChartHoverArt.boxWidth(
             labelWidths: [w(cpuName, nameFont), w(gpuName, nameFont)],
             valueWidths: [w(text.cpu, valueFont), w(text.gpu, valueFont)])
+        return max(rows, (w(text.time, timeFont) + 2 * insetX).rounded(.up))
     }
 
     private static func line(_ s: String, font: NSFont, color: CGColor) -> CTLine {
@@ -178,7 +198,7 @@ final class SocChartHoverTextLayer: CALayer {
         let h = bounds.height, w = bounds.width
         let timeFont = Self.timeFont, nameFont = Self.nameFont, valueFont = Self.valueFont
         let timeBox = timeFont.ascender - timeFont.descender + timeFont.leading
-        let stack = timeBox + Self.spacing + Self.rowHeight + Self.spacing + Self.rowHeight
+        let stack = timeBox + (Self.spacing + Self.rowHeight) * (showsGPU ? 2 : 1)
         let top = (h - stack) / 2                                // y-down distance from the layer's top edge
         let px = max(contentsScale, 1)
         func snap(_ v: CGFloat) -> CGFloat { (v * px).rounded() / px }
@@ -202,7 +222,7 @@ final class SocChartHoverTextLayer: CALayer {
         draw(Self.line(text.time, font: timeFont, color: colors.muted), x: Self.insetX,
              baseline: snap(top + timeFont.ascender))
         var rowTop = top + timeBox + Self.spacing
-        for r in rows {
+        for r in rows.prefix(showsGPU ? 2 : 1) {
             // Swatch: 8 × 8, radius 2.5, centred on the row.
             let sy = rowTop + (Self.rowHeight - Self.swatch) / 2
             let sRect = CGRect(x: Self.insetX, y: yDown ? sy : h - sy - Self.swatch, width: Self.swatch, height: Self.swatch)
@@ -236,7 +256,13 @@ final class SocChartHoverView: NSView {
     private static let popScale: CGFloat = 0.9
 
     override var isFlipped: Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let location = convert(point, from: superview)
+        guard pointerEnabled, snapIndex(at: location) != nil else { return nil }
+        return self
+    }
+
+    override var acceptsFirstResponder: Bool { pointerEnabled && !samples.isEmpty }
 
     private let rule = CALayer()
     private let markerCPU = CALayer()
@@ -245,15 +271,28 @@ final class SocChartHoverView: NSView {
     private var frameData: SocChartHoverFrame?
     /// The plot rectangle last received, read by `SocChartLayoutTests`.
     var plotRect: CGRect? { frameData?.plot }
+    var pinnedSample: SocChartSample? { pin }
     private var samples: [SocChartSample] = []
     private var reduceMotion = false
-    private var initialHover: Int?
+    private var seeded = false
+    private var pin: SocChartSample?
+    private var tracksPointer = true
+    private var animatesPointer = true
+    private var keyLost = false
+    private var pointerEnabled: Bool { tracksPointer && !keyLost }
+    private var now: Date?
+    private var includeGPU = true
+    private var holdHelp = ""
+    private weak var interactions: SocPageInteractions?
+    private var down: CGPoint?
     private var hovered: Int?
 
     /// The current session's container, its surface image layer and its current text layer.
     private var tooltip: CALayer?
     private var surfaceLayer: CALayer?
     private var textLayer: SocChartHoverTextLayer?
+    private weak var exitingTooltip: CALayer?
+    private weak var fadingText: CALayer?
 
     private var colors: SocChartHoverTextLayer.Colors?
     private var renderedName: NSAppearance.Name?
@@ -263,6 +302,12 @@ final class SocChartHoverView: NSView {
     private var boxWidth = SocChartHoverPlacement.boxSize.width
     private var boxSize: CGSize { CGSize(width: boxWidth, height: SocChartHoverPlacement.boxSize.height) }
     private var trackingArea: NSTrackingArea?
+    private var keyObservers: [NSObjectProtocol] = []
+
+    var hasPointerTracking: Bool { trackingArea != nil }
+    var hoverAnimationCount: Int {
+        [tooltip, textLayer, exitingTooltip, fadingText].compactMap { $0?.animationKeys()?.count }.reduce(0, +)
+    }
 
     /// Offscreen snapshots have no window and render at 2x (`SnapshotSupport.swift`).
     private var scale: CGFloat { window?.backingScaleFactor ?? 2 }
@@ -270,6 +315,9 @@ final class SocChartHoverView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityIdentifier("soc-chart-inspect")
         layerContentsRedrawPolicy = .never
         layer?.masksToBounds = false
         rule.allowsEdgeAntialiasing = true
@@ -294,22 +342,58 @@ final class SocChartHoverView: NSView {
     // MARK: Updates from SwiftUI
 
     func update(frame newFrame: SocChartHoverFrame?, samples newSamples: [SocChartSample], reduceMotion newReduce: Bool,
-                initialHover newInitial: Int?) {
+                initialHover: Int?, pinInitialHover: Bool = true, now: Date? = nil, includeGPU: Bool = true,
+                interactions: SocPageInteractions? = nil, tracksPointer: Bool = true, animatesPointer: Bool = true) {
+        if reduceMotion != newReduce || self.animatesPointer && !animatesPointer { cancelMotion() }
         reduceMotion = newReduce
-        let layoutChanged = newFrame != frameData || newSamples != samples
-        let initialChanged = newInitial != initialHover
+        self.animatesPointer = animatesPointer
+        let trackingChanged = self.tracksPointer != tracksPointer || samples.isEmpty != newSamples.isEmpty
+        if self.tracksPointer && !tracksPointer {
+            down = nil
+            _ = clearInspection()
+        }
+        if !self.tracksPointer && tracksPointer {
+            keyLost = window?.isVisible == true && window?.isKeyWindow != true
+        }
+        self.tracksPointer = tracksPointer
+        let currentHelp = L.socChartHold
+        let languageChanged = holdHelp != currentHelp
+        holdHelp = currentHelp
+        let layoutChanged = newFrame != frameData || newSamples != samples || languageChanged || self.now != now
+            || self.includeGPU != includeGPU
         frameData = newFrame
         samples = newSamples
-        initialHover = newInitial
-        if layoutChanged {
-            relayout()
-        } else if initialChanged, hovered == nil || pointerLocation() == nil {
-            setHover(validIndex(newInitial), animated: false)
+        self.now = now
+        self.includeGPU = includeGPU
+        self.interactions = interactions
+        if tracksPointer { interactions?.chartEscape = { [weak self] in
+            guard let self, self.pointerEnabled else { return false }
+            return self.clearInspection()
+        } }
+        else { interactions?.chartEscape = nil }
+        setAccessibilityElement(tracksPointer)
+        var transientSeed: Int?
+        if !seeded, let initialHover, validIndex(initialHover) != nil {
+            if pinInitialHover { pin = samples[initialHover] }
+            else { transientSeed = initialHover }
+            seeded = true
+        } else {
+            pin = SocHistoryTimeline.retainedPin(pin, in: samples)
+        }
+        setAccessibilityLabel(includeGPU ? L.socChartTitle : L.socChartCPU)
+        setAccessibilityHelp("\(L.socChartKeys) \(L.socChartHold)")
+        setAccessibilityValue(pin.map(spokenSample) ?? "")
+        if layoutChanged { relayout() }
+        if let transientSeed { setHover(transientSeed, animated: false) }
+        if trackingChanged {
+            observeKeyWindow()
+            updateTrackingAreas()
         }
     }
 
     private func validIndex(_ i: Int?) -> Int? {
-        guard let i, let f = frameData, i >= 0, i < f.xs.count, f.xs.count == samples.count,
+        guard let i, let f = frameData, f.plot.width > 0, f.plot.height > 0,
+              i >= 0, i < f.xs.count, f.xs.count == samples.count,
               f.cpuYs.count == samples.count, f.gpuYs.count == samples.count else { return nil }
         return i
     }
@@ -320,16 +404,13 @@ final class SocChartHoverView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         rule.bounds = CGRect(x: 0, y: 0, width: 1, height: frameData?.plot.height ?? 0)
-        removeTooltipNow()
-        hovered = nil
-        rule.isHidden = true
-        markerCPU.isHidden = true
-        markerGPU.isHidden = true
         CATransaction.commit()
-        if let p = pointerLocation() {
-            hover(at: p, animated: false)
+        if let pin, let index = samples.firstIndex(of: pin) {
+            setHover(index, animated: false)
+        } else if let p = pointerLocation() {
+            setHover(snapIndex(at: p), animated: false)
         } else {
-            setHover(validIndex(initialHover), animated: false)
+            setHover(nil, animated: false)
         }
     }
 
@@ -377,6 +458,9 @@ final class SocChartHoverView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if renderedName != nil || hovered != nil { ensureImages() }
+        keyLost = window?.isVisible == true && window?.isKeyWindow != true
+        observeKeyWindow()
+        updateTrackingAreas()
     }
 
     /// The surface image for a box `width`, rendered on the first use of that width.
@@ -392,43 +476,205 @@ final class SocChartHoverView: NSView {
     /// One redraw of `t` for sample `i` (at the next commit).
     private func configure(_ t: SocChartHoverTextLayer, index i: Int) {
         guard let c = colors, i < samples.count else { return }
-        t.set(text: SocChartModel.tooltipText(samples[i]), cpuName: L.commonCPU, gpuName: L.commonGPU, colors: c, scale: scale)
+        t.set(text: tooltipText(samples[i]), cpuName: L.commonCPU, gpuName: L.commonGPU, colors: c, scale: scale,
+              showsGPU: includeGPU)
     }
 
     // MARK: Pointer
 
+    private func observeKeyWindow() {
+        stopObservingKeyWindow()
+        guard tracksPointer, let window else { return }
+        for name in [NSWindow.didResignKeyNotification, NSWindow.didBecomeKeyNotification] {
+            keyObservers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.keyLost = name == NSWindow.didResignKeyNotification
+                    if self.keyLost {
+                        self.down = nil
+                        _ = self.clearInspection()
+                    }
+                    self.updateTrackingAreas()
+                }
+            })
+        }
+    }
+
+    private func stopObservingKeyWindow() {
+        for observer in keyObservers { NotificationCenter.default.removeObserver(observer) }
+        keyObservers.removeAll()
+    }
+
+    private func cancelMotion() {
+        tooltip?.removeAllAnimations()
+        textLayer?.removeAllAnimations()
+        for layer in [exitingTooltip, fadingText] {
+            layer?.removeAllAnimations()
+            layer?.removeFromSuperlayer()
+        }
+        exitingTooltip = nil
+        fadingText = nil
+    }
+
+    private func setTracking(for active: Bool) {
+        if active {
+            if trackingArea == nil {
+                let area = NSTrackingArea(rect: .zero,
+                                          options: [.mouseMoved, .mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+                                          owner: self, userInfo: nil)
+                addTrackingArea(area)
+                trackingArea = area
+            }
+        } else if let trackingArea {
+            removeTrackingArea(trackingArea)
+            self.trackingArea = nil
+        }
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let a = trackingArea { removeTrackingArea(a) }
-        let a = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
-                               owner: self, userInfo: nil)
-        addTrackingArea(a)
-        trackingArea = a
+        let active = pointerEnabled && !samples.isEmpty && !visibleRect.isEmpty && window != nil
+        setTracking(for: active)
+        guard active else {
+            if visibleRect.isEmpty { cancelMotion() }
+            return
+        }
         // D9: AppKit calls this after scrolls and layout changes; keep the rule under a resting pointer (jump, no slide, as History).
+        if pin != nil { return }
         if let p = pointerLocation() {
             hover(at: p, animated: false)
-        } else if hovered != nil && initialHover == nil {
+        } else if hovered != nil {
             setHover(nil, animated: false)
         }
     }
 
-    override func mouseEntered(with event: NSEvent) { hover(at: convert(event.locationInWindow, from: nil), animated: true) }
-    override func mouseMoved(with event: NSEvent) { hover(at: convert(event.locationInWindow, from: nil), animated: true) }
-    override func mouseExited(with event: NSEvent) { setHover(nil, animated: true) }
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseMoved(with event: NSEvent) {
+        if pointerEnabled, pin == nil { hover(at: convert(event.locationInWindow, from: nil), animated: animatesPointer) }
+    }
+    override func mouseExited(with event: NSEvent) {
+        if pointerEnabled, pin == nil { setHover(nil, animated: animatesPointer) }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if pointerEnabled, snapIndex(at: point) != nil {
+            window?.makeFirstResponder(self)
+            down = point
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        defer { down = nil }
+        guard pointerEnabled, let down, frameData?.contains(point) == true, visibleRect.contains(point),
+              hypot(point.x - down.x, point.y - down.y) <= 5, let index = snapIndex(at: point) else { return }
+        togglePin(index: index)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if let down, hypot(point.x - down.x, point.y - down.y) > 5 { self.down = nil }
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        focusRingType = NSApp.currentEvent?.type == .keyDown ? .exterior : .none
+        return super.becomeFirstResponder()
+    }
+
+    override func resignFirstResponder() -> Bool {
+        down = nil
+        _ = clearInspection()
+        return super.resignFirstResponder()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard pointerEnabled, event.modifierFlags.intersection([.command, .option, .control]).isEmpty else {
+            super.keyDown(with: event)
+            return
+        }
+        switch event.specialKey {
+        case .leftArrow: move(.previous)
+        case .rightArrow: move(.next)
+        case .home: move(.first)
+        case .end: move(.last)
+        default:
+            switch event.charactersIgnoringModifiers {
+            case "\r", " ": togglePin(index: hovered ?? samples.indices.last)
+            case "\u{1b}" where clearInspection(): break
+            default: super.keyDown(with: event)
+            }
+        }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard pointerEnabled, !samples.isEmpty else { return false }
+        togglePin(index: hovered ?? samples.indices.last)
+        return true
+    }
+
+    private func move(_ direction: SocHistoryTimeline.PinMove) {
+        let inspection = pin ?? hovered.map { samples[$0] }
+        commitPin(SocHistoryTimeline.movePin(inspection, direction, in: samples), announce: true)
+    }
+
+    private func togglePin(index: Int?) {
+        if pin != nil { _ = clearInspection() }
+        else if let index { commitPin(samples[index], announce: true) }
+    }
+
+    private func commitPin(_ value: SocChartSample?, announce: Bool) {
+        pin = value
+        let spoken = value.map(spokenSample)
+        setAccessibilityValue(spoken ?? "")
+        setHover(value.flatMap { samples.firstIndex(of: $0) }, animated: false)
+        if announce, let spoken, window != nil {
+            NSAccessibility.post(element: self, notification: .announcementRequested,
+                                 userInfo: [.announcement: spoken, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        }
+    }
+
+    private func tooltipText(_ sample: SocChartSample) -> SocChartTooltipText {
+        let reading = SocChartModel.tooltipText(sample)
+        let age = max(0, Int((now ?? sample.t).timeIntervalSince(sample.t).rounded()))
+        let title = [pin == nil ? nil : L.socChartPinned, L.socSampleAge(age)].compactMap { $0 }.joined(separator: " · ")
+        return SocChartTooltipText(time: title, cpu: reading.cpu, gpu: reading.gpu,
+                                   cpuAbsent: reading.cpuAbsent, gpuAbsent: reading.gpuAbsent)
+    }
+
+    private func spokenSample(_ sample: SocChartSample) -> String {
+        let text = tooltipText(sample)
+        return ([text.time, "\(L.commonCPU) \(text.cpuAbsent ? L.socUnavailable : text.cpu)"]
+                + (includeGPU ? ["\(L.commonGPU) \(text.gpuAbsent ? L.socUnavailable : text.gpu)"] : []))
+            .joined(separator: " · ")
+    }
+
+    @discardableResult
+    private func clearInspection() -> Bool {
+        let hadReading = pin != nil || hovered != nil
+        commitPin(nil, announce: false)
+        return hadReading
+    }
+
+    func detach() {
+        tracksPointer = false
+        stopObservingKeyWindow()
+        interactions?.chartEscape = nil
+        setTracking(for: false)
+        down = nil
+        _ = clearInspection()
+    }
 
     /// The pointer in view coordinates when it is over the visible part of this view in the active app.
     private func pointerLocation() -> CGPoint? {
-        guard let w = window, NSApp.isActive else { return nil }
+        guard pointerEnabled, let w = window, NSApp.isActive else { return nil }
         let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
-        return HistoryHoverMath.isOverChart(p, bounds: bounds, visibleRect: visibleRect) ? p : nil
+        return snapIndex(at: p) != nil ? p : nil
     }
 
-    /// The sample nearest to the pointer. The pointer x is clamped to the plot, so the hover stays over the margins
-    /// and the axis strip while the pointer is inside the view (as History).
     private func snapIndex(at p: CGPoint) -> Int? {
-        guard let f = frameData, !f.xs.isEmpty, f.xs.count == samples.count else { return nil }
-        let x = min(max(p.x, f.plot.minX), f.plot.maxX)
-        return HistoryHoverMath.nearestIndex(xs: f.xs, x: x)
+        guard let f = frameData, f.xs.count == samples.count else { return nil }
+        return f.snapIndex(at: p, bounds: bounds, visibleRect: visibleRect)
     }
 
     private func hover(at p: CGPoint, animated: Bool) {
@@ -443,6 +689,7 @@ final class SocChartHoverView: NSView {
     private func setHover(_ requested: Int?, animated: Bool) {
         let n = validIndex(requested)
         let old = hovered
+        if !animated { cancelMotion() }
         hovered = n
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -475,21 +722,15 @@ final class SocChartHoverView: NSView {
 
     /// Box width of sample `i` (it varies with the values, unlike History's constant width).
     private func width(of i: Int) -> CGFloat {
-        SocChartHoverTextLayer.boxWidth(text: SocChartModel.tooltipText(samples[i]), cpuName: L.commonCPU, gpuName: L.commonGPU)
+        let estimate = SocChartHoverTextLayer.boxWidth(text: tooltipText(samples[i]), cpuName: L.commonCPU, gpuName: L.commonGPU)
+        return bounds.width > 0 ? min(estimate, bounds.width) : estimate
     }
 
     private func tooltipCentre(_ i: Int, box: CGSize) -> CGPoint {
         guard let f = frameData else { return .zero }
         let ys = [f.cpuYs[i], f.gpuYs[i]].compactMap { $0 }
-        let o = SocChartHoverPlacement.tooltipOrigin(x: f.xs[i], markerYs: ys, plot: f.plot, boxSize: box)
-        return CGPoint(x: o.x + box.width / 2, y: o.y + box.height / 2)
-    }
-
-    private func removeTooltipNow() {
-        tooltip?.removeFromSuperlayer()
-        tooltip = nil
-        surfaceLayer = nil
-        textLayer = nil
+        let origin = SocChartHoverPlacement.tooltipOrigin(x: f.xs[i], markerYs: ys, plot: f.plot, boxSize: box, overlay: bounds)
+        return CGPoint(x: origin.x + box.width / 2, y: origin.y + box.height / 2)
     }
 
     // MARK: Tooltip layers
@@ -543,10 +784,9 @@ final class SocChartHoverView: NSView {
         return a
     }
 
-    /// The pop spring on scale, opacity and an additive position: `reversed` runs it 1 -> 0.9 / 1 -> 0 / 0 -> start.
-    private func popSpring(_ c: CALayer, reversed: Bool) -> [CABasicAnimation] {
+    /// The shared spring about the box centre.
+    private func popSpring(reversed: Bool) -> [CABasicAnimation] {
         let s = DS3Motion.popInSpring
-        let start = HistoryHoverMath.popInStart(centre: c.position, anchor: c.position, scale: Self.popScale)
         func spring(_ keyPath: String, _ from: Any, _ to: Any) -> CASpringAnimation {
             let a = CASpringAnimation(keyPath: keyPath)
             a.fromValue = reversed ? to : from
@@ -559,18 +799,18 @@ final class SocChartHoverView: NSView {
         }
         let scaleAnim = spring("transform.scale", Self.popScale, 1.0)
         let opacityAnim = spring("opacity", 0.0, 1.0)
-        let posAnim = spring("position", NSValue(point: start), NSValue(point: .zero))
-        posAnim.isAdditive = true
-        return [scaleAnim, opacityAnim, posAnim]
+        return [scaleAnim, opacityAnim]
     }
 
     private func popIn(index i: Int, animated: Bool) {
+        exitingTooltip?.removeFromSuperlayer()
+        exitingTooltip = nil
         let c = makeTooltip(index: i)
         guard animated else { return }
         if reduceMotion {
-            c.add(fade(from: 0, to: 1, duration: Self.fadeDuration), forKey: nil)
+            c.add(fade(from: 0, to: 1, duration: Self.fadeDuration), forKey: "opacity")
         } else {
-            for a in popSpring(c, reversed: false) { c.add(a, forKey: nil) }
+            for a in popSpring(reversed: false) { c.add(a, forKey: a.keyPath) }
         }
     }
 
@@ -584,24 +824,29 @@ final class SocChartHoverView: NSView {
         let shown = c.presentation()
         let fromOpacity = shown?.opacity ?? c.opacity
         let fromScale = (shown?.value(forKeyPath: "transform.scale") as? CGFloat) ?? 1
+        let fromPosition = shown?.position ?? c.position
+        exitingTooltip = c
         CATransaction.begin()
+        CATransaction.setDisableActions(true)
         CATransaction.setCompletionBlock { c.removeFromSuperlayer() }
+        c.removeAllAnimations()
+        c.position = fromPosition
         c.opacity = 0
         if !reduceMotion { c.setValue(Self.popScale, forKeyPath: "transform.scale") }
         if reduceMotion {
-            c.add(fade(from: fromOpacity, to: 0, duration: Self.fadeDuration), forKey: nil)
+            c.add(fade(from: fromOpacity, to: 0, duration: Self.fadeDuration), forKey: "opacity")
         } else {
-            let anims = popSpring(c, reversed: true)
+            let anims = popSpring(reversed: true)
             anims[0].fromValue = fromScale
             anims[1].fromValue = fromOpacity
-            for a in anims { c.add(a, forKey: nil) }
+            for a in anims { c.add(a, forKey: a.keyPath) }
         }
         CATransaction.commit()
     }
 
     private func slide(to i: Int, animated: Bool) {
         guard let c = tooltip, let s = surfaceLayer else { popIn(index: i, animated: animated); return }
-        let from = c.position
+        let from = c.presentation()?.position ?? c.position
         let newWidth = width(of: i)
         boxWidth = newWidth
         let box = boxSize
@@ -628,14 +873,18 @@ final class SocChartHoverView: NSView {
             a.toValue = NSValue(point: .zero)
             a.duration = Self.slideDuration
             a.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            c.add(a, forKey: nil)
+            c.add(a, forKey: "position")
         }
+        fadingText?.removeFromSuperlayer()
+        fadingText = nil
         if animate && Self.textFade {
-            newText.add(fade(from: 0, to: 1, duration: Self.fadeDuration), forKey: nil)
+            newText.add(fade(from: 0, to: 1, duration: Self.fadeDuration), forKey: "opacity")
+            fadingText = old
             CATransaction.begin()
             CATransaction.setCompletionBlock { old?.removeFromSuperlayer() }
+            let fromOpacity = old?.presentation()?.opacity ?? old?.opacity ?? 1
             old?.opacity = 0
-            old?.add(fade(from: 1, to: 0, duration: Self.fadeDuration), forKey: nil)
+            old?.add(fade(from: fromOpacity, to: 0, duration: Self.fadeDuration), forKey: "opacity")
             CATransaction.commit()
         } else {
             old?.removeFromSuperlayer()

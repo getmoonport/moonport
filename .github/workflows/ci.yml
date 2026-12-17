@@ -40,7 +40,38 @@ jobs:
           "${{ github.event.pull_request.head.sha }}"
           origin/main
 
+  pr-scope:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      scope: ${{ steps.classify.outputs.scope }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify the PR with the base commit's policy
+        id: classify
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # The introducing PR and branches without the helper get a full build.
+          scope=full
+          helper="$RUNNER_TEMP/pr_scope.py"
+          if [[ "$BASE" =~ ^[0-9a-fA-F]{40}$ ]] &&
+             git show "$BASE:.github/scripts/pr_scope.py" >"$helper" &&
+             result="$(python3 -I -B "$helper" "$BASE" "$HEAD")" &&
+             [[ "$result" == docs ]]; then
+            scope=docs
+          fi
+          echo "scope=$scope" >>"$GITHUB_OUTPUT"
+
   build-and-check:
+    needs: pr-scope
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'docs') }}
     # Same runner and Xcode as release.yml, via the shared select-xcode action: the one
     # pinned Xcode (the pin lives in the action), so CI builds with the toolchain the
     # release uses.
@@ -73,6 +104,9 @@ jobs:
         # The test step below reuses this build via --skip-build and never compiles.
         run: tools/check-warnings.sh --release "$RUNNER_TEMP/build"
 
+      - name: Report runner Reduce Motion setting
+        run: defaults read com.apple.universalaccess reduceMotion || true
+
       - name: Run swift-testing suite in release (MoonportTests)
         # The only test gate (CHECKS-SWIFT-TESTING). It runs in release only (CI-TEST-SPEED) and
         # needs the Testing module that ships with the Xcode selected above.
@@ -94,11 +128,8 @@ jobs:
           [ "${n:-0}" -gt 0 ] || { echo "::error::release swift test ran no swift-testing tests"; exit 1; }
 
   agent-config:
-    # AGENT-CONFIG-SYNC: AGENTS.md is generated from CLAUDE.md by tools/agent-config/agent_config.py.
-    # Runs the generator's tests and its read-only drift check: exit 1 = AGENTS.md is stale (run
-    # the generator, commit the result), exit 2 = invalid source or a hand-written AGENTS.md.
-    # Ubuntu: needs only python3 and does not wait for a macOS runner. Skipped on release/*,
-    # whose branches are cut from tags older than the generator.
+    # Check the candidate instructions and classifier independently of pr-scope.
+    # Older maintenance branches predate these checks.
     if: ${{ !startsWith(github.base_ref, 'release/') && !startsWith(github.ref, 'refs/heads/release/') }}
     runs-on: ubuntu-latest
     steps:
@@ -106,8 +137,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Generator tests
-        run: python3 -I -B -m unittest discover -s tools/agent-config -p 'test_*.py' -v
+      - name: Validate public instructions
+        run: python3 -I -B .github/scripts/check_instructions.py
 
-      - name: AGENTS.md matches CLAUDE.md
-        run: python3 -I tools/agent-config/agent_config.py --check --root .
+      - name: Instruction and PR scope tests
+        run: python3 -I -B -m unittest discover -s .github/scripts -p 'test_*.py' -v

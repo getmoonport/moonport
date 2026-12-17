@@ -9,20 +9,47 @@ import Testing
 @testable import Moonport
 
 
-/// SOC-DETAILS Stage 2: the SoC page body as `CPUPage` stacks it, without the scroll view and the bar: the
-/// read-failure note (only when failed), the CPU / GPU pair, the cores card, the Sensors card and the 2-minute chart card.
+/// The same static stack as the page without its scroll container.
 @MainActor
 private struct SocPageBodyFixture: View {
     let model: AppModel
+    var width: CGFloat = 1150
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            SocFailureNote(model: model)
-            SoCCards(model: model)
-            SocCoresCard(model: model)
-            SocSensorsCard(model: model)
-            SocChartCard(model: model)
+            SoCCards(model: model, width: width)
+            SocCoresCard(model: model, width: width)
+            SocSensorsCard(model: model, width: width)
+            SocProcessCard(model: model, transport: model.socFixtureTransport)
         }
+    }
+}
+
+@MainActor
+private struct SocR18ContentFixture: View {
+    let model: AppModel
+    let state: String
+    let width: CGFloat
+
+    var body: some View {
+        let tier = WidthTier.initial(width: width)
+        let router = NavigationRouter()
+        let contrast = state == "ic-light" || state == "ic-dark"
+        VStack(alignment: .leading, spacing: 16) {
+            if ["home-now", "home-tile", "return"].contains(state) {
+                HomeNowCard(model: model, router: router, tier: tier, animatesEntrance: false)
+                    .padding(.horizontal, 28)
+                HomeSectionsGrid(model: model, router: router, tier: tier, animatesEntrance: false)
+                    .padding(.horizontal, 28)
+            } else {
+                CPUPageBar(model: model, narrow: width < 1040, compactWarning: model.socInitialCompactWarning) {}
+                SocPageBodyFixture(model: model, width: width).padding(.horizontal, 28)
+            }
+        }
+        .environment(\.ds3ContrastOverride, contrast ? .increased : nil)
+        .environment(\.socSolidMaterial, state == "solid")
+        .environment(\.socReducedMotion, state == "still")
+        .transaction { if state == "still" { $0.animation = nil; $0.disablesAnimations = true } }
     }
 }
 
@@ -259,84 +286,12 @@ extension SerialTests {
             let rankEmpty = fixtureHome { $0.topMem = []; $0.processesSampled = true }
             let rankPartial = fixtureHome { $0.topMem = VisualFixture.MemoryCanvas.partial }
             let rankShort = fixtureHome { $0.topMem = VisualFixture.MemoryCanvas.short }
-            // REDESIGN-STORAGE: Storage page states. The fixture disk is 256 GB, 30 % free (ok); each state changes one thing.
-            let stBlockOK: BlockState = {
-                var s = BlockState(.folders, createdAt: homeRef.addingTimeInterval(-14))
-                s.begin(at: homeRef.addingTimeInterval(-12), showsLoading: false)
-                s.succeed(at: homeRef)
-                return s
-            }()
-            @MainActor func storageDisk(freePercent: Double) -> DiskInfo {
-                DiskInfo(size: 256_000_000_000, avail: Int64(2_560_000_000 * freePercent),
-                         dataUsed: 160_000_000_000, sysUsed: 18_000_000_000, purgeable: 3_100_000_000)
-            }
             @MainActor func reassess(_ h: AppModel) {
                 h.assessment = Assess.assess(report: h.report,
                                              live: LiveSnapshot(t: homeRef, load: h.load, cpu: h.cpu, mem: h.mem,
                                                                 swap: h.swap, disk: h.disk, battery: h.battery), language: L10nStore.shared.language,
                                              memPressure: .normal, now: homeRef)
             }
-            /// Folder count done, no home folder refused (the plain `ok` page).
-            @MainActor func storageOK(_ tweak: (AppModel) -> Void = { _ in }) -> AppModel {
-                fixtureHome {
-                    $0.applyFixtureFolders(VisualFixture.folderSizes(unreadable: []), block: stBlockOK)
-                    tweak($0)
-                }
-            }
-            let stOK = storageOK()
-            let stLow = storageOK { $0.disk = storageDisk(freePercent: 15) }
-            let stCritical = storageOK { $0.disk = storageDisk(freePercent: 7) }
-            let stNoDisk = storageOK { $0.disk = nil; $0.report.smart = nil }
-            let stCounting = fixtureHome { $0.applyFixtureFolders(nil, block: BlockState(.folders, createdAt: homeRef)) }
-            let stTimeout = fixtureHome {
-                var s = BlockState(.folders, createdAt: homeRef.addingTimeInterval(-12))
-                s.begin(at: homeRef.addingTimeInterval(-11), showsLoading: true)
-                s.fail(.timedOut)
-                $0.applyFixtureFolders(nil, block: s)
-            }
-            let stNoResult = fixtureHome {
-                var s = BlockState(.folders, createdAt: homeRef.addingTimeInterval(-12))
-                s.begin(at: homeRef.addingTimeInterval(-11), showsLoading: true)
-                s.fail(.noReading)
-                $0.applyFixtureFolders(nil, block: s)
-            }
-            let stFDA = storageOK { $0.storage.applyFixture(fdaDenied: Array(ProtectedLocations.table.prefix(5))) }
-            let stWornHealth: SmartHealth = {
-                var h = VisualFixture.internalHealth
-                h.percentageUsed = 82
-                return h
-            }()
-            let stWorn = storageOK {
-                $0.report.smart = [SmartDisk(device: "internal", title: "APPLE SSD AP0512Z", status: .verified,
-                                             attrs: [("Percentage Used", "82%")], health: stWornHealth)]
-                reassess($0)
-            }
-            let stFailing = storageOK {
-                $0.report.smart = [SmartDisk(device: "internal", title: "APPLE SSD AP0512Z", status: .verified,
-                                             health: VisualFixture.internalHealth), VisualFixture.externalFailingDisk]
-                reassess($0)
-            }
-            /// smartmontools missing: no health anywhere, every drive «no data».
-            @MainActor func storageTools(_ state: ReportCollector.SmartToolsAvailability, installing: Bool = false,
-                                         failure: SmartInstallFailure? = nil) -> AppModel {
-                storageOK {
-                    $0.report.smartctlPresent = false
-                    $0.report.smart = [SmartDisk(device: "internal", title: "APPLE SSD AP0512Z", status: .verified),
-                                       SmartDisk(device: "/dev/disk4", title: "External SSD", status: .noAccess)]
-                    $0.smart.applyFixture(updatedAt: VisualFixture.referenceDate, tools: state, installing: installing, failure: failure)
-                }
-            }
-            let stInstallable = storageTools(.installable)
-            let stInstalling = storageTools(.installable, installing: true)
-            let stInstallFailed = storageTools(.installable, failure: .exitCode(1))
-            let stNeedsBrew = storageTools(.needsHomebrew)
-            /// smartctl present, the external bridge passes nothing through.
-            let stUnavailable = storageOK {
-                $0.report.smart = [SmartDisk(device: "internal", title: "APPLE SSD AP0512Z", status: .verified,
-                                             health: VisualFixture.internalHealth),
-                                   SmartDisk(device: "/dev/disk4", title: "External SSD", status: .noAccess)]
-            }
-            let stNoDisks = storageOK { $0.report.smart = [] }
             // REDESIGN-BATTERY: Battery page states. The fixture detail is charging + worn (76 %); each state changes one thing.
             let batOKBlock: BlockState = {
                 var s = BlockState(.battery, createdAt: homeRef.addingTimeInterval(-4))
@@ -640,15 +595,15 @@ extension SerialTests {
             for mode in ["dark", "light"] {
 
                 run.snap("content-processes-cpu", mode, width: 589) {
-                    ProcessListCard(model: m, initialMetric: .cpu)
+                    SocProcessCard(model: m)
                 }
                 run.snap("content-processes-mem", mode, width: 589) {
-                    ProcessListCard(model: m, initialMetric: .mem)
+                    SocProcessCard(model: m, initialMetric: .mem)
                 }
                 // SOC-DETAILS Stage 2. 1094 = 1150 window - 2 x 28 page padding, 844 = 900 - 56, 1744 = 1800 - 56.
                 run.snap("content-soc-live", mode, width: 1094) { SocPageBodyFixture(model: m) }
-                run.snap("content-soc-narrow", mode, width: 844) { SocPageBodyFixture(model: m) }
-                run.snap("content-soc-wide", mode, width: 1744) { SocPageBodyFixture(model: m) }
+                run.snap("content-soc-narrow", mode, width: 844) { SocPageBodyFixture(model: m, width: 900) }
+                run.snap("content-soc-wide", mode, width: 1744) { SocPageBodyFixture(model: m, width: 1800) }
                 run.snap("content-soc-high", mode, width: 1094) { SocPageBodyFixture(model: socHigh) }
                 run.snap("content-soc-failed", mode, width: 1094) { SocPageBodyFixture(model: socFailed) }
                 run.snap("content-soc-notyet", mode, width: 1094) { SocPageBodyFixture(model: socNotYet) }
@@ -666,7 +621,7 @@ extension SerialTests {
                     SocChartCard(model: m, initialHover: socChartSamples.count - 1)
                 }
                 run.snap("content-soc-cores-16p4e", mode, width: 1094) { SocCoresCard(model: socCores16) }
-                run.snap("content-soc-cores-16p4e-narrow", mode, width: 844) { SocCoresCard(model: socCores16) }
+                run.snap("content-soc-cores-16p4e-narrow", mode, width: 844) { SocCoresCard(model: socCores16, width: 900) }
                 run.snap("content-soc-cores-3types", mode, width: 1094) { SocCoresCard(model: socCores3) }
                 run.snap("content-soc-cores-unknown", mode, width: 1094) { SocCoresCard(model: socCoresUnknown) }
                 run.snap("content-soc-cores-unavailable", mode, width: 1094) { SocCoresCard(model: socCoresUnavailable) }
@@ -677,10 +632,10 @@ extension SerialTests {
                 run.snap("content-soc-gpu-list-empty", mode, width: 1094) { SoCCards(model: socListEmpty) }
                 run.snap("content-soc-gpu-list-unavailable", mode, width: 1094) { SoCCards(model: socListUnavailable) }
                 run.snap("content-soc-all-private-unavailable", mode, width: 1094) { SocPageBodyFixture(model: socPrivateUnavailable) }
-                run.snap("content-soc-wide-values", mode, width: 844) { SocPageBodyFixture(model: socWide) }
+                run.snap("content-soc-wide-values", mode, width: 844) { SocPageBodyFixture(model: socWide, width: 900) }
                 // SENSORS-CARD-DESIGN: the Sensors card in every state (1094 = 1150 window, 844 = 900).
                 run.snap("content-soc-sensors", mode, width: 1094) { SocSensorsCard(model: m) }
-                run.snap("content-soc-sensors-narrow", mode, width: 844) { SocSensorsCard(model: m) }
+                run.snap("content-soc-sensors-narrow", mode, width: 844) { SocSensorsCard(model: m, width: 900) }
                 run.snap("content-soc-sensors-partial", mode, width: 1094) { SocSensorsCard(model: socSensorsPartial) }
                 run.snap("content-soc-sensors-gpu-idle", mode, width: 1094) { SocSensorsCard(model: socSensorsGpuIdle) }
                 run.snap("content-soc-sensors-chip-only", mode, width: 1094) { SocSensorsCard(model: socSensorsChipOnly) }
@@ -690,11 +645,11 @@ extension SerialTests {
                 run.snap("content-soc-sensors-notyet", mode, width: 1094) { SocSensorsCard(model: socSensorsNotYet) }
                 // Russian at the minimum window: the page bar (900 wide, the body padded by 28 on each side).
                 L10nStore.shared.language = .ru
-                run.snap("content-soc-sensors-ru-narrow", mode, width: 844) { SocSensorsCard(model: m) }
+                run.snap("content-soc-sensors-ru-narrow", mode, width: 844) { SocSensorsCard(model: m, width: 900) }
                 run.snap("content-soc-ru-narrow", mode, width: 900) {
                     VStack(spacing: 16) {
                         CPUPageBar(model: socRuCritical, narrow: true) {}
-                        SocPageBodyFixture(model: socRuCritical).padding(.horizontal, 28)
+                        SocPageBodyFixture(model: socRuCritical, width: 900).padding(.horizontal, 28)
                     }
                 }
                 L10nStore.shared.language = .en
@@ -829,100 +784,54 @@ extension SerialTests {
                         .padding(.horizontal, 28)
                     }
                 }
+                let open = fixtureHome { $0.applySocR18Fixture(SocR18Fixture(state: "open")!, pinLocale: false) }
+                let confirm = fixtureHome { $0.applySocR18Fixture(SocR18Fixture(state: "confirm")!, pinLocale: false) }
                 run.snap("content-processes-cpu-open", mode, width: 589) {
-                    ProcessListCard(model: m, initialMetric: .cpu,
-                                    rowFixture: ProcessRowFixture(pid: 101, detail: VisualFixture.procDetailWindowServer, phase: .open))
+                    SocProcessCard(model: open, transport: open.socFixtureTransport)
                 }
                 run.snap("content-processes-cpu-confirm", mode, width: 589) {
-                    ProcessListCard(model: m, initialMetric: .cpu,
-                                    rowFixture: ProcessRowFixture(pid: 103, detail: VisualFixture.procDetailXcode, phase: .confirm))
+                    SocProcessCard(model: confirm, transport: confirm.socFixtureTransport)
                 }
                 run.snap("content-processes-cpu-quitting", mode, width: 589) {
-                    ProcessListCard(model: m, initialMetric: .cpu,
-                                    rowFixture: ProcessRowFixture(pid: 103, detail: VisualFixture.procDetailXcode, phase: .quitting))
+                    SocProcessCard(model: open, transport: open.socFixtureTransport,
+                                   rowFixture: ProcessRowFixture(pid: open.socInitialProcessPID!, detail: VisualFixture.procDetailXcode, phase: .quitting))
                 }
-                // REDESIGN-STORAGE: Storage page states (1094 = 1150 window - 2 x 28 page padding; 924 = 980 - 56).
-                run.snap("content-storage-ok", mode, width: 1094) {
-                    VStack(spacing: 16) {
-                        StorageDiskCard(model: stOK)
-                        StorageFoldersCard(model: stOK, router: NavigationRouter())
-                        StorageSmartCard(model: stOK, breakpoints: PageBreakpoints(width: 1150))
+                for state in SocR18Fixture.states {
+                    let fixture = try #require(SocR18Fixture(state: state))
+                    let candidate = fixtureHome { $0.applySocR18Fixture(fixture, pinLocale: false) }
+                    let width: CGFloat = switch state {
+                    case "narrow", "long": 900
+                    case "middle": 1000
+                    case "wide": 1280
+                    default: 1150
+                    }
+                    L10nStore.shared.language = state == "en" ? .en : .ru
+                    run.snap("content-soc-r18-\(state)", mode, width: width + 40) {
+                        SocR18ContentFixture(model: candidate, state: state, width: width).frame(width: width)
                     }
                 }
-                run.snap("content-storage-low", mode, width: 1094) {
-                    StorageDiskCard(model: stLow)
+                L10nStore.shared.language = .en
+                run.snap("content-soc-control-memory-ranking", mode, width: 1094) {
+                    let control = fixtureHome { model in
+                        let entries = [ProcEntry(name: "Orbit", cpu: 0.04, memBytes: 400, pid: 101),
+                                       ProcEntry(name: "Relay", cpu: 0, memBytes: 400, pid: 102),
+                                       ProcEntry(name: "Harbor", cpu: nil, memBytes: nil, pid: 103)]
+                        model.topCPU = entries.rankedByCPU()
+                        model.topMem = entries.rankedByMem()
+                    }
+                    MemoryRankingCard(model: control)
                 }
-                run.snap("content-storage-critical", mode, width: 1094) {
-                    StorageDiskCard(model: stCritical)
-                }
-                run.snap("content-storage-bars", mode, width: 1150) {
-                    VStack(spacing: 12) {
-                        StoragePageBar(model: stOK) {}
-                        StoragePageBar(model: stLow) {}
-                        StoragePageBar(model: stCritical) {}
-                        StoragePageBar(model: stWorn) {}
-                        StoragePageBar(model: stFailing) {}
-                        StoragePageBar(model: stNoDisk) {}
+                run.snap("content-soc-control-home-neighbors", mode, width: 1094) {
+                    let input = HomeInput.make(m)
+                    let tasks = HomeModel.tasks(input.assessment, report: input.report, disk: input.disk, battery: m.battery)
+                    let cells = HomeModel.nowCells(input, tasks: tasks, memPressure: m.memPressure,
+                                                   socTempC: m.socTempC, thermal: m.thermal, gpuUtil: m.gpuUtil,
+                                                   cpu: m.socCurrentCPU, short: true, narrow: false)
+                    EqualColumnsLayout(columns: 3, spacing: 8) {
+                        ForEach(cells.filter { $0.kind != .cpu }) { cell in HomeNowCellView(cell: cell) {} }
                     }
                 }
-                run.snap("content-storage-loading", mode, width: 1094) {
-                    VStack(spacing: 16) {
-                        StorageDiskCard(model: stNoDisk)
-                        StorageSmartCard(model: stNoDisk, breakpoints: PageBreakpoints(width: 1150))
-                        StorageSmartCard(model: stNoDisks, breakpoints: PageBreakpoints(width: 1150))
-                    }
-                }
-                run.snap("content-storage-folders-counting", mode, width: 1094) {
-                    StorageFoldersCard(model: stCounting, router: NavigationRouter())
-                }
-                run.snap("content-storage-folders-timeout", mode, width: 1094) {
-                    VStack(spacing: 16) {
-                        StorageFoldersCard(model: stTimeout, router: NavigationRouter())
-                        StorageFoldersCard(model: stNoResult, router: NavigationRouter())
-                    }
-                }
-                run.snap("content-storage-folders-system", mode, width: 1094) {
-                    StorageFoldersCard(model: stOK, router: NavigationRouter(), initialSegment: .system)
-                }
-                run.snap("content-storage-fda-missing", mode, width: 1094) {
-                    StorageFoldersCard(model: stFDA, router: NavigationRouter())
-                }
-                run.snap("content-storage-trash-confirm", mode, width: 1094) {
-                    VStack(spacing: 16) {
-                        StorageFoldersCard(model: stOK, router: NavigationRouter(), initialConfirm: StorageTrashConfirmFixture(count: 37))
-                        StorageFoldersCard(model: stOK, router: NavigationRouter(), initialConfirm: StorageTrashConfirmFixture(count: nil))
-                    }
-                }
-                run.snap("content-storage-trash-counting", mode, width: 1094) {
-                    StorageFoldersCard(model: stOK, router: NavigationRouter(), initialCounting: true)
-                }
-                run.snap("content-storage-smart-wear", mode, width: 1094) {
-                    StorageSmartCard(model: stWorn, breakpoints: PageBreakpoints(width: 1150))
-                }
-                run.snap("content-storage-smart-failing", mode, width: 1094) {
-                    VStack(spacing: 16) {
-                        StorageSmartCard(model: stFailing, breakpoints: PageBreakpoints(width: 1150), initialSelection: "/dev/disk4")
-                        StorageSmartCard(model: stUnavailable, breakpoints: PageBreakpoints(width: 1150), initialSelection: "/dev/disk4")
-                    }
-                }
-                run.snap("content-storage-tools-installable", mode, width: 1094) {
-                    StorageSmartCard(model: stInstallable, breakpoints: PageBreakpoints(width: 1150))
-                }
-                run.snap("content-storage-tools-installing", mode, width: 1094) {
-                    StorageSmartCard(model: stInstalling, breakpoints: PageBreakpoints(width: 1150))
-                }
-                run.snap("content-storage-tools-failed", mode, width: 1094) {
-                    StorageSmartCard(model: stInstallFailed, breakpoints: PageBreakpoints(width: 1150))
-                }
-                run.snap("content-storage-tools-needsbrew", mode, width: 1094) {
-                    StorageSmartCard(model: stNeedsBrew, breakpoints: PageBreakpoints(width: 1150))
-                }
-                run.snap("content-storage-narrow", mode, width: 924) {
-                    VStack(spacing: 16) {
-                        StorageSmartCard(model: stFailing, breakpoints: PageBreakpoints(width: 980))
-                        StorageSmartCard(model: stInstallable, breakpoints: PageBreakpoints(width: 980))
-                    }
-                }
+                run.storageStates(mode)
                 // BATTERY-PAGE-DESIGN: bar + the three cards at the card width; the window is 56 pt wider.
                 @MainActor func batPage(_ m: AppModel, _ w: CGFloat, open: Bool = false, inspect: Int? = nil,
                                         shown: Bool = false, copied: Bool = false) -> some View {
@@ -2108,4 +2017,98 @@ extension SerialTests {
             try run.finish()
         }
     }
+}
+
+@MainActor
+private extension SnapshotRun {
+    func storageStates(_ mode: String) {
+        let language = L10nStore.shared.language
+        defer { L10nStore.shared.language = language }
+        for locale in [AppLanguage.en, .ru] {
+            L10nStore.shared.language = locale
+            let suffix = locale == .ru ? "-ru" : ""
+            for state in VisualFixture.storageStates {
+                let width: CGFloat = switch state {
+                case "narrow": 900
+                case "medium": 1000
+                case "wide": 1280
+                default: 1150
+                }
+                storageState(state, name: state + suffix, mode: mode, width: width)
+            }
+            for boundary in [720, 700, 620, 600, 540, 480, 440] {
+                for content in (boundary - 1)...(boundary + 1) {
+                    let state = boundary == 620 ? "smart-many-open" : "trash-confirm"
+                    storageState(state, name: "content-\(content)" + suffix, mode: mode,
+                                 width: CGFloat(content + 44), constrained: true)
+                }
+            }
+            for boundary in [1000, 1008, 1200, 1208] {
+                for width in (boundary - 1)...(boundary + 1) {
+                    storageState("ok", name: "window-\(width)" + suffix, mode: mode, width: CGFloat(width))
+                }
+            }
+            storageState("smart-failing", name: "narrow-924" + suffix, mode: mode, width: 924, constrained: true)
+        }
+    }
+
+    func storageState(_ state: String, name: String, mode: String, width: CGFloat, constrained: Bool = false) {
+        let base = "content-storage-" + name
+        guard SnapshotEnv.selects("\(base)-\(mode)", patterns: SnapshotEnv.onlyPatterns) else { return }
+        let defaults = UserDefaults.standard
+        let key = GlassTint.fixtureReduceTransparencyKey
+        let saved = defaults.object(forKey: key)
+        if state == "opaque" { defaults.set(true, forKey: key) }
+        defer {
+            if state == "opaque" {
+                if let saved { defaults.set(saved, forKey: key) } else { defaults.removeObject(forKey: key) }
+            }
+        }
+        let model = AppModel()
+        model.applyVisualFixture()
+        model.applyStorageFixture(state)
+        let router = NavigationRouter()
+        router.navigate(to: Destination(.storage))
+        let ui = StorageInteraction(router: router, presentation: model.storage.presentation)
+        let content = width - (constrained ? 44 : 100)
+        let full = ["ok", "loading", "narrow", "medium", "wide", "contrast", "reduced", "opaque"].contains(state)
+        let bar = state.hasPrefix("status-") || state == "bars"
+        let page = !constrained && (bar || full)
+        let bounds = page || constrained ? width : width - 56
+        // SnapshotSupport adds 20 pt outside every edge. Keep its padding outside the tested content.
+        snap(base, mode, width: bounds + 40) {
+            VStack(spacing: 16) {
+                if page { StoragePageBar(model: model, ui: ui) {} }
+                if state == "bars" {
+                    ForEach(["low", "critical", "smart-wear", "smart-failing", "status-loading"], id: \.self) { kind in
+                        StorageBarSample(state: kind)
+                    }
+                } else if full || constrained {
+                    StorageCards(model: model, ui: ui, width: content).frame(width: content + 44)
+                } else if state.hasPrefix("smart-") || state.hasPrefix("tools-") || state == "status-other" {
+                    StorageSmartCard(model: model, ui: ui, width: content, proxy: nil).frame(width: content + 44)
+                } else if state.hasPrefix("folders-") || state.hasPrefix("trash-") || state == "fda-missing" {
+                    StorageFoldersCard(model: model, ui: ui, width: content, proxy: nil).frame(width: content + 44)
+                } else if state != "status-hidden" {
+                    StorageDiskCard(model: model, ui: ui, width: content).frame(width: content + 44)
+                }
+            }
+            .frame(width: bounds)
+            .environment(GlassSettings(fixture: true))
+            .environment(\.ds3ContrastOverride, state == "contrast" ? .increased : nil)
+            .transaction { if state == "reduced" { $0.animation = nil; $0.disablesAnimations = true } }
+        }
+    }
+}
+
+private struct StorageBarSample: View {
+    let model: AppModel
+    let ui: StorageInteraction
+    init(state: String) {
+        model = AppModel()
+        model.applyVisualFixture()
+        model.applyStorageFixture(state)
+        ui = StorageInteraction(router: NavigationRouter(), presentation: model.storage.presentation)
+    }
+    var body: some View { StoragePageBar(model: model, ui: ui) {} }
 }

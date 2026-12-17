@@ -7,7 +7,9 @@
 // sheet is presented over both while `router.isReportShown`.
 
 import SwiftUI
+import AppKit
 import Charts
+import Observation
 
 /// Vertical band the window's traffic-light buttons occupy, measured from the window's
 /// top edge. `.windowStyle(.hiddenTitleBar)` (MoonportApp.swift) keeps AppKit's
@@ -20,6 +22,32 @@ import Charts
 /// acceptance test is equal INK gaps above and below the title block, not this literal.
 private let headerTrafficLightBand: CGFloat = 21
 
+@MainActor struct MainWindowPointerInput: ViewModifier {
+    let tracker: DS3PointerTracker
+    let router: NavigationRouter
+    let notice: Binding<Bool>
+    let viewport: Binding<MacViewport?>
+    var facts: @MainActor (NSWindow) -> DS3PointerFacts = DS3PointerFacts.read
+
+    var enabled: Bool {
+        guard !router.isReportShown, !notice.wrappedValue else { return false }
+        let page = router.destination.page
+        guard router.mode == .mac, MacViewport.retains(page) else { return true }
+        guard let viewport = viewport.wrappedValue, viewport.page == page else { return false }
+        return !viewport.closed && viewport.windowVisible && viewport.windowKey && viewport.presenting
+            && viewport.mountsPage && !viewport.waitingForCapture && !viewport.restoring
+    }
+
+    func body(content: Content) -> some View {
+        content.ds3PointerTracking(tracker, enabled: enabled, facts: { window in
+            guard enabled else {
+                return DS3PointerFacts(active: false, visible: false, minimized: false, exposed: false, key: false)
+            }
+            return facts(window)
+        })
+    }
+}
+
 @MainActor
 struct MainWindowView: View {
     var model: AppModel
@@ -31,7 +59,11 @@ struct MainWindowView: View {
 
     /// REDESIGN-FOUNDATION: mode, report tab and (later) pages go through the router.
     @State private var router = NavigationRouter()
+    @State private var macCoveredPage: Page?
+    @State private var socInteractions = SocPageInteractions()
+    @State private var socFixtureRouteSeeded = false
     @State private var pointer = DS3PointerTracker()
+    @State private var pointerViewport: MacViewport?
     /// Window width, measured once at the window root (REDESIGN-HOME D18). RESIZE-WIDTH-STATE: the body never reads
     /// the raw width (it changes every drag frame). It goes to `liveWidth` (read only by the Home attention slot) and to
     /// `breakpoints` (written only when a page breakpoint flips). Safe under `no-measured-size-feedback`: column counts
@@ -68,11 +100,21 @@ struct MainWindowView: View {
 
                 // Only the content branches; the mode switch lives in `toolbar` outside this branch
                 // (control-identity-branch).
-                if router.mode == .mac {
-                    MacContentView(model: model, router: router, width: liveWidth, tier: tier, breakpoints: breakpoints)
-                } else {
-                    IPhoneModeView(model: iphone, onAskRestart: openRestartConfirm)
+                ZStack(alignment: .topLeading) {
+                    if router.mode == .mac {
+                        MacContentView(model: model, router: router, width: liveWidth, tier: tier, breakpoints: breakpoints,
+                                       tracksWindow: true, noticeCovers: legacyNotice != nil,
+                                       noticeNow: { legacyNotice != nil },
+                                       windowInteractions: socInteractions,
+                                       pointerViewport: $pointerViewport,
+                                       coverReady: { ready in macCoveredPage = ready ? router.destination.page : nil })
+                            .transition(.identity)
+                    } else {
+                        IPhoneModeView(model: iphone, onAskRestart: openRestartConfirm)
+                            .transition(.identity)
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             .onChange(of: L10nStore.shared.language) {
                 model.relocalize()
@@ -80,19 +122,37 @@ struct MainWindowView: View {
             }
             // REDESIGN-NOTIFY: a notification click navigates through the view-owned router (R5, D15).
             .onChange(of: model.externalDestinationSerial) { if let d = model.consumeExternalDestination() { router.navigate(to: d) } }
-            .onAppear { if let d = model.consumeExternalDestination() { router.navigate(to: d) } }
+            .onAppear {
+                if let d = model.consumeExternalDestination() {
+                    router.navigate(to: d)
+                } else if !socFixtureRouteSeeded, let route = model.socFixtureDestination {
+                    if model.socFixtureReturnsHome {
+                        router.openSocFromHome(.now, keyboard: true)
+                        _ = router.back()
+                    } else {
+                        router.navigate(to: route)
+                    }
+                }
+                socFixtureRouteSeeded = true
+            }
             .background {
                 if router.mode == .mac {
-                    if router.canGoBack && !router.isInlineConfirmOpen { BackShortcuts { _ = router.back() } }
+                    if router.canGoBack && (!router.isInlineConfirmOpen || router.destination.page == .cpu) {
+                        BackShortcuts(action: { _ = router.keyboardBack(escape: false) },
+                                      escape: { _ = router.keyboardBack(escape: true) })
+                    }
                 } else if iphone.selectedDeviceKey != nil, !iphoneRestartConfirmShown {
-                    BackShortcuts { iphone.selectedDeviceKey = nil }
+                    BackShortcuts(action: { iphone.selectedDeviceKey = nil })
                 }
             }
         }
         .accessibilityHidden(legacyNotice != nil)
         .allowsHitTesting(legacyNotice == nil)
         // One background owner for both modes (REDESIGN-HOME D13): nothing here depends on `router.mode`.
-        .onChange(of: router.mode) { _, _ in iphoneRestartConfirmShown = false }
+        .onChange(of: router.mode) {
+            iphoneRestartConfirmShown = false
+            macCoveredPage = nil
+        }
         // IPHONE-UNLINK Stage C: the restart confirm, drawn above the toolbar and the page (mockup :56, :68).
         .overlayPreferenceValue(IPhoneActionsAnchorKey.self) { anchor in
             GeometryReader { proxy in
@@ -101,7 +161,8 @@ struct MainWindowView: View {
                 }
             }
         }
-        .ds3Backdrop(orbs: DS3OrbSpec.window)
+        .ds3Backdrop(orbs: model.socFixtureSolid || model.socFixtureReducedMotion ? [] : DS3OrbSpec.window)
+        .preferredColorScheme(model.socFixtureIsDark.map { $0 ? .dark : .light })
         .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { w in
             liveWidth.value = w
             let nextBreakpoints = PageBreakpoints(width: w)
@@ -111,11 +172,17 @@ struct MainWindowView: View {
             commitWidthState(w, seeding: seeding, animated: !seeding)
         }
         .ignoresSafeArea()
-        .sheet(isPresented: $router.isReportShown) { ReportSheet(model: model) { router.isReportShown = false } }
+        .sheet(isPresented: Binding(get: { router.isReportShown && coverCanPresent },
+                                    set: { shown in
+            if shown { pointer.beginCover { router.isReportShown = true } }
+            else { router.isReportShown = false }
+        })) {
+            ReportSheet(model: model) { router.isReportShown = false }
+        }
         // MOONPORT-RENAME D7 (amendment 3): the Welcome panel as a centred overlay, mounted only while the notice exists. The window beneath
         // is hidden from accessibility and takes no clicks meanwhile.
         .overlay {
-            if let notice = legacyNotice {
+            if let notice = legacyNotice, coverCanPresent {
                 LegacyNoticeOverlay(notice: notice, settings: model.settings, actions: .live(notice: notice),
                                     onFinished: { finishLegacyNotice() })
             }
@@ -128,6 +195,7 @@ struct MainWindowView: View {
             seedLegacyNotice()
         }
         .onDisappear {
+            pointer.stop()
             // The window went away without the user closing the panel (Cmd-W, red button): not a user close. Nothing is
             // written, the pending file stays, the claim goes back and the next window presents the panel again. The
             // launch gate stays held until a user close in some window.
@@ -138,7 +206,21 @@ struct MainWindowView: View {
             if legacyNoticeOverride == nil { LegacyNotice.releaseClaim() }
             legacyNoticeSeeded = false
         }
-        .ds3PointerTracking(pointer)
+        .modifier(MainWindowPointerInput(tracker: pointer, router: router,
+                                         notice: Binding(get: { legacyNotice != nil }, set: { _ in }),
+                                         viewport: $pointerViewport))
+        .background {
+            if model.socFixtureSteppingAvailable {
+                Button(L.commonSoC) { model.advanceSocFixture() }
+                    .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                    .accessibilityLabel(L.commonSoC)
+                    .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+            }
+        }
+    }
+
+    private var coverCanPresent: Bool {
+        router.mode != .mac || !MacViewport.retains(router.destination.page) || macCoveredPage == router.destination.page
     }
 
     /// Once per window (D7); the decision lives in `LegacyNotice.atLaunch` (views never read the fixture flag).
@@ -152,7 +234,8 @@ struct MainWindowView: View {
         legacyNoticeTask = Task {
             try? await Task.sleep(for: .seconds(0.6))
             guard !Task.isCancelled else { return }
-            legacyNotice = notice
+            socInteractions.processDispatch?.cancel()
+            pointer.beginCover { legacyNotice = notice }
             legacyNoticeTask = nil
         }
     }
@@ -196,11 +279,12 @@ struct MainWindowView: View {
             }
             Group {
                 if router.mode == .mac {
-                    MacHeaderActions(model: model, router: router, compact: macActionsCompact)
+                    MacHeaderActions(model: model, router: router, compact: macActionsCompact, pointer: pointer)
                 } else {
                     IPhoneHeaderActions(model: iphone, compact: iphoneActionsCompact, onAskRestart: openRestartConfirm)
                 }
             }
+            .animation(nil, value: router.mode)
             .padding(.trailing, Self.actionsTrailingPad)
         }
         .padding(.top, 14)
@@ -211,7 +295,10 @@ struct MainWindowView: View {
     /// `DS3GlassBar` (material + `DS3.bar`, following Liquid Glass / Reduce Transparency), a 1 pt inner top rim (`rimMid`, the same
     /// fade-to-clear stroke the card sheen uses), a 1 pt bottom `line` and the `.header` shadow stack.
     private var toolbarChrome: some View {
-        DS3GlassBar()
+        Group {
+            if model.socFixtureSolid { SocPalette.solidBar }
+            else { DS3GlassBar() }
+        }
         .overlay(alignment: .top) {
             DS3StretchSprite(shape: Rectangle(), content: .topRim(stops: [.init(color: DS3.rimMid, location: 0), .init(color: .clear, location: 0.15)], lineWidth: 1))
         }
@@ -380,22 +467,170 @@ struct MacContentView: View {
     let width: LiveWindowWidth
     let tier: WidthTier
     let breakpoints: PageBreakpoints
+    var socVisible = true
+    var tracksWindow = false
+    var noticeCovers = false
+    var noticeNow: (@MainActor () -> Bool)? = nil
+    var windowInteractions: SocPageInteractions? = nil
+    var pointerViewport: Binding<MacViewport?> = .constant(nil)
+    var cacheViewportBitmap: (NSView, NSRect) -> NSBitmapImageRep? = { $0.bitmapImageRepForCachingDisplay(in: $1) }
+    var allocateBacking: @MainActor (NSView, NSRect) -> NSBitmapImageRep? = MacViewport.backingScaleBitmap
+    var fillCache: @MainActor (NSView, NSRect, NSBitmapImageRep) -> NSBitmapImageRep? = MacViewport.fillCache
+    var layerBitmap: @MainActor (NSView, NSRect) -> NSBitmapImageRep? = MacViewport.layerBitmap
+    var coverReady: (Bool) -> Void = { _ in }
+    var onPageAccess: (@MainActor @Sendable (String, Bool) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.socFrozen) private var socFrozen
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
     /// APPEAR-COST D3: Home's staggered entrance plays once per window. Flipped when Home is left (never while it is
     /// mounted: `homeEntrance` is a `@ViewBuilder` branch, and switching it would remount every card).
     @State private var homeEntrancePlayed = false
+    @State private var socRouteMotion = SocRouteMotion()
+    @State private var viewport = MacViewport()
+    @State private var localInteractions = SocPageInteractions()
+    @Environment(\.ds3PointerTracker) private var tracker
+
+    private var interactions: SocPageInteractions { windowInteractions ?? localInteractions }
+    private var page: Page { router.destination.page }
+    private var covered: Bool { router.isReportShown || noticeCovers }
+    private var visible: Bool { tracksWindow ? viewport.windowVisible : socVisible }
+    private var eligible: Bool { visible && !covered }
+    private var canInteract: Bool { eligible && (!tracksWindow || viewport.windowKey) }
+    private var collectionAllowed: Bool { eligible && (!tracksWindow || viewport.allowsCollection) }
+
+    func staticCover(_ size: NSSize?) -> NSImage? {
+        guard MacViewport.retains(page) else { return nil }
+        let liveWidth = width.value
+        let renderWidth = size?.width ?? (liveWidth.isFinite && liveWidth > 0 ? liveWidth : 1150)
+        let homeDisclosure = page == .home ? (router.homeCoverDisclosure?() ?? false) : nil
+        let processes = page == .cpu ? router.socRouteRestoration.processCover?() : nil
+        let recording = !viewport.presenting
+        let display = MacPageDisplay(values: viewport.values, held: !recording)
+        if page == .home, let homeDisclosure { viewport.values?.expanded = homeDisclosure }
+        let content = Group {
+            if page == .home {
+                HomeView(model: model, router: router, width: width, tier: tier, animatesEntrance: false,
+                         socEntriesActive: false, socReadingsVisible: true, layoutEligible: false,
+                         canFocus: false, batteryEligible: false, canReadBattery: { false },
+                         coverOffset: router.homeScrollY, coverShowAll: homeDisclosure)
+            } else {
+                CPUPage(model: model, router: router, narrow: breakpoints.narrow, width: renderWidth,
+                        layoutEligible: false, inputEligible: false, canUseInput: { false },
+                        coverOffset: router.socRouteRestoration.scrollY ?? 0, processCover: processes)
+            }
+        }
+        .frame(width: renderWidth, height: size?.height, alignment: .topLeading)
+        .clipped()
+        .environment(\.colorScheme, colorScheme)
+        .environment(\.displayScale, displayScale)
+        .environment(\.ds3PointerTracker, nil)
+        .environment(\.socFrozen, true)
+        .environment(\.socEffectsVisible, false)
+        .environment(\.macDisplay, display)
+        let renderer = ImageRenderer(content: content)
+        renderer.proposedSize = ProposedViewSize(width: renderWidth, height: size?.height)
+        renderer.scale = displayScale
+        if let raster = renderer.cgImage {
+            let pointSize = size ?? NSSize(width: renderWidth, height: CGFloat(raster.height) / displayScale)
+            if let image = MacViewport.image(NSBitmapImageRep(cgImage: raster), size: pointSize) { return image }
+        }
+
+        var image: NSImage?
+        renderer.render(rasterizationScale: displayScale) { pointSize, draw in
+            guard pointSize.width.isFinite, pointSize.height.isFinite, pointSize.width > 0, pointSize.height > 0 else { return }
+            let data = NSMutableData()
+            var mediaBox = CGRect(origin: .zero, size: pointSize)
+            guard let consumer = CGDataConsumer(data: data as CFMutableData),
+                  let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else { return }
+            context.beginPDFPage(nil)
+            draw(context)
+            context.endPDFPage()
+            context.closePDF()
+            image = NSImage(data: Data(bytes: data.bytes, count: data.length))
+        }
+        return image
+    }
 
     var body: some View {
-        ZStack {
-            if router.destination.page == .home {
-                HomeView(model: model, router: router, width: width, tier: tier, animatesEntrance: !homeEntrancePlayed)
-                    .zIndex(0)   // default (opacity) transition: fades out under an opening page and in on Back
+        let selected = page
+        let matched = viewport.page == selected
+        let still = matched ? viewport.still : nil
+        let mountsPage = !viewport.closed && (!matched || viewport.mountsPage)
+            && (!covered || (matched && viewport.presenting))
+        let restoring = matched && viewport.restoring
+        let layout = matched && viewport.presenting && collectionAllowed && !viewport.interrupted
+        // Keep the presentation intact until synchronous capture has finished.
+        let held = restoring || (matched && !viewport.presenting) || (!matched && !collectionAllowed)
+        let serial = router.navigationSerial
+        let token = viewport.generation
+        let values = mountsPage && MacViewport.retains(selected)
+            ? viewport.prepareValues(for: selected, model: model, inactive: !collectionAllowed) : nil
+        let display = MacPageDisplay(values: values, held: held, access: onPageAccess)
+        let input = canInteract && !held && (!tracksWindow || viewport.allowsInput)
+        let frozen = !input || (socFrozen && !(tracksWindow && values?.interactive == true))
+        let canPlace: @MainActor @Sendable () -> Bool = {
+            viewport.canPlace(selected, token: token, serial: serial, restoring: restoring,
+                              router: router, visible: visible, notice: noticeNow?() ?? noticeCovers, tracked: tracksWindow)
+        }
+        let revealed = {
+            viewport.canPlace(selected, token: token, serial: serial, restoring: false,
+                              router: router, visible: visible, notice: noticeNow?() ?? noticeCovers, tracked: tracksWindow)
+        }
+        ZStack(alignment: .topLeading) {
+            if selected == .home && mountsPage {
+                HomeView(model: model, router: router, width: width, tier: tier,
+                         animatesEntrance: input && !homeEntrancePlayed,
+                         returnDuration: held ? nil : socRouteMotion.returnDuration(serial: serial),
+                         resumesHome: socRouteMotion.shownHomeSerial == serial,
+                         socEntriesActive: input, socReadingsVisible: true, layoutEligible: layout,
+                         canFocus: input, batteryEligible: layout && !held,
+                         canReadBattery: revealed,
+                         onLayoutReady: {
+                             guard canPlace() else { return }
+                             _ = revealViewport(.home, token: token, serial: serial)
+                         }, placementGeneration: token, canPlace: canPlace)
+                    .environment(\.macDisplay, display)
+                    .environment(\.ds3PointerTracker, input ? tracker : nil)
+                    .environment(\.socFrozen, frozen)
+                    .disabled(!input)
+                    .opacity(restoring ? 0 : 1)
+                    .allowsHitTesting(input)
+                    .accessibilityHidden(!input)
+                    .onAppear {
+                        if !input { homeEntrancePlayed = true }
+                        socRouteMotion.clear()
+                    }
+                    .onDisappear { homeEntrancePlayed = true }
+                    .zIndex(0)
             }
-            if router.destination.page == .cpu {
-                CPUPage(model: model, router: router, narrow: breakpoints.narrow)
-                    .id(router.destination.page)
-                    .transition(.identity)   // pages have no fade of their own (as before)
-                    .zIndex(1)               // a removing Home stays under the incoming page
+            if selected == .cpu {
+                if mountsPage {
+                    CPUPage(model: model, router: router, narrow: breakpoints.narrow, width: width.value,
+                            animatesRoute: !held, layoutEligible: layout, inputEligible: input,
+                            windowInteractions: interactions, canUseInput: {
+                                revealed() && (!tracksWindow || (viewport.windowKey && viewport.allowsInput))
+                            }, onLayoutReady: {
+                                guard canPlace() else { return }
+                                _ = revealViewport(.cpu, token: token, serial: serial)
+                            }, placementGeneration: token, canPlace: canPlace)
+                        .environment(\.macDisplay, display)
+                        .environment(\.ds3PointerTracker, input ? tracker : nil)
+                        .disabled(!input)
+                        .opacity(restoring ? 0 : 1)
+                        .allowsHitTesting(input)
+                        .accessibilityHidden(!input)
+                        .environment(\.socEffectsVisible, input)
+                        .environment(\.socFrozen, frozen)
+                        .transition(.identity)
+                        .onAppear {
+                            socRouteMotion.enter(serial: serial, resumes: router.socRouteRestoration.appeared || held)
+                        }
+                        .onChange(of: router.navigationSerial) { _, serial in
+                            if router.destination.page == .cpu { socRouteMotion.updateSerial(serial) }
+                        }
+                        .zIndex(1)
+                }
             } else if router.destination.page == .memory {
                 MemoryPage(model: model, router: router)
                     .id(router.destination.page)
@@ -433,12 +668,221 @@ struct MacContentView: View {
                     .zIndex(1)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background {
+            if MacViewport.retains(page) {
+                MacViewportAnchor(viewport: viewport, tracksWindow: tracksWindow,
+                                  invalidate: { visible, key, closing in
+                    let lostVisibility = viewport.allowsCollection && !visible
+                    if lostVisibility || closing { viewport.interrupted = true }
+                    let lostInput = viewport.allowsInput && (!visible || !key || closing)
+                    if lostInput { interactions.processDispatch?.cancel() }
+                    viewport.allowsCollection = visible && !closing
+                    viewport.allowsInput = visible && key && !closing
+                    if closing {
+                        model.detachSocPage(viewport.owner)
+                    } else if lostVisibility {
+                        model.setSocPageActive(viewport.owner, active: false)
+                        if viewport.page == page, router.mode == .mac {
+                            viewport.captureIfMounted(native: viewport.presenting, using: cacheViewportBitmap,
+                                                      allocateBacking: allocateBacking, fillCache: fillCache,
+                                                      layerBitmap: layerBitmap, fallback: staticCover)
+                        }
+                    }
+                    if lostInput { interactions.revokeInput() }
+                }, changed: { visible, key, closing in
+                    viewport.windowVisible = visible
+                    viewport.windowKey = key
+                    if closing { viewport.close() }
+                    else { reconcileViewport(published: true) }
+                }, laidOut: { reconcileViewport() })
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if let still {
+                MacViewportStill(image: still)
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
+                    .clipped()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .transition(.identity)
+            }
+        }
+        .onAppear { pointerViewport.wrappedValue = viewport }
+        .onChange(of: page, initial: true) { reconcileViewport() }
+        .onChange(of: covered, initial: true) { reconcileViewport() }
+        .onChange(of: socVisible) { reconcileViewport() }
+        .onDisappear {
+            if pointerViewport.wrappedValue === viewport { pointerViewport.wrappedValue = nil }
+            interactions.revokeInput()
+            model.detachSocPage(viewport.owner)
+            viewport.close()
+        }
         .onChange(of: router.destination.page == .home) { _, isHome in
             if !isHome { homeEntrancePlayed = true }
         }
         // The transaction form this file used before; nil under Reduce Motion / frozen = instant swap.
-        .animation((reduceMotion || DS3Motion.isFrozen) ? nil : .easeOut(duration: 0.25),
+        .animation((reduceMotion || DS3Motion.isFrozen || router.destination.page == .cpu || router.socHomeReturn != nil
+                    || socRouteMotion.returnDuration(serial: router.navigationSerial) != nil)
+                    ? nil : .easeOut(duration: 0.25),
                    value: router.destination.page == .home)
+    }
+
+    private func reconcileViewport() {
+        reconcileViewport(published: false)
+    }
+
+    private func reconcileViewport(published: Bool) {
+        guard router.mode == .mac, !viewport.closed, !viewport.capturing else { return }
+        if viewport.interrupted {
+            guard published else { return }
+            if viewport.mountsPage && (viewport.presenting || covered) {
+                viewport.park()
+            }
+            viewport.interrupted = false
+        }
+        if viewport.page != page {
+            interactions.revokeInput()
+            model.detachSocPage(viewport.owner)
+            viewport.select(page)
+            if MacViewport.retains(page) {
+                _ = viewport.prepareValues(for: page, model: model, inactive: !collectionAllowed)
+            }
+        }
+        guard MacViewport.retains(page) else {
+            coverReady(false)
+            return
+        }
+        if !canInteract || !collectionAllowed { interactions.processDispatch?.cancel() }
+        if collectionAllowed {
+            viewport.resume()
+        } else if covered || viewport.presenting {
+            model.setSocPageActive(viewport.owner, active: false)
+            if viewport.mountsPage {
+                let selected = page
+                let generation = viewport.generation
+                viewport.captureIfMounted(native: viewport.presenting, using: cacheViewportBitmap,
+                                          allocateBacking: allocateBacking, fillCache: fillCache,
+                                          layerBitmap: layerBitmap, fallback: staticCover)
+                guard router.mode == .mac, !viewport.closed else { return }
+                guard page == selected, viewport.page == selected, viewport.generation == generation,
+                      !collectionAllowed, covered || viewport.presenting else {
+                    reconcileViewport()
+                    return
+                }
+                if covered || !tracksWindow { interactions.revokeInput() }
+                viewport.park()
+            }
+        }
+        updateSampling()
+        coverReady(covered && !viewport.mountsPage)
+    }
+
+    private func updateSampling() {
+        guard router.mode == .mac, page == .cpu, viewport.page == .cpu, !viewport.closed else { return }
+        let active = collectionAllowed && viewport.mountsPage && viewport.presenting
+            && !viewport.restoring && !viewport.interrupted
+        model.attachSocPage(viewport.owner, active: active)
+        model.setSocPageActive(viewport.owner, active: active)
+    }
+
+    private func revealViewport(_ page: Page, token: Int, serial: Int) -> Bool {
+        let restoring = viewport.restoring
+        guard viewport.canPlace(page, token: token, serial: serial, restoring: restoring,
+                                router: router, visible: visible, notice: noticeNow?() ?? noticeCovers,
+                                tracked: tracksWindow) else { return false }
+        if page == .home { socRouteMotion.shownHomeSerial = serial }
+        if restoring {
+            viewport.finishRestore()
+            onPageAccess?("commit", false)
+            updateSampling()
+        }
+        return true
+    }
+}
+
+struct MacLanding: Equatable {
+    let y: CGFloat
+    let limit: CGFloat
+    let viewport: CGSize
+    let content: CGSize
+    let top: CGFloat?
+}
+
+struct MacTargetBounds: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        if let next = nextValue() { value = next }
+    }
+}
+
+extension View {
+    @MainActor
+    func macLanding(enabled: Bool, generation: Int, serial: Int, needsTarget: Bool,
+                    action: @escaping @MainActor (MacLanding) -> Void) -> some View {
+        backgroundPreferenceValue(MacTargetBounds.self) { target in
+            if enabled {
+                Color.clear
+                    .onGeometryChange(for: MacLanding?.self) { geometry in
+                        let content = geometry.size
+                        let y = -geometry.frame(in: .scrollView).minY
+                        guard let viewport = geometry.bounds(of: .scrollView)?.size,
+                              content.width.isFinite, content.height.isFinite, viewport.width.isFinite,
+                              viewport.height.isFinite, y.isFinite, content.width > 0, content.height > 0,
+                              viewport.width > 0, viewport.height > 0 else { return nil }
+                        let bounds = target.map { geometry[$0] }
+                        if needsTarget {
+                            guard let bounds, bounds.minY.isFinite, bounds.minX.isFinite,
+                                  bounds.width.isFinite, bounds.height.isFinite, bounds.height > 0 else { return nil }
+                        }
+                        return MacLanding(y: y, limit: max(0, content.height - viewport.height),
+                                          viewport: viewport, content: content, top: bounds?.minY)
+                    } action: { landing in
+                        if let landing { action(landing) }
+                    }
+                    .id([generation, serial])
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+@MainActor
+private final class SocRouteMotion {
+    var shownHomeSerial: Int?
+    private var serial: Int?
+    private var start: CFTimeInterval?
+
+    func enter(serial: Int, resumes: Bool) {
+        self.serial = serial
+        start = resumes ? nil : CACurrentMediaTime()
+    }
+
+    func updateSerial(_ serial: Int) { self.serial = serial }
+
+    func returnDuration(serial: Int) -> Double? {
+        guard serial - 1 == self.serial else { return nil }
+        guard let start else { return 0.25 }
+        return Self.duration(elapsed: CACurrentMediaTime() - start)
+    }
+
+    nonisolated static func duration(elapsed: Double) -> Double {
+        let damping = 0.75
+        let frequency = 2 * Double.pi / 0.50
+        let damped = frequency * (1 - damping * damping).squareRoot()
+        let residual = exp(-damping * frequency * elapsed)
+            * (cos(damped * elapsed) + damping * frequency / damped * sin(damped * elapsed))
+        let distance = min(1, max(0, 1 - residual))
+        return distance < 0.04 ? 0 : 0.25 * distance
+    }
+
+    func clear() {
+        serial = nil
+        start = nil
     }
 }
 
@@ -450,16 +894,421 @@ private enum SubtitleLevel { case full, mid, short }
 /// (REDESIGN-HOME) carries the label.
 private struct BackShortcuts: View {
     let action: () -> Void
+    var escape: (() -> Void)? = nil
     var body: some View {
         ZStack {
-            Button("", action: action).keyboardShortcut(.escape, modifiers: [])
-            Button("", action: action).keyboardShortcut("[", modifiers: .command)
+            Button(L.homeBackA11y, action: escape ?? action).keyboardShortcut(.escape, modifiers: [])
+                .accessibilityLabel(L.homeBackA11y)
+            Button(L.homeBackA11y, action: action).keyboardShortcut("[", modifiers: .command)
+                .accessibilityLabel(L.homeBackA11y)
         }
         .buttonStyle(.plain)
         .frame(width: 0, height: 0)
         .opacity(0)
         .accessibilityHidden(true)
     }
+}
+
+@MainActor final class MacPageValues {
+    let page: Page
+    var home: (input: HomeInput, pressure: MemoryPressureLevel?, gpu: Int?, interval: Int)?
+    var errors: (advice: String?, brew: String?)?
+    var chips: [HomeChip] = []
+    var expanded = false
+    var bar: (state: CPUPageModel, chip: String, cores: Int, cadence: Int?, warning: Int?, compact: Bool)?
+    var chip: (temperature: Int?, thermal: ThermalLevel?, watts: Double?, battery: BatteryChargeState?)?
+    var chart: SocChartSeries?
+    var register: SocUsageRegister.Readings?
+    var gpu: (shape: SocGPUListShape, scale: Double?)?
+    var rows: [Int32: GPUProcessRow] = [:]
+    var headings: [[Int]: (mean: Double?, frequency: FrequencyState)] = [:]
+    var loads: [Int: Int] = [:]
+    var sensors: (state: SensorsState, tiers: SocSensorsModel.PresentationRows?, superGroup: Bool)?
+    var processes: SocProcessCover?
+    var interactive = false
+    var reduced = false
+    var solid = false
+    var increased = false
+    var sections = false
+    var expandedCores = false
+    var together = false
+
+    init(page: Page) { self.page = page }
+
+    func seed(_ model: AppModel, page: Page, inactive: Bool) {
+        interactive = model.socR18Fixture?.interactive == true
+        reduced = model.socFixtureReducedMotion
+        solid = model.socFixtureSolid
+        increased = model.socFixtureIncreasedContrast
+        sections = model.socFixtureRevealSections
+        expandedCores = model.socInitialCoreDisclosure
+        together = model.socInitialChartTogether
+        guard inactive else { return }
+        if page == .home {
+            home = HomeNowCard.readings(model)
+            errors = (model.security.adviceError, model.brew.upgradeError)
+            chips = HomeModel.chips(HomeInput.attention(model))
+        } else if page == .cpu {
+            bar = CPUPageBar.readings(model, compact: model.socInitialCompactWarning)
+            chip = (model.socTempC, model.thermal, model.socLive.powerW, model.battery?.state)
+            sensors = SocSensorsCard.readings(model)
+            processes = SocProcessCard.initialCover(model)
+        }
+    }
+}
+
+struct MacPageDisplay: Sendable {
+    var values: MacPageValues? = nil
+    var held = false
+    var access: (@MainActor @Sendable (String, Bool) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    @Entry var macDisplay = MacPageDisplay()
+}
+
+/// Presentation lifetime for one selected window route. The sampler has a
+/// separate app-wide gate and retains readings independently of this image.
+@MainActor @Observable
+final class MacViewport {
+    private(set) var owner = UUID()
+    private(set) var page: Page?
+    private(set) var generation = 0
+    private(set) var mountsPage = true
+    private(set) var presenting = false
+    private(set) var restoring = false
+    var waitingForCapture: Bool { false }
+    private(set) var closed = false
+    var windowVisible = false
+    var windowKey = false
+    private(set) var still: NSImage?
+    @ObservationIgnored private(set) var values: MacPageValues?
+    @ObservationIgnored var interrupted = false
+    @ObservationIgnored var allowsCollection = false
+    @ObservationIgnored var allowsInput = false
+    @ObservationIgnored weak var anchor: NSView?
+    @ObservationIgnored private var pendingStill: NSImage?
+    @ObservationIgnored private(set) var capturing = false
+    @ObservationIgnored private var lastViewportRect: NSRect?
+
+    static func retains(_ page: Page) -> Bool { page == .home || page == .cpu }
+
+    func prepareValues(for page: Page, model: AppModel, inactive: Bool) -> MacPageValues {
+        if let values, values.page == page { return values }
+        let values = MacPageValues(page: page)
+        values.seed(model, page: page, inactive: inactive)
+        self.values = values
+        return values
+    }
+
+    func canPlace(_ page: Page, token: Int, serial: Int, restoring expected: Bool,
+                  router: NavigationRouter, visible: Bool, notice: Bool, tracked: Bool) -> Bool {
+        restoring == expected && router.mode == .mac && router.destination.page == page
+            && router.navigationSerial == serial && self.page == page && generation == token
+            && !closed && mountsPage && presenting && !capturing && !interrupted && visible
+            && (!tracked || allowsCollection) && !router.isReportShown && !notice
+    }
+
+    func select(_ page: Page) {
+        if !Self.retains(page) || values?.page != page { values = nil }
+        interrupted = false
+        self.page = page
+        if page == .cpu { owner = UUID() }
+        generation &+= 1
+        mountsPage = true
+        presenting = false
+        restoring = false
+        lastViewportRect = nil
+        pendingStill = nil
+        still = nil
+    }
+
+    @discardableResult
+    func noteLayout() -> Bool {
+        guard let anchor, let host = anchor.window?.contentView else { return false }
+        let rect = anchor.convert(anchor.bounds, to: host).intersection(host.bounds)
+        guard rect.width.isFinite, rect.height.isFinite, rect.width > 0, rect.height > 0 else { return false }
+        let scaled = host.convertToBacking(rect)
+        guard scaled.width.isFinite, scaled.height.isFinite, scaled.width >= 2, scaled.height >= 2 else { return false }
+        lastViewportRect = rect
+        return true
+    }
+
+    func captureIfMounted(native: Bool = true,
+                          using makeBitmap: (NSView, NSRect) -> NSBitmapImageRep? = { $0.bitmapImageRepForCachingDisplay(in: $1) },
+                          allocateBacking: @MainActor (NSView, NSRect) -> NSBitmapImageRep? = MacViewport.backingScaleBitmap,
+                          fillCache: @MainActor (NSView, NSRect, NSBitmapImageRep) -> NSBitmapImageRep? = MacViewport.fillCache,
+                          layerBitmap: @MainActor (NSView, NSRect) -> NSBitmapImageRep? = MacViewport.layerBitmap,
+                          fallback: (NSSize?) -> NSImage? = { _ in nil }) {
+        guard let page, !closed, mountsPage, !restoring, still == nil, pendingStill == nil, !capturing else { return }
+        let generation = generation
+        capturing = true
+        defer { capturing = false }
+        if native { noteLayout() }
+        let image: NSImage?
+        if native, let host = anchor?.window?.contentView, let lastViewportRect {
+            let rect = lastViewportRect.intersection(host.bounds)
+            let backing = host.convertToBacking(rect)
+            if rect.width.isFinite, rect.height.isFinite, rect.width > 0, rect.height > 0,
+               backing.width.isFinite, backing.height.isFinite, backing.width >= 2, backing.height >= 2 {
+                func cachedImage(_ allocation: NSBitmapImageRep?) -> NSImage? {
+                    guard let allocation, let bitmap = fillCache(host, rect, allocation) else { return nil }
+                    return Self.image(bitmap, size: rect.size)
+                }
+                image = cachedImage(makeBitmap(host, rect))
+                    ?? cachedImage(allocateBacking(host, rect))
+                    ?? layerBitmap(host, rect).flatMap { Self.image($0, size: rect.size) }
+                    ?? fallback(rect.size)
+            } else {
+                image = fallback(lastViewportRect.size)
+            }
+        } else {
+            image = fallback(lastViewportRect?.size)
+        }
+        guard self.page == page, self.generation == generation, !closed, mountsPage, !restoring else { return }
+        pendingStill = image
+    }
+
+    static func backingScaleBitmap(_ host: NSView, rect: NSRect) -> NSBitmapImageRep? {
+        let backing = host.convertToBacking(rect)
+        guard backing.width.isFinite, backing.height.isFinite, backing.width >= 2, backing.height >= 2,
+              ceil(backing.width) < CGFloat(Int.max), ceil(backing.height) < CGFloat(Int.max) else { return nil }
+        return NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(ceil(backing.width)),
+                                pixelsHigh: Int(ceil(backing.height)), bitsPerSample: 8, samplesPerPixel: 4,
+                                hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0,
+                                bitsPerPixel: 0)
+    }
+
+    static func fillCache(_ host: NSView, _ rect: NSRect, _ bitmap: NSBitmapImageRep) -> NSBitmapImageRep? {
+        bitmap.size = rect.size
+        host.cacheDisplay(in: rect, to: bitmap)
+        return bitmap
+    }
+
+    static func layerBitmap(_ host: NSView, _ rect: NSRect) -> NSBitmapImageRep? {
+        let backing = host.convertToBacking(rect)
+        guard let model = host.layer, rect.width > 0, rect.height > 0,
+              backing.width.isFinite, backing.height.isFinite, backing.width >= 2, backing.height >= 2,
+              ceil(backing.width) < CGFloat(Int.max), ceil(backing.height) < CGFloat(Int.max) else { return nil }
+        let width = Int(ceil(backing.width))
+        let height = Int(ceil(backing.height))
+        let format = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: format) else { return nil }
+        let layer = model.presentation() ?? model
+        let y = host.isFlipped == layer.isGeometryFlipped ? rect.minY - host.bounds.minY : host.bounds.maxY - rect.maxY
+        let crop = CGRect(x: layer.bounds.minX + rect.minX - host.bounds.minX,
+                          y: layer.bounds.minY + y, width: rect.width, height: rect.height)
+        let sx = CGFloat(width) / crop.width
+        let sy = CGFloat(height) / crop.height
+        if layer.isGeometryFlipped { context.translateBy(x: 0, y: CGFloat(height)) }
+        context.scaleBy(x: sx, y: layer.isGeometryFlipped ? -sy : sy)
+        context.translateBy(x: -crop.minX, y: -crop.minY)
+        context.clip(to: crop)
+        layer.render(in: context)
+        return context.makeImage().map { NSBitmapImageRep(cgImage: $0) }
+    }
+
+    static func image(_ bitmap: NSBitmapImageRep, size: NSSize) -> NSImage? {
+        bitmap.size = size
+        // A mounted Home or SoC viewport contains multiple colors even in a
+        // frozen fixture. Reject an empty or flat cache before parking it.
+        guard bitmap.pixelsWide > 0, bitmap.pixelsHigh > 0,
+              let first = bitmap.colorAt(x: 0, y: 0) else { return nil }
+        for row in 0..<12 {
+            let y = (bitmap.pixelsHigh - 1) * row / 11
+            for column in 0..<16 {
+                let x = (bitmap.pixelsWide - 1) * column / 15
+                if let color = bitmap.colorAt(x: x, y: y), color.alphaComponent > 0, color != first {
+                    let image = NSImage(size: size)
+                    image.addRepresentation(bitmap)
+                    return image
+                }
+            }
+        }
+        return nil
+    }
+
+    func park() {
+        guard !closed, !capturing, mountsPage else { return }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            generation &+= 1
+            still = still ?? pendingStill
+            pendingStill = nil
+            mountsPage = false
+            presenting = false
+            restoring = false
+        }
+    }
+
+    func resume() {
+        pendingStill = nil
+        guard !presenting else { return }
+        withTransaction(Transaction(animation: nil)) {
+            if !mountsPage {
+                generation &+= 1
+                restoring = true
+            }
+            mountsPage = true
+            presenting = true
+        }
+    }
+
+    func finishRestore() {
+        withTransaction(Transaction(animation: nil)) {
+            still = nil
+            restoring = false
+        }
+    }
+
+    func close() {
+        values = nil
+        interrupted = false
+        allowsCollection = false
+        allowsInput = false
+        closed = true
+        generation &+= 1
+        pendingStill = nil
+        still = nil
+        lastViewportRect = nil
+    }
+}
+
+/// Native viewport bounds and window facts. The anchor never draws or takes input.
+private struct MacViewportAnchor: NSViewRepresentable {
+    let viewport: MacViewport
+    var tracksWindow: Bool
+    var invalidate: (Bool, Bool, Bool) -> Void
+    var changed: (Bool, Bool, Bool) -> Void
+    var laidOut: () -> Void
+
+    func makeNSView(context: Context) -> Observer {
+        let observer = Observer()
+        observer.tracksWindow = tracksWindow
+        configure(observer)
+        return observer
+    }
+
+    private func configure(_ observer: Observer) {
+        viewport.anchor = observer
+        observer.viewport = viewport
+        observer.invalidate = invalidate
+        observer.changed = changed
+        observer.laidOut = laidOut
+    }
+
+    func updateNSView(_ observer: Observer, context: Context) { configure(observer) }
+    static func dismantleNSView(_ observer: Observer, coordinator: ()) { observer.stop() }
+
+    final class Observer: NSView {
+        var tracksWindow = false
+        weak var viewport: MacViewport?
+        var invalidate: ((Bool, Bool, Bool) -> Void)?
+        var changed: ((Bool, Bool, Bool) -> Void)?
+        var laidOut: (() -> Void)?
+        private var notifications: [NSObjectProtocol] = []
+        private var facts: (visible: Bool, key: Bool, closed: Bool)?
+        private var publish: Task<Void, Never>?
+        private var layoutNotice: Task<Void, Never>?
+        private var reportedLayout = false
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if tracksWindow, let window, window !== newWindow { invalidate?(false, false, false) }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        override func layout() {
+            super.layout()
+            reportLayout()
+        }
+
+        private func reportLayout() {
+            guard let viewport, viewport.noteLayout() else { return }
+            guard !reportedLayout else { return }
+            reportedLayout = true
+            layoutNotice?.cancel()
+            layoutNotice = Task { @MainActor [weak self] in
+                guard !Task.isCancelled, let self, self.window != nil else { return }
+                self.laidOut?()
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
+            reportLayout()
+            guard tracksWindow, let window else { return }
+            let names: [NSNotification.Name] = [NSWindow.didChangeOcclusionStateNotification,
+                                                NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
+                                                NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                                                NSWindow.willCloseNotification]
+            let center = NotificationCenter.default
+            notifications = names.map { name in
+                center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.refresh(closing: name == NSWindow.willCloseNotification,
+                                      resigningKey: name == NSWindow.didResignKeyNotification)
+                    }
+                }
+            }
+            for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+                notifications.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.refresh() }
+                })
+            }
+            refresh()
+        }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            reportLayout()
+        }
+
+        private func refresh(closing: Bool = false, resigningKey: Bool = false) {
+            guard facts?.closed != true else { return }
+            let visible = !closing && NSApp.isActive && window?.isVisible == true && window?.isMiniaturized == false
+                && window?.occlusionState.contains(.visible) == true
+            let key = visible && !resigningKey && window?.isKeyWindow == true
+            guard facts?.visible != visible || facts?.key != key || closing else { return }
+            invalidate?(visible, key, closing)
+            facts = (visible, key, closing)
+            publish?.cancel()
+            publish = Task { @MainActor [weak self] in
+                guard !Task.isCancelled else { return }
+                self?.changed?(visible, key, closing)
+            }
+        }
+
+        func stop() {
+            for observer in notifications { NotificationCenter.default.removeObserver(observer) }
+            notifications.removeAll()
+            facts = nil
+            publish?.cancel()
+            publish = nil
+            layoutNotice?.cancel()
+            layoutNotice = nil
+            reportedLayout = false
+        }
+    }
+}
+
+private struct MacViewportStill: NSViewRepresentable {
+    let image: NSImage
+
+    func makeNSView(context: Context) -> NSImageView {
+        let view = NSImageView()
+        view.identifier = NSUserInterfaceItemIdentifier("mac-viewport-still")
+        view.imageScaling = .scaleNone
+        view.imageAlignment = .alignTopLeft
+        view.setAccessibilityElement(false)
+        return view
+    }
+
+    func updateNSView(_ view: NSImageView, context: Context) { view.image = image }
 }
 
 // MARK: - This Mac header actions
@@ -477,6 +1326,7 @@ struct MacHeaderActions: View {
     /// full row would not fit with the margin to spare, decided at the window root inside the tier transaction so
     /// Report and Refresh animate between their two forms (one identity each).
     let compact: Bool
+    let pointer: DS3PointerTracker
 
     var body: some View {
         let tasks = HomeModel.tasks(model.assessment, report: model.homeReport, disk: model.disk, battery: model.battery)
@@ -493,8 +1343,12 @@ struct MacHeaderActions: View {
 
     private func row(status: HomeStatus, busy: Bool, compact: Bool) -> MacActionsRow {
         MacActionsRow(status: status, busy: busy, compact: compact,
-                      onReport: { router.isReportShown = true },
+                      onReport: showReport,
                       onRefresh: { model.refreshReport(trigger: .button) })
+    }
+
+    func showReport() {
+        pointer.beginCover { router.isReportShown = true }
     }
 
     /// Ideal width of the full row with the WIDEST of the four status texts, so the committed form never depends on

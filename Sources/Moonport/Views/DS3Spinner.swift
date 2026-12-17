@@ -66,15 +66,22 @@ struct DS3SpinnerLayer: NSViewRepresentable {
     let size: CGFloat
     let spins: Bool
     let label: String
+    var storageHead: Color? = nil
 
     func makeNSView(context: Context) -> DS3SpinnerView {
         let v = DS3SpinnerView()
+        v.storageHead = storageHead
         v.configure(role: role, size: size, spins: spins, label: label)
         return v
     }
 
     func updateNSView(_ nsView: DS3SpinnerView, context: Context) {
+        nsView.storageHead = storageHead
         nsView.configure(role: role, size: size, spins: spins, label: label)
+    }
+
+    static func dismantleNSView(_ view: DS3SpinnerView, coordinator: ()) {
+        if view.storageHead != nil { view.stopStorageSpin() }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: DS3SpinnerView, context: Context) -> CGSize? {
@@ -94,6 +101,14 @@ final class DS3SpinnerView: NSView {
     private var spins = false
     private var label = ""
     private var pathSize: CGFloat?
+    var storageHead: Color? {
+        didSet { if oldValue != storageHead { resolveColors() } }
+    }
+
+    func stopStorageSpin() {
+        spins = false
+        rotor.removeAnimation(forKey: "spin")
+    }
 
     /// In flipped geometry a positive z rotation is clockwise on screen (unverified until the live check L3); CSS
     /// `rotate(360deg)` is clockwise.
@@ -172,8 +187,8 @@ final class DS3SpinnerView: NSView {
     private func resolveColors() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        rest.strokeColor = ds3Resolve(role.rest, in: effectiveAppearance)
-        if let h = role.head {
+        rest.strokeColor = ds3Resolve(storageHead == nil ? role.rest : DS3.track, in: effectiveAppearance)
+        if let h = storageHead ?? role.head {
             head.strokeColor = ds3Resolve(h, in: effectiveAppearance)
             head.isHidden = false
         } else {

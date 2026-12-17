@@ -366,6 +366,15 @@ struct DSSlidingSegmented<T: Hashable>: View {
     /// Opt-in kinetic lens (S3): spring travel with a pulse, drag and throw, arrow/Home/End keys. Off = the classic
     /// stretch-and-spring thumb, unchanged.
     private let kinetic: Bool
+    @Environment(\.storageIsLive) private var storageIsLive
+    @Environment(\.socFrozen) private var socFrozen
+    @Environment(\.socReducedMotion) private var socReducedMotion
+    private let storageStyle: Bool
+    private let compactLift: Bool
+    private let socActive: Bool?
+    private let socFocus: Binding<Bool>?
+    private let socCanUseInput: (() -> Bool)?
+    @State private var segmentVisible = true
     @State private var lens = KineticLensState()
     @FocusState private var focusedIndex: Int?
     @GestureState private var dragActive = false
@@ -374,7 +383,9 @@ struct DSSlidingSegmented<T: Hashable>: View {
          groupLabel: String? = nil,
          identifier: @escaping (T) -> String? = { _ in nil },
          disabled: @escaping (T) -> Bool = { _ in false }, disabledHelp: String? = nil,
-         onReselect: ((T) -> Void)? = nil, kinetic: Bool = false, label: @escaping (T) -> String) {
+         onReselect: ((T) -> Void)? = nil, kinetic: Bool = false, storageStyle: Bool = false, compactLift: Bool = false,
+         socActive: Bool? = nil, socFocus: Binding<Bool>? = nil, socCanUseInput: (() -> Bool)? = nil,
+         label: @escaping (T) -> String) {
         self.options = options
         self._selection = selection
         self.size = size
@@ -383,7 +394,12 @@ struct DSSlidingSegmented<T: Hashable>: View {
         self.disabled = disabled
         self.disabledHelp = disabledHelp
         self.onReselect = onReselect
+        self.compactLift = compactLift
         self.kinetic = kinetic
+        self.storageStyle = storageStyle
+        self.socActive = socActive
+        self.socFocus = socFocus
+        self.socCanUseInput = socCanUseInput
         self.label = label
     }
 
@@ -402,19 +418,10 @@ struct DSSlidingSegmented<T: Hashable>: View {
 
     private func segmentButton(_ index: Int, _ option: T) -> some View {
         Button {
+            if socActive != nil && isPointerEvent { focusedIndex = nil }
             select(option)
         } label: {
-            Text(label(option))
-                .font(size.font)
-                .foregroundStyle(option == selection ? DS3.ink : DS3.muted)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .padding(.horizontal, size.hPad)
-                .padding(.vertical, size.vPad)
-                .contentShape(Rectangle())
-                // macOS shows no help tag on a disabled button, so the tooltip sits on the label
-                // view, which stays hit-testable (History.dc.html:82 `title` on a wrapper).
-                .help(disabled(option) ? (disabledHelp ?? "") : "")
+            segmentLabel(option)
         }
         .buttonStyle(.plain)
         .disabled(disabled(option))
@@ -432,8 +439,46 @@ struct DSSlidingSegmented<T: Hashable>: View {
         }
     }
 
+    private func segmentLabel(_ option: T) -> some View {
+        Text(label(option))
+            .font(size.font)
+            .foregroundStyle(option == selection ? DS3.ink : DS3.muted)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(height: storageStyle ? 16 : nil)
+            .padding(.horizontal, size.hPad)
+            .padding(.vertical, size.vPad)
+            .contentShape(Rectangle())
+            // macOS shows no help tag on a disabled button, so the tooltip sits on the label
+            // view, which stays hit-testable (History.dc.html:82 `title` on a wrapper).
+            .help(disabled(option) ? (disabledHelp ?? "") : "")
+    }
+
+    private var settledStorageBody: some View {
+        HStack(spacing: size.gap) {
+            ForEach(options, id: \.self) { option in
+                segmentLabel(option).background {
+                    if option == selection { thumb }
+                }
+            }
+        }
+        .padding(containerPadding)
+        .background { track }
+    }
+
     var body: some View {
-        if kinetic { kineticBody } else { classicBody }
+        if kinetic && (socActive == false || (storageStyle && !storageIsLive)) {
+            settledStorageBody
+                .accessibilityHidden(socActive == false)
+        } else if kinetic && storageStyle {
+            kineticBody
+                .gesture(StorageLensGesture(changed: storageChanged, ended: storageEnded, cancelled: cancelDrag))
+                .onScrollVisibilityChange(threshold: 0.001) { visible in
+                    segmentVisible = visible
+                    if !visible { stopStorageLens() }
+                }
+                .onDisappear { stopStorageLens() }
+        } else if kinetic { kineticBody } else { classicBody }
     }
 
     private var classicBody: some View {
@@ -476,7 +521,7 @@ struct DSSlidingSegmented<T: Hashable>: View {
     }
 
     private func select(_ option: T) {
-        guard !disabled(option) else { return }
+        guard !disabled(option), socCanUseInput?() != false else { return }
         if kinetic { selectKinetic(option); return }
         guard option != selection else {
             onReselect?(option)
@@ -509,7 +554,17 @@ struct DSSlidingSegmented<T: Hashable>: View {
 
 extension DSSlidingSegmented {
     /// Reduce Motion or a frozen snapshot: the lens snaps and does not lift.
-    private var snaps: Bool { reduceMotion || DS3Motion.isFrozen }
+    private var snaps: Bool {
+        reduceMotion || DS3Motion.isFrozen || (storageStyle && !segmentVisible)
+            || (socActive != nil && (socFrozen || socReducedMotion))
+    }
+
+    private var isPointerEvent: Bool {
+        switch NSApp.currentEvent?.type {
+        case .leftMouseDown, .leftMouseUp, .leftMouseDragged: true
+        default: false
+        }
+    }
 
     private var widthArray: [CGFloat] { options.indices.map { widths[$0] ?? 0 } }
 
@@ -548,6 +603,13 @@ extension DSSlidingSegmented {
             ForEach(Array(options.enumerated()), id: \.element) { index, option in
                 segmentButton(index, option)
                     .focused($focusedIndex, equals: index)
+                    .focusEffectDisabled(socActive != nil)
+                    .overlay {
+                        if socActive != nil, focusedIndex == index {
+                            Capsule(style: .circular).strokeBorder(DS3.accentInk, lineWidth: 2)
+                                .allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }
             }
         }
         .coordinateSpace(.named("ds-kinetic"))
@@ -555,19 +617,50 @@ extension DSSlidingSegmented {
         .background(alignment: .topLeading) {
             ZStack(alignment: .topLeading) {
                 track
-                kineticThumb
+                if storageStyle && !DS3Motion.isFrozen && segmentVisible {
+                    let rest = KineticLensMotion.restBox(index: selectedIndex, widths: widthArray, gap: size.gap, height: rowHeight)
+                    StorageLensLayer(lens: lens, box: snaps ? rest : lensBox(at: Date()), rest: rest,
+                                     moves: !snaps, compact: compactLift)
+                        .padding(containerPadding).allowsHitTesting(false).accessibilityHidden(true)
+                } else if storageStyle {
+                    let box = lensBox(at: Date())
+                    thumb.frame(width: box.width, height: box.height)
+                        .offset(x: containerPadding + box.minX, y: containerPadding + box.minY)
+                } else if socActive != nil && snaps {
+                    let box = lensBox(at: Date())
+                    thumb.frame(width: box.width, height: box.height)
+                        .offset(x: containerPadding + box.minX, y: containerPadding + box.minY)
+                } else { kineticThumb }
             }
         }
         .highPriorityGesture(
             DragGesture(minimumDistance: KineticLensMotion.activation, coordinateSpace: .named("ds-kinetic"))
                 .updating($dragActive) { _, state, _ in state = true }
                 .onChanged { dragChanged($0) }
-                .onEnded { dragEnded($0) }
+                .onEnded { dragEnded($0) }, including: storageStyle ? .subviews : .all
         )
-        .onKeyPress(keys: [.leftArrow, .rightArrow, .home, .end]) { press in keyMove(press.key) }
+        .onKeyPress(keys: [.leftArrow, .rightArrow, .home, .end, .return]) { press in
+            guard socCanUseInput?() != false else { return .ignored }
+            if press.key == .return {
+                guard storageStyle || socActive != nil, let focusedIndex else { return .ignored }
+                select(options[focusedIndex])
+                return .handled
+            }
+            return keyMove(press.key)
+        }
         .onChange(of: dragActive) { _, active in
             guard !active else { return }
             if lens.dragging { cancelDrag() } else { lens.rejected = false }
+        }
+        .onChange(of: focusedIndex) { _, index in
+            guard socActive != nil else { return }
+            if index != nil && isPointerEvent { focusedIndex = nil }
+            let isFocused = focusedIndex != nil
+            if socFocus?.wrappedValue != isFocused { socFocus?.wrappedValue = isFocused }
+        }
+        .onChange(of: socFocus?.wrappedValue, initial: true) { _, requested in
+            if requested == true && focusedIndex == nil { focusedIndex = committedIndex }
+            else if requested == false { focusedIndex = nil }
         }
         .onChange(of: widths) { _, _ in retarget() }
         .onChange(of: selection) { _, new in
@@ -578,16 +671,31 @@ extension DSSlidingSegmented {
             }
         }
         // Reduce Motion switched on mid-travel: the lens settles at once instead of finishing the spring.
-        .onChange(of: snaps) { _, now in if now { lens.start = nil } }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in cancelDrag() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-            cancelDrag()
+        .onChange(of: snaps) { _, now in
+            if now {
+                if storageStyle { stopStorageLens() } else { lens.start = nil }
+            }
         }
-        .task(id: lens.generation) {
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            if socActive == nil { cancelDrag() }
+            else { revokeSocInput() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            if socActive == nil { cancelDrag() }
+            else { revokeSocInput() }
+        }
+        .task(id: storageStyle && lens.start == nil ? nil : lens.generation) {
             guard lens.start != nil else { return }
             let generation = lens.generation
             try? await Task.sleep(for: .seconds(KineticLensMotion.travel))
             if !Task.isCancelled, lens.generation == generation { lens.start = nil }
+        }
+        .onDisappear {
+            if socActive != nil {
+                lens = KineticLensState()
+                focusedIndex = nil
+                socFocus?.wrappedValue = false
+            }
         }
         .modifier(DSOptionalAXGroupLabel(label: groupLabel))
     }
@@ -612,8 +720,44 @@ extension DSSlidingSegmented {
 
     // MARK: Drag
 
+    private func storageChanged(_ dx: CGFloat, _ began: Bool) {
+        if began { lens.rejected = false }
+        guard !lens.rejected && segmentVisible else { return }
+        let centres = KineticLensMotion.centres(widths: widthArray, gap: size.gap)
+        guard let first = centres.first, let last = centres.last, last > first else { return }
+        if !lens.dragging {
+            lens.originFraction = (lensBox(at: Date()).midX - first) / (last - first)
+            lens.committedAtDragStart = committedIndex
+            lens.start = nil
+            lens.dragging = true
+            lens.lifted = true
+        }
+        lens.dragFraction = min(1, max(0, lens.originFraction + dx / (last - first)))
+    }
+
+    private func storageEnded(_ velocity: CGFloat) {
+        defer { lens.rejected = false }
+        guard lens.dragging else { return }
+        let now = Date()
+        let box = lensBox(at: now)
+        let centres = KineticLensMotion.centres(widths: widthArray, gap: size.gap)
+        let target = StorageLensDrag.target(centre: box.midX, velocity: velocity, centres: centres)
+        if let write = lens.endDrag(box: box, velocity: 0, centres: centres, enabled: [target],
+                                    selected: selectedIndex, at: now, widths: widthArray, gap: size.gap,
+                                    height: rowHeight, animates: !snaps) {
+            selection = options[write]
+        }
+    }
+
+    private func stopStorageLens() {
+        if lens.dragging {
+            _ = lens.cancelDrag(selected: selectedIndex, optionCount: options.count, gestureActive: true)
+        }
+        lens.start = nil
+    }
+
     private func dragChanged(_ v: DragGesture.Value) {
-        if lens.rejected { return }
+        guard !lens.rejected, socCanUseInput?() != false else { return }
         let dx = v.translation.width, dy = v.translation.height
         let centres = KineticLensMotion.centres(widths: widthArray, gap: size.gap)
         guard let first = centres.first, let last = centres.last, last > first else { return }
@@ -623,6 +767,7 @@ extension DSSlidingSegmented {
                 lens.rejected = true
                 return
             }
+            if socActive != nil { focusedIndex = nil }
             let presented = lensBox(at: Date())
             lens.originFraction = min(max((presented.midX - first) / (last - first), 0), 1)
             lens.dragging = true
@@ -637,6 +782,7 @@ extension DSSlidingSegmented {
     private func dragEnded(_ v: DragGesture.Value) {
         defer { lens.rejected = false }
         guard lens.dragging else { return }
+        guard socCanUseInput?() != false else { revokeSocInput(); return }
         let now = Date()
         let box = lensBox(at: now)
         let stale = lens.lastChange.map { now.timeIntervalSince($0) > KineticLensMotion.staleVelocity } ?? true
@@ -655,9 +801,18 @@ extension DSSlidingSegmented {
     private func cancelDrag() {
         guard lens.dragging else { return }
         let box = lensBox(at: Date())
-        let r = lens.cancelDrag(selected: selectedIndex, optionCount: options.count, gestureActive: dragActive)
+        let r = lens.cancelDrag(selected: selectedIndex, optionCount: options.count, gestureActive: storageStyle || dragActive)
         if r.restore { selection = options[r.target] }
         travel(from: box, to: r.target, pulse: false, at: Date())
+    }
+
+    private func revokeSocInput() {
+        // Native key loss is delivered even if SwiftUI coalesces a rapid regain.
+        // Discard the rest of this gesture and settle without starting a travel.
+        _ = lens.cancelDrag(selected: selectedIndex, optionCount: options.count, gestureActive: dragActive)
+        lens.start = nil
+        focusedIndex = nil
+        socFocus?.wrappedValue = false
     }
 
     // MARK: Keys, width changes
@@ -709,5 +864,285 @@ struct BleedRect: Shape {
             width: rect.width + leading + trailing,
             height: rect.height + top + bottom
         ))
+    }
+}
+
+// AppKit leaves the sequence possible until an axis wins. Delaying primary events
+// until failure preserves native clicks without delivering a second click on release.
+private struct StorageLensGesture: NSGestureRecognizerRepresentable {
+    let changed: (CGFloat, Bool) -> Void
+    let ended: (CGFloat) -> Void
+    let cancelled: () -> Void
+
+    func makeNSGestureRecognizer(context: Context) -> Recognizer {
+        let recognizer = Recognizer(target: nil, action: nil)
+        recognizer.delaysPrimaryMouseButtonEvents = true
+        return recognizer
+    }
+
+    func handleNSGestureRecognizerAction(_ recognizer: Recognizer, context: Context) {
+        switch recognizer.state {
+        case .began, .changed: changed(recognizer.dx, recognizer.state == .began)
+        case .ended: ended(recognizer.throwSpeed)
+        case .cancelled: cancelled()
+        default: break
+        }
+    }
+
+    final class Recognizer: NSGestureRecognizer {
+        private var origin = CGPoint.zero
+        private var sample = StorageLensDrag(time: 0)
+        var dx: CGFloat = 0
+        var throwSpeed: CGFloat = 0
+
+        override func mouseDown(with event: NSEvent) {
+            super.mouseDown(with: event)
+            origin = event.locationInWindow
+            sample = StorageLensDrag(time: event.timestamp)
+        }
+        override func mouseDragged(with event: NSEvent) {
+            super.mouseDragged(with: event)
+            dx = event.locationInWindow.x - origin.x
+            sample.update(dx: dx, dy: event.locationInWindow.y - origin.y, time: event.timestamp)
+            switch sample.axis {
+            case .pending: break
+            case .vertical: state = .failed
+            case .horizontal: state = state == .possible ? .began : .changed
+            }
+        }
+        override func mouseUp(with event: NSEvent) {
+            super.mouseUp(with: event)
+            throwSpeed = sample.release(at: event.timestamp)
+            state = state == .possible ? .failed : .ended
+        }
+        override func mouseCancelled(with event: NSEvent) {
+            super.mouseCancelled(with: event)
+            state = state == .possible ? .failed : .cancelled
+        }
+    }
+}
+
+// One surface at rest and in flight. Core Animation interpolates capsule paths
+// in points, leaving the border widths and exterior-only shadows independent of size.
+private struct StorageLensLayer: NSViewRepresentable {
+    let lens: KineticLensState
+    let box: CGRect
+    let rest: CGRect
+    let moves: Bool
+    let compact: Bool
+
+    func makeNSView(context: Context) -> Host { Host(frame: .zero) }
+    func updateNSView(_ view: Host, context: Context) { view.apply(self) }
+    static func dismantleNSView(_ view: Host, coordinator: ()) { view.stop() }
+
+    final class Host: NSView {
+        private let carrier = CALayer()
+        private let shadowGroup = CALayer()
+        private let cutout = CAShapeLayer()
+        private let shadows = DS3Shadow.lens.layers.map { _ in CALayer() }
+        private let liftShadow = CALayer()
+        private let face = CAShapeLayer()
+        private let chip = CAShapeLayer()
+        private let border = CAShapeLayer()
+        private let highlight = CAGradientLayer()
+        private let highlightMask = CAShapeLayer()
+        private var generation: Int?
+        private var dragging = false
+        private var liftDeadline: CFTimeInterval?
+        private var baseBox: CGRect = .zero
+        private var envelope: CGRect = .zero
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layerContentsRedrawPolicy = .never
+            layer?.addSublayer(carrier)
+            carrier.anchorPoint = .zero
+
+            carrier.addSublayer(shadowGroup)
+            shadowGroup.mask = cutout
+            cutout.fillRule = .evenOdd
+            cutout.fillColor = NSColor.black.cgColor
+            for shadow in shadows + [liftShadow] { shadowGroup.addSublayer(shadow) }
+
+            carrier.addSublayer(face)
+            carrier.addSublayer(chip)
+            carrier.addSublayer(border)
+            carrier.addSublayer(highlight)
+            border.fillColor = nil
+            border.lineWidth = 0.5
+            highlight.startPoint = CGPoint(x: 0.5, y: 0)
+            highlight.endPoint = CGPoint(x: 0.5, y: 1)
+            highlight.mask = highlightMask
+            highlightMask.strokeColor = NSColor.black.cgColor
+            highlightMask.fillColor = nil
+            highlightMask.lineWidth = 1
+            liftShadow.shadowColor = NSColor.black.cgColor
+            liftShadow.shadowOffset = CGSize(width: 0, height: 10)
+            liftShadow.shadowRadius = 12
+            chip.opacity = 0
+            updateColors()
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            updateColors()
+        }
+
+        private func updateColors() {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            face.fillColor = ds3Resolve(DS3.lens, in: effectiveAppearance)
+            border.strokeColor = ds3Resolve(DS3.rimMid, in: effectiveAppearance)
+            chip.fillColor = ds3Resolve(DS3.chip, in: effectiveAppearance)
+            let ramp = RimAmbient.ramp(alpha: 0.55, ground: DS3.rimGroundDark)
+            highlight.colors = ramp.map { ds3Resolve(DS3.rimHi.opacity($0.multiplier), in: effectiveAppearance) }
+            highlight.locations = ramp.map { NSNumber(value: 0.18 * $0.location) }
+            for (shadow, style) in zip(shadows, DS3Shadow.lens.layers) {
+                shadow.shadowColor = ds3Resolve(style.color, in: effectiveAppearance)
+                shadow.shadowOpacity = 1
+                shadow.shadowRadius = style.radius
+                shadow.shadowOffset = CGSize(width: 0, height: style.y)
+            }
+            CATransaction.commit()
+        }
+
+        private var animatedLayers: [CALayer] {
+            [carrier, cutout, face, chip, border, highlight, highlightMask, liftShadow] + shadows
+        }
+
+        func stop() {
+            for layer in animatedLayers { layer.removeAllAnimations() }
+        }
+
+        func apply(_ input: StorageLensLayer) {
+            let lens = input.lens
+            let drag = input.moves && lens.dragging
+            let travel = input.moves && !drag && lens.start != nil
+            let next = drag ? input.box : input.rest
+            guard next.width > 0, next.height > 0 else { stop(); return }
+            if generation == lens.generation && baseBox == next && dragging == drag && travelling == travel { return }
+
+            let now = CACurrentMediaTime()
+            let old = carrier.presentation() ?? carrier
+            let oldPosition = old.position
+            let oldSize = old.bounds.size
+            let hadBox = !baseBox.isEmpty
+            let oldTint = chip.presentation()?.opacity ?? chip.opacity
+            let oldShadow = liftShadow.presentation()?.shadowOpacity ?? liftShadow.shadowOpacity
+            let wasDragging = dragging
+            let startsTravel = travel && generation != lens.generation
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+
+            let target = drag ? KineticLensMotion.liftedBox(next, compact: input.compact) : next
+            if envelope.width < target.width + 96 || envelope.height < target.height + 96 {
+                let width = max(target.width + 120, envelope.width)
+                let height = max(target.height + 120, envelope.height)
+                envelope = CGRect(x: -width / 2, y: -height / 2, width: width, height: height)
+                let localLayers: [CALayer] = [shadowGroup, cutout, highlightMask, face, chip, border, liftShadow] + shadows
+                for layer in localLayers {
+                    layer.anchorPoint = .zero
+                    layer.bounds = envelope
+                    layer.position = envelope.origin
+                }
+            }
+
+            generation = lens.generation
+            baseBox = next
+            dragging = drag
+            travelling = travel
+
+            if startsTravel {
+                stop()
+                let origin = hadBox ? CGRect(x: oldPosition.x - oldSize.width / 2, y: oldPosition.y - oldSize.height / 2,
+                                             width: oldSize.width, height: oldSize.height) : lens.from
+                let elapsed = max(0, Date().timeIntervalSince(lens.start ?? Date()))
+                let frames = (0...124).map { i in
+                    KineticLensMotion.box(from: origin, to: target, elapsed: Double(i) / 200, pulse: lens.pulse)
+                }
+                let duration = max(KineticLensMotion.travel - elapsed, 0.001)
+                applyGeometry(frames, duration: duration, movesPosition: true)
+                liftDeadline = nil
+            } else if drag {
+                if !wasDragging { liftDeadline = now + 0.4 }
+                let remaining = liftDeadline.map { max(0, $0 - now) } ?? 0
+                if remaining > 0 {
+                    let from = CGRect(x: next.midX - oldSize.width / 2, y: next.midY - oldSize.height / 2,
+                                      width: oldSize.width, height: oldSize.height)
+                    applyGeometry([hadBox ? from : next, target], duration: remaining, movesPosition: false)
+                } else {
+                    applyGeometry([target], duration: 0, movesPosition: false)
+                }
+            } else if !travel {
+                stop()
+                applyGeometry([target], duration: 0, movesPosition: false)
+                liftDeadline = nil
+            }
+            chip.opacity = drag ? 0.16 : 0
+            liftShadow.shadowOpacity = drag ? 0.35 : 0
+            if drag != wasDragging && input.moves {
+                animate(chip, key: "opacity", values: [oldTint, chip.opacity], duration: 0.4, eased: true)
+                animate(liftShadow, key: "shadowOpacity", values: [oldShadow, liftShadow.shadowOpacity], duration: 0.4, eased: true)
+            }
+        }
+
+        private var travelling = false
+
+        private func applyGeometry(_ frames: [CGRect], duration: CFTimeInterval, movesPosition: Bool) {
+            let local = frames.map { CGRect(x: -$0.width / 2, y: -$0.height / 2, width: $0.width, height: $0.height) }
+            let positions = frames.map { CGPoint(x: $0.midX, y: $0.midY) }
+            let bounds = frames.map { CGRect(origin: .zero, size: $0.size) }
+            let paths = local.map { KineticLensMotion.capsulePath(in: $0) }
+            let rings = local.map { KineticLensMotion.capsulePath(in: $0, inset: 0.25) }
+            let highlights = local.map { KineticLensMotion.capsulePath(in: $0, inset: 0.5) }
+            let shields = paths.map { path in
+                let cutout = CGMutablePath()
+                cutout.addRect(envelope)
+                cutout.addPath(path)
+                return cutout
+            }
+
+            guard let last = frames.indices.last else { return }
+            carrier.position = positions[last]
+            carrier.bounds = bounds[last]
+            face.path = paths[last]
+            chip.path = paths[last]
+            border.path = rings[last]
+            highlight.bounds = local[last]
+            highlightMask.path = highlights[last]
+            cutout.path = shields[last]
+            for (shadow, inset) in zip(shadows + [liftShadow], DS3Shadow.lens.layers.map(\.inset) + [8]) {
+                let outlines = local.map { KineticLensMotion.capsulePath(in: $0, inset: inset) }
+                shadow.shadowPath = outlines[last]
+                animate(shadow, key: "shadowPath", values: outlines, duration: duration, eased: !movesPosition)
+            }
+            animate(carrier, key: "position", values: positions.map(NSValue.init(point:)),
+                    duration: movesPosition ? duration : 0)
+            animate(carrier, key: "bounds", values: bounds.map(NSValue.init(rect:)), duration: duration, eased: !movesPosition)
+            animate(face, key: "path", values: paths, duration: duration, eased: !movesPosition)
+            animate(chip, key: "path", values: paths, duration: duration, eased: !movesPosition)
+            animate(border, key: "path", values: rings, duration: duration, eased: !movesPosition)
+            animate(highlight, key: "bounds", values: local.map(NSValue.init(rect:)), duration: duration, eased: !movesPosition)
+            animate(highlightMask, key: "path", values: highlights, duration: duration, eased: !movesPosition)
+            animate(cutout, key: "path", values: shields, duration: duration, eased: !movesPosition)
+        }
+
+        private func animate<T>(_ layer: CALayer, key: String, values: [T], duration: CFTimeInterval, eased: Bool = false) {
+            guard duration > 0, values.count > 1 else { layer.removeAnimation(forKey: key); return }
+            let animation = CAKeyframeAnimation(keyPath: key)
+            animation.values = values
+            animation.duration = duration
+            if eased {
+                animation.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.68, 0.25, 1.2)
+            }
+            layer.add(animation, forKey: key)
+        }
     }
 }

@@ -6,6 +6,59 @@
 import Foundation
 
 enum SocSensorsModel {
+    enum Domain: Hashable { case cpu, performance, efficiency, gpu, battery, wireless, ssd, charger }
+
+    struct PresentationRow: Equatable, Identifiable {
+        let id: Domain
+        let celsius: Int?
+        var isIdle = false
+    }
+
+    struct PresentationRows: Equatable {
+        var chip: [PresentationRow]
+        var other: [PresentationRow]
+    }
+
+    @MainActor static func presentationName(_ domain: Domain) -> String {
+        switch domain {
+        case .cpu: return L.socSensorCombined
+        case .performance: return name(.pCores)
+        case .efficiency: return name(.eCores)
+        case .gpu: return L.socGPU
+        case .battery: return name(.battery)
+        case .wireless: return name(.wireless)
+        case .ssd: return name(.ssd)
+        case .charger: return name(.charger)
+        }
+    }
+
+    /// Input has already passed through TemperatureSensors.holding. Topology can
+    /// establish P/E labels; an ambiguous CPU source supports only its maximum.
+    static func presentationRows(_ readings: [SensorReading], verifiedGroupNames: [String?],
+                                 gpuIsIdle: Bool = false) -> PresentationRows {
+        let performance = readings.first { $0.kind == .pCores }
+        let efficiency = readings.first { $0.kind == .eCores }
+        let verified = !verifiedGroupNames.isEmpty
+            && verifiedGroupNames.allSatisfy { $0 == "Super" || $0 == "Performance" || $0 == "Efficiency" }
+            && (performance == nil || verifiedGroupNames.contains("Performance"))
+            && (efficiency == nil || verifiedGroupNames.contains("Efficiency"))
+        var chip: [PresentationRow] = []
+        if verified {
+            if let performance { chip.append(PresentationRow(id: .performance, celsius: performance.celsius)) }
+            if let efficiency { chip.append(PresentationRow(id: .efficiency, celsius: efficiency.celsius)) }
+        } else if performance != nil || efficiency != nil {
+            chip.append(PresentationRow(id: .cpu, celsius: [performance?.celsius, efficiency?.celsius].compactMap { $0 }.max()))
+        }
+        if let gpu = readings.first(where: { $0.kind == .gpu }) {
+            chip.append(PresentationRow(id: .gpu, celsius: gpu.celsius, isIdle: gpu.celsius == nil && gpuIsIdle))
+        }
+        let others: [(SensorKind, Domain)] = [(.battery, .battery), (.wireless, .wireless), (.ssd, .ssd), (.charger, .charger)]
+        let other = others.compactMap { kind, domain in
+            readings.first { $0.kind == kind }.map { PresentationRow(id: domain, celsius: $0.celsius) }
+        }
+        return PresentationRows(chip: chip, other: other)
+    }
+
     static let chipKinds: Set<SensorKind> = Set(chipOrder)
 
     /// Chip-row order, P before E as in the CPU cores card (user 2026-12-06). A later core kind is added here, first.

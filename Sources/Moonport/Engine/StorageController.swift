@@ -7,6 +7,16 @@
 import Foundation
 import Observation
 
+enum StorageTrashOutcome: Equatable {
+    case emptied, cancelled, failed(detail: String?), notPermitted
+}
+
+@MainActor
+struct StorageTrashActions {
+    var count: (@escaping @MainActor (Int?) -> Void) -> Void
+    var empty: (@escaping @MainActor (StorageTrashOutcome) -> Void) -> Void
+}
+
 @MainActor
 @Observable
 final class StorageController {
@@ -60,7 +70,12 @@ final class StorageController {
     // MARK: State — folder sizes (SIZES-BACKGROUND)
 
     /// Last successful count, persisted. Source of truth for report.homeDirs/serviceDirs/…Unreadable/folderSizesCountedAt.
-    private var folderSizes: FolderSizes?
+    private(set) var folderSizes: FolderSizes? {
+        didSet { trashPanel?.reconcileRow(in: folderSizes) }
+    }
+    // An authoritative count can remove the row while Folders is unmounted.
+    @ObservationIgnored weak var trashPanel: StorageTrashPanel?
+    let topologyMonitor = StorageTopologyMonitor()
     /// True while a count runs; the Storage page's Refresh and the Folders caption read it.
     private(set) var isCountingSizes = false
     /// REDESIGN-STORAGE: set by `trashWasEmptied()`, cleared by the next successful count. The Folders caption reads
@@ -72,6 +87,50 @@ final class StorageController {
     /// Time the last count finished without a result (SIZES-FAIL-BACKOFF). Automatic triggers wait the 1 h window after
     /// it; the button does not. In-memory only: a relaunch makes one fresh attempt. Cleared by a successful count.
     private var sizeCountFailedAt: Date?
+
+    // Finder runs independently of the lifetime of a particular page or panel.
+    enum TrashPhase: Equatable {
+        case idle, counting(UUID), submitting(UUID), refreshing, stale
+    }
+    private(set) var trashPhase = TrashPhase.idle
+    var presentation = StoragePresentation()
+    var trashActions: StorageTrashActions?
+    var installTools: (() -> Void)?
+    private var discardCount = false
+    // A Home success preserves the old shared result path, but its in-flight count
+    // cannot make an obsolete Trash measurement actionable in Storage.
+    private var invalidatedTrashPath: String?
+
+    func countTrash(using actions: StorageTrashActions, completion: @escaping @MainActor (Int?) -> Void) {
+        guard trashPhase == .idle else { return }
+        let token = UUID()
+        trashPhase = .counting(token)
+        actions.count { [weak self] count in
+            guard let self, self.trashPhase == .counting(token) else { return }
+            self.trashPhase = .idle
+            completion(count)
+        }
+    }
+
+    func submitTrash(using actions: StorageTrashActions, requestDiskRead: @escaping @MainActor () -> Void,
+                     completion: @escaping @MainActor (StorageTrashOutcome) -> Void) {
+        guard trashPhase == .idle else { return }
+        let token = UUID()
+        trashPhase = .submitting(token)
+        actions.empty { [weak self] outcome in
+            guard let self, self.trashPhase == .submitting(token) else { return }
+            if outcome == .emptied {
+                self.trashPhase = .refreshing
+                self.discardCount = self.isCountingSizes
+                self.trashFreedBytes = nil
+                if !self.discardCount { self.refreshNow() }
+                requestDiskRead()
+            } else {
+                self.trashPhase = .idle
+            }
+            completion(outcome)
+        }
+    }
 
     // MARK: State — Full Disk Access (REDESIGN-STORAGE D13/D14)
 
@@ -89,7 +148,7 @@ final class StorageController {
 
     private let host: ReportHost
     private let time: TimeSource
-    private let deps: Dependencies
+    private var deps: Dependencies
 
     init(host: ReportHost, time: TimeSource, deps: Dependencies) {
         self.host = host; self.time = time; self.deps = deps
@@ -166,6 +225,7 @@ final class StorageController {
         guard ReportCollector.shouldStartSizeCount(trigger: trigger, countedAt: folderSizes?.countedAt,
                                                    failedAt: sizeCountFailedAt,
                                                    inFlight: isCountingSizes, now: time.now()) else { return }
+        if trashPhase == .stale { trashPhase = .refreshing }
         isCountingSizes = true
         let showsWait = folderSizes == nil || armsWatchdog
         host.beginBlock(.folders, showsWait, showsWait)          // Wait on screen: arm the 10 s watchdog (D5)
@@ -180,7 +240,18 @@ final class StorageController {
             guard let self, gen == self.sizeCountGeneration else { return }
             self.isCountingSizes = false
             guard !Task.isCancelled else { return }
-            if let result {
+            let invalidatedTrashPath = self.invalidatedTrashPath
+            self.invalidatedTrashPath = nil
+            // The pre-success generation owns its slot until the process returns, but may never publish.
+            if self.discardCount {
+                self.discardCount = false
+                self.refreshNow()
+                return
+            }
+            let reconciling = self.trashPhase == .refreshing
+            if reconciling { self.trashPhase = result == nil ? .stale : .idle }
+            if var result {
+                if let invalidatedTrashPath { result.invalidateStorageTrash(at: invalidatedTrashPath) }
                 self.host.succeedBlock(.folders)
                 self.folderSizes = result
                 self.sizeCountFailedAt = nil
@@ -191,7 +262,7 @@ final class StorageController {
                 self.sizeCountFailedAt = self.time.now()          // automatic triggers back off 1 h; the button still forces
             }
             self.host.mergeBackgroundIntoCommitted()             // also on failure: spinner -> "unavailable" when no cache
-            self.reprobeProtectedLocations()
+            self.reprobeProtectedLocations(recount: !reconciling)
         }
     }
 
@@ -216,6 +287,7 @@ final class StorageController {
     /// REDESIGN-STORAGE: Try again on the folder-count error. A count still in flight is not restarted: the Wait and a
     /// fresh 10 s watchdog come back and the running count's result still lands.
     func retryFolderCount() {
+        guard trashPhase != .refreshing else { return }
         if isCountingSizes {
             host.beginBlock(.folders, true, true)
         } else {
@@ -226,13 +298,19 @@ final class StorageController {
     /// REDESIGN-STORAGE D12: the Trash was emptied through Finder. Drops the `.Trash` entry from the saved count,
     /// records what it held, saves the cache (same write a count does) and merges, so Home's chip and the Disk note
     /// lose the Trash too.
-    func trashWasEmptied() {
-        let trash = FileManager.default.homeDirectoryForCurrentUser.path + "/.Trash"
-        if var sizes = folderSizes, let entry = sizes.homeDirs.first(where: { $0.path == trash }) {
-            trashFreedBytes = entry.bytes
-            sizes.homeDirs.removeAll { $0.path == trash }
-            folderSizes = sizes
-            deps.saveFolderSizes(sizes)
+    func trashWasEmptied(trashPath: String = FileManager.default.homeDirectoryForCurrentUser.path + "/.Trash") {
+        if isCountingSizes { invalidatedTrashPath = trashPath }
+        if var sizes = folderSizes {
+            let clearedMeasurement = sizes.invalidateStorageTrash(at: trashPath)
+            let entry = sizes.homeDirs.first { $0.path == trashPath }
+            if let entry {
+                trashFreedBytes = entry.bytes
+                sizes.homeDirs.removeAll { $0.path == trashPath }
+            }
+            if clearedMeasurement || entry != nil {
+                folderSizes = sizes
+                deps.saveFolderSizes(sizes)
+            }
         }
         trashEmptiedAt = time.now()
         host.mergeBackgroundIntoCommitted()
@@ -242,9 +320,9 @@ final class StorageController {
 
     /// REDESIGN-STORAGE D13/D14: re-reads which protected locations are refused. If fewer are refused than before
     /// (access was just granted), a `.button` recount starts so the sizes include the newly readable folders.
-    func reprobeProtectedLocations() {
+    func reprobeProtectedLocations(recount: Bool = true) {
         let next = deps.deniedLocations()
-        if next.count < fdaDenied.count && !fdaDenied.isEmpty { startSizeCountIfNeeded(trigger: .button) }
+        if recount && next.count < fdaDenied.count && !fdaDenied.isEmpty { startSizeCountIfNeeded(trigger: .button) }
         if next != fdaDenied { fdaDenied = next }
     }
 
@@ -262,6 +340,19 @@ final class StorageController {
     }
 
     // MARK: - Fixture, teardown
+
+    /// Fixture windows never submit Finder commands, run du, probe protected locations or persist synthetic rows.
+    func applyStorageActions(_ actions: StorageTrashActions, phase: TrashPhase = .idle, counting: Bool = false,
+                             count: @escaping @MainActor () async -> FolderSizes?, install: @escaping () -> Void) {
+        trashActions = actions
+        trashPhase = phase
+        isCountingSizes = counting
+        installTools = install
+        deps.countFolderSizes = { _ in await count() }
+        deps.saveFolderSizes = { _ in }
+        deps.deniedLocations = { [] }
+        deps.openSettingsPane = { _ in }
+    }
 
     /// Visual fixture only (REDESIGN-SECURITY): the update-check flag the Security page's Refresh and Updates card read.
     func applyFixture(checkingUpdates: Bool) { isCheckingUpdates = checkingUpdates }
@@ -282,6 +373,9 @@ final class StorageController {
         updateCheckGeneration += 1; isCheckingUpdates = false
         sizeCountTask?.cancel(); sizeCountTask = nil
         scheduleTask?.cancel(); scheduleTask = nil
+        discardCount = false
+        invalidatedTrashPath = nil
+        trashPhase = .idle
         sizeCountGeneration += 1; isCountingSizes = false
     }
 }

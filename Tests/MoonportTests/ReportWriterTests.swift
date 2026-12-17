@@ -416,12 +416,12 @@ extension SerialTests {
                     #expect(hd[0] == "    1,0 КБ  /Users/u/d01", "ReportWriter: HOMEDIRS first row")
                     #expect(hd[19] == "   20,0 КБ  /Users/u/d20", "ReportWriter: HOMEDIRS 20th row")
                     #expect(!hd.contains { $0.contains("/Users/u/d21") }, "ReportWriter: HOMEDIRS capped at 20")
-                    #expect(hd[20] == L.storageFoldersNoFDA("/Users/u/Library/Mail"), "ReportWriter: HOMEDIRS unreadable line")
+                    #expect(hd[20] == "Здесь не показаны: /Users/u/Library/Mail — у приложения нет полного доступа к диску.", "ReportWriter: HOMEDIRS unreadable line")
                     #expect(hd[21] == L.reportFoldersCountedAt(u), "ReportWriter: HOMEDIRS counted-at line")
                 } else {
                     Issue.record("ReportWriter: HOMEDIRS row checks skipped (wrong line count)")
                 }
-                sec(L.reportSectionServiceDirs, ["    5,0 ГБ  /Users/u/Library/Caches", "   12,5 ГБ  /Users/u/Library/Developer", L.storageFoldersNoFDA("/a/x, /b/y"), L.reportFoldersCountedAt(u)], "SERVICEDIRS")
+                sec(L.reportSectionServiceDirs, ["    5,0 ГБ  /Users/u/Library/Caches", "   12,5 ГБ  /Users/u/Library/Developer", "Здесь не показаны: /a/x, /b/y — у приложения нет полного доступа к диску.", L.reportFoldersCountedAt(u)], "SERVICEDIRS")
                 sec(L.reportSectionMemory, ["Mach Virtual Memory Statistics: (page size of 16384 bytes)", rwVM("Pages free", 100), rwVM("Pages active", 200), rwVM("Pages inactive", 300), rwVM("Pages speculative", 4), rwVM("Pages wired down", 50), rwVM("Pages purgeable", 7), rwVM("Pages occupied by compressor", 60), rwVM("File-backed pages", 80), "vm.swapusage: total = 2048.00M  used = 512.00M  free = 1536.00M"], "MEMORY")
                 sec(L.reportSectionTopMem, [rwCol("MEM", 8) + rwCol("%CPU", 7) + "COMMAND", rwCol("3,0 ГБ", 8) + rwCol("12,3", 7) + "Safari", rwCol("?", 8) + rwCol("?", 7) + "kernel_task"], "TOPMEM")
                 sec(L.reportSectionTopCPU, [rwCol("%CPU", 7) + rwCol("MEM", 8) + "COMMAND", rwCol("12,3", 7) + rwCol("3,0 ГБ", 8) + "Safari", rwCol("?", 7) + rwCol("?", 8) + "kernel_task"], "TOPCPU")

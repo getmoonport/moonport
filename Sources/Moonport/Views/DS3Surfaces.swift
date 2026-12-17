@@ -4,13 +4,16 @@
 
 import SwiftUI
 import AppKit
+import Observation
 
 // MARK: - Pointer tracker
 
-/// The pointer position in `DS3.windowSpace`, written by one `.onContinuousHover` on the window root
-/// (`ds3PointerTracking`). It is deliberately not observable (D6): rims register with it and are re-aimed
-/// imperatively, so no SwiftUI body reads the pointer. Re-aims are gated while any scroll event stream is
-/// active and happen once, 0.15 s after the last scroll event.
+@MainActor @Observable final class DS3PointerAccess {
+    var session: UInt64? = nil
+}
+
+/// The root's native input view feeds the pointer in `DS3.windowSpace`. Rims are re-aimed imperatively (D6)
+/// while the window owns an input session, with one re-aim 0.15 s after the last local scroll event.
 @MainActor
 final class DS3PointerTracker {
     /// Window-space pointer location, nil outside the window.
@@ -20,53 +23,133 @@ final class DS3PointerTracker {
     private var isScrolling = false
     private var scrollEnd: DispatchWorkItem?
     private var monitor: Any?
+    let access = DS3PointerAccess()
+    private(set) weak var source: DS3PointerInputView?
+    private(set) var session: UInt64?
+    private(set) var sessionStartedAt: TimeInterval?
+    private(set) var pending: UInt64?
+    private(set) var installs: UInt64 = 0
+    private(set) var aims: UInt64 = 0
+    private var serial: UInt64 = 0
+    private var publication: Task<Void, Never>?
 
-    func start() {
-        guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] e in
-            self?.scrolled()
-            return e
+    var hasMonitor: Bool { monitor != nil }
+    var hasSettle: Bool { scrollEnd != nil }
+    var scrolling: Bool { isScrolling }
+
+    private func publish() {
+        publication?.cancel()
+        let id = session
+        publication = Task { @MainActor [weak self] in
+            guard !Task.isCancelled, let self, self.session == id else { return }
+            if self.access.session != id { self.access.session = id }
+            self.publication = nil
         }
     }
 
-    func stop() {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
-        scrollEnd?.cancel()
+    func start(in view: DS3PointerInputView) {
+        guard let window = view.window, view.isAttached(to: window), source !== view else { return }
+        stop()
+        serial &+= 1
+        let id = serial
+        guard let token = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] event in
+            MainActor.assumeIsolated { self?.scrolled(in: event.window, session: id) }
+            return event
+        }) else { return }
+        monitor = token
+        source = view
+        sessionStartedAt = ProcessInfo.processInfo.systemUptime
+        session = id
+        installs += 1
+        view.installHover()
+        publish()
     }
 
-    func register(_ m: DS3RimModel) {
-        rims[ObjectIdentifier(m)] = m
-        if !isScrolling { m.aim(at: location) }
+    func stop() {
+        guard session != nil else { return }
+        session = nil
+        sessionStartedAt = nil
+        source?.removeHover()
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        source = nil
+        scrollEnd?.cancel()
+        scrollEnd = nil
+        pending = nil
+        isScrolling = false
+        location = nil
+        rims.removeAll()
+        publish()
     }
-    func unregister(_ m: DS3RimModel) { rims[ObjectIdentifier(m)] = nil }
+
+    func beginCover(_ commit: () -> Void) {
+        let view = source
+        let attachment = view?.attachment
+        stop()
+        commit()
+        if let view, let attachment {
+            Task { @MainActor [weak self, weak view] in
+                guard let self, self.session == nil, let view, view.tracker === self, view.attachment == attachment,
+                      let window = view.window, view.isAttached(to: window) else { return }
+                view.refresh()
+            }
+        }
+    }
+
+    func register(_ m: DS3RimModel, session id: UInt64) {
+        let key = ObjectIdentifier(m)
+        guard session == id, rims[key] == nil else { return }
+        rims[key] = m
+        if !isScrolling {
+            aims += 1
+            m.aim(at: location)
+        }
+    }
+
+    func unregister(_ m: DS3RimModel, session id: UInt64) {
+        guard session == id else { return }
+        rims[ObjectIdentifier(m)] = nil
+    }
+
     /// Rims currently registered (HiddenContentTests: only the shown page's rims may be here).
     var registeredCount: Int { rims.count }
 
     /// Reports the pointer; re-aims only when the location actually changed (D7) and no scroll is in flight.
     func pointer(_ p: CGPoint?) {
-        guard p != location else { return }
+        guard session != nil, p != location else { return }
         location = p
         guard !isScrolling else { return }
         aimAll()
     }
 
-    private func scrolled() {
-        isScrolling = true
+    func scrolled(in window: NSWindow?, session id: UInt64) {
+        guard session == id, let window, window === source?.window else { return }
         scrollEnd?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.scrollEnded() }
+        serial &+= 1
+        let job = serial
+        pending = job
+        isScrolling = true
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.scrollEnded(job) }
+        }
         scrollEnd = work
         DispatchQueue.main.asyncAfter(deadline: .now() + DS3Motion.rimScrollSettle, execute: work)
     }
 
-    private func scrollEnded() {
-        isScrolling = false
+    func scrollEnded(_ job: UInt64) {
+        guard session != nil, let source, let window = source.window, source.isAttached(to: window),
+              pending == job, scrollEnd?.isCancelled == false else { return }
+        pending = nil
         scrollEnd = nil
+        isScrolling = false
         aimAll()
     }
 
     private func aimAll() {
-        for m in rims.values { m.aim(at: location) }
+        for m in rims.values {
+            aims += 1
+            m.aim(at: location)
+        }
     }
 }
 
@@ -82,8 +165,196 @@ final class DS3RimModel {
     }
 }
 
+struct DS3PointerFacts: Equatable {
+    let active, visible, minimized, exposed, key: Bool
+
+    var eligible: Bool { active && visible && !minimized && exposed && key }
+
+    @MainActor static func read(_ window: NSWindow) -> DS3PointerFacts {
+        DS3PointerFacts(active: NSApp.isActive, visible: window.isVisible, minimized: window.isMiniaturized,
+                        exposed: window.occlusionState.contains(.visible), key: window.isKeyWindow)
+    }
+}
+
+@MainActor final class DS3PointerInputView: NSView {
+    weak var tracker: DS3PointerTracker?
+    private weak var owner: NSWindow?
+    private weak var closedWindow: NSWindow?
+    private var enabled = false
+    private var facts: (@MainActor (NSWindow) -> DS3PointerFacts)?
+    private var observations: [NSObjectProtocol] = []
+    private(set) var area: NSTrackingArea?
+    private(set) var attachment: UInt64 = 0
+    private var losses: Set<Notification.Name> = []
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func configure(_ tracker: DS3PointerTracker, enabled: Bool, facts: (@MainActor (NSWindow) -> DS3PointerFacts)?) {
+        if self.tracker !== tracker, self.tracker?.source === self { self.tracker?.stop() }
+        self.tracker = tracker
+        self.enabled = enabled
+        self.facts = facts
+        guard let window, window !== closedWindow else { return }
+        if owner === window { refresh() }
+        else { attach(to: window) }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if window !== newWindow { detach() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window, window !== closedWindow, owner !== window else { return }
+        attach(to: window)
+    }
+
+    fileprivate func isAttached(to window: NSWindow) -> Bool {
+        owner === window && self.window === window && closedWindow !== window
+    }
+
+    private func attach(to window: NSWindow) {
+        detach()
+        owner = window
+        let id = attachment
+        let center = NotificationCenter.default
+        let windowEvents = [NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
+                            NSWindow.didDeminiaturizeNotification, NSWindow.didBecomeKeyNotification,
+                            NSWindow.didResignKeyNotification, NSWindow.willCloseNotification]
+        let appEvents = [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification]
+        for (events, object) in [(windowEvents, window as AnyObject), (appEvents, NSApplication.shared as AnyObject)] {
+            for name in events {
+                observations.append(center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.attachment == id else { return }
+                        self.refresh(name)
+                    }
+                })
+            }
+        }
+        refresh()
+    }
+
+    func detach() {
+        attachment &+= 1
+        losses.removeAll()
+        for observation in observations { NotificationCenter.default.removeObserver(observation) }
+        observations.removeAll()
+        if tracker?.source === self { tracker?.stop() }
+        owner = nil
+    }
+
+    fileprivate func dismantle() {
+        detach()
+        tracker = nil
+        facts = nil
+    }
+
+    func refresh(_ event: Notification.Name? = nil) {
+        guard let owner, isAttached(to: owner) else { return }
+        if event == NSWindow.willCloseNotification {
+            closedWindow = owner
+            detach()
+            return
+        }
+        if facts != nil {
+            switch event {
+            case NSWindow.didResignKeyNotification, NSWindow.didMiniaturizeNotification,
+                 NSApplication.didResignActiveNotification:
+                if let event { losses.insert(event) }
+            case NSWindow.didBecomeKeyNotification:
+                losses.remove(NSWindow.didResignKeyNotification)
+            case NSWindow.didDeminiaturizeNotification:
+                losses.remove(NSWindow.didMiniaturizeNotification)
+            case NSApplication.didBecomeActiveNotification:
+                losses.remove(NSApplication.didResignActiveNotification)
+            default:
+                break
+            }
+        }
+        let eligible = facts?(owner).eligible ?? true
+        if enabled && eligible && losses.isEmpty {
+            tracker?.start(in: self)
+        } else if tracker?.source === self {
+            tracker?.stop()
+        }
+    }
+
+    func installHover() {
+        guard area == nil else { return }
+        let tracking = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow,
+                                     .mouseEnteredAndExited, .mouseMoved, .enabledDuringMouseDrag],
+                                     owner: self, userInfo: nil)
+        addTrackingArea(tracking)
+        area = tracking
+    }
+
+    func removeHover() {
+        guard let area else { return }
+        removeTrackingArea(area)
+        self.area = nil
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard let area, event.trackingArea === area else { return }
+        mouseMoved(with: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard let tracker, tracker.source === self, let owner, event.window === owner, area != nil,
+              let startedAt = tracker.sessionStartedAt, event.timestamp >= startedAt else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        tracker.pointer(bounds.contains(point) ? point : nil)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard let tracker, tracker.source === self, let owner, event.window === owner,
+              let area, event.trackingArea === area else { return }
+        tracker.pointer(nil)
+    }
+}
+
 private struct DS3PointerTrackerKey: EnvironmentKey {
     static let defaultValue: DS3PointerTracker? = nil
+}
+
+@MainActor struct DS3PointerBridge: NSViewRepresentable {
+    let tracker: DS3PointerTracker
+    let enabled: Bool
+    let facts: (@MainActor (NSWindow) -> DS3PointerFacts)?
+
+    func makeNSView(context: Context) -> DS3PointerInputView {
+        let view = DS3PointerInputView(frame: .zero)
+        view.configure(tracker, enabled: enabled, facts: facts)
+        return view
+    }
+
+    func updateNSView(_ view: DS3PointerInputView, context: Context) {
+        view.configure(tracker, enabled: enabled, facts: facts)
+    }
+
+    static func dismantleNSView(_ view: DS3PointerInputView, coordinator: ()) {
+        view.dismantle()
+    }
+}
+
+@MainActor struct DS3PointerTrackingModifier: ViewModifier {
+    let t: DS3PointerTracker
+    let enabled: Bool
+    let facts: (@MainActor (NSWindow) -> DS3PointerFacts)?
+
+    func body(content: Content) -> some View {
+        content.coordinateSpace(.named(DS3.windowSpace))
+            .background {
+                DS3PointerBridge(tracker: t, enabled: enabled, facts: facts)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .environment(\.ds3PointerTracker, enabled && t.access.session != nil ? t : nil)
+    }
 }
 
 extension EnvironmentValues {
@@ -174,19 +445,9 @@ extension View {
         modifier(DS3GlassGroup(cornerRadius: r))
     }
 
-    /// One `.onContinuousHover` on the window root feeds the tracker; rims reach it through the environment.
-    /// The tracker also owns the app-local scroll monitor, started and stopped with this view.
-    func ds3PointerTracking(_ t: DS3PointerTracker) -> some View {
-        coordinateSpace(.named(DS3.windowSpace))
-            .onContinuousHover(coordinateSpace: .named(DS3.windowSpace)) { phase in
-                switch phase {
-                case .active(let p): t.pointer(p)
-                case .ended: t.pointer(nil)
-                }
-            }
-            .environment(\.ds3PointerTracker, t)
-            .onAppear { t.start() }
-            .onDisappear { t.stop() }
+    /// The stable root attachment owns native hover and eligibility. Only its active session is passed to rims.
+    @MainActor func ds3PointerTracking(_ t: DS3PointerTracker, enabled: Bool = true, facts: (@MainActor (NSWindow) -> DS3PointerFacts)? = nil) -> some View {
+        modifier(DS3PointerTrackingModifier(t: t, enabled: enabled, facts: facts))
     }
 
     /// State-driven entrance (D23): a transition would not fire for content present at first render.
@@ -357,11 +618,12 @@ struct DS3Rim: View {
 
     var body: some View {
         Group {
-            if let tracker {
+            if let tracker, let id = tracker.access.session {
                 DS3RimLayer(cornerRadius: cornerRadius, model: model, isStatic: reduceMotion || DS3Motion.isFrozen)
                     .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(DS3.windowSpace)) }) { model.rect = $0 }
-                    .onAppear { tracker.register(model) }
-                    .onDisappear { tracker.unregister(model) }
+                    .onAppear { tracker.register(model, session: id) }
+                    .onDisappear { tracker.unregister(model, session: id) }
+                    .id(id)
             } else if colorScheme == .dark || RimLight.lightMode != .none {
                 DS3RimStroke(cornerRadius: cornerRadius)
             }

@@ -242,10 +242,10 @@ enum CoreLoadReader {
         })
     }
 
-    /// Pure. Per core `(Δuser + Δsystem + Δnice) / Δtotal × 100`, rounded, 0...100. nil for a core with no elapsed
+    /// Pure. Per core `(Δuser + Δsystem + Δnice) / Δtotal × 100`, 0...100. nil for a core with no elapsed
     /// ticks; every entry nil when the core counts differ (logic 3.1). The kernel counters are 32-bit and wrap, so a
     /// delta is taken modulo 2^32.
-    static func usage(prev: [CoreTicks], cur: [CoreTicks]) -> [Int?] {
+    static func preciseUsage(prev: [CoreTicks], cur: [CoreTicks]) -> [Double?] {
         guard prev.count == cur.count else { return Array(repeating: nil, count: cur.count) }
         func delta(_ a: UInt64, _ b: UInt64) -> UInt64 { (b &- a) & 0xFFFF_FFFF }
         return zip(prev, cur).map { p, c in
@@ -253,8 +253,11 @@ enum CoreLoadReader {
             let idle = delta(p.idle, c.idle), nice = delta(p.nice, c.nice)
             let total = user + system + idle + nice
             guard total > 0 else { return nil }
-            let busy = Double(user + system + nice) / Double(total) * 100
-            return min(100, max(0, Int(busy.rounded())))
+            return Double(user + system + nice) / Double(total) * 100
         }
+    }
+
+    static func usage(prev: [CoreTicks], cur: [CoreTicks]) -> [Int?] {
+        preciseUsage(prev: prev, cur: cur).map { $0.map { Int($0.rounded()) } }
     }
 }

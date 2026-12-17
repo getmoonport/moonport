@@ -73,14 +73,7 @@ enum AdviceActionRunner {
     /// Outcome of `emptyTrash`. Deliberately not a `Bool`: "did not empty the Trash"
     /// and "the user backed out" need different UI, and a failure carries Finder's own
     /// message when it gave one.
-    enum TrashOutcome {
-        case emptied
-        case cancelled
-        /// `detail` is Finder's localized error message, when AppleScript supplied one.
-        case failed(detail: String?)
-        /// The Automation grant was declined — recoverable only through System Settings.
-        case notPermitted
-    }
+    typealias TrashOutcome = StorageTrashOutcome
 
     /// Empties the Trash via Finder (our own confirmation dialog precedes this and
     /// is dismissed before the call — see `AdviceActionDispatch.confirmEmptyTrash`).

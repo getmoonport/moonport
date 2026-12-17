@@ -23,6 +23,7 @@ struct DS3ButtonStyle: ButtonStyle {
     /// BATTERY-PAGE-DESIGN: a press scale other than `DS3Motion.pressScale`; also switches the press animation to
     /// a 0.15 s `tick` curve.
     var pressScale: CGFloat? = nil
+    var storageStyle = false
 
     func makeBody(configuration: Configuration) -> some View {
         DS3ButtonBody(configuration: configuration, style: self)
@@ -84,7 +85,7 @@ private struct DS3ButtonBody: View {
                 .contentShape(Capsule())
         case .dangerSolid:
             label(.white)
-                .background(Capsule().fill(DS3.hot))
+                .background(Capsule().fill(style.storageStyle ? StorageColors.danger : DS3.hot))
                 .ds3InsetRims(Capsule(), top: style.topRim > 0 ? .white.opacity(0.35) : nil)
                 .contentShape(Capsule())
         case .outline:
@@ -113,7 +114,7 @@ private struct DS3ButtonBody: View {
             .background(
                 Capsule().fill(
                     LinearGradient(
-                        stops: [.init(color: DS3.primaryTop, location: 0), .init(color: DS3.accentSolid, location: 0.62)],
+                        stops: style.storageStyle ? StorageColors.primary : [.init(color: DS3.primaryTop, location: 0), .init(color: DS3.accentSolid, location: 0.62)],
                         startPoint: .top,
                         endPoint: .bottom
                     )
@@ -408,6 +409,9 @@ struct DS3StatusTag: View {
     var animated = true
     /// VoiceOver label when it differs from the visible text (a capsule that also says where it goes); `.help` stays `text`.
     var a11yLabel: String? = nil
+    var storageStyle = false
+    var showFocus = false
+    var inert = false
 
     @Environment(\.colorSchemeContrast) private var systemContrast
     @Environment(\.ds3ContrastOverride) private var contrastOverride
@@ -417,18 +421,18 @@ struct DS3StatusTag: View {
     private var increased: Bool { (contrastOverride ?? systemContrast) == .increased }
 
     /// A span (no action) is always expanded: a compact dot has no text to read and no hit area of its own.
-    private var expanded: Bool { action == nil || increased || form == .expanded || hovering || focused }
+    private var expanded: Bool { action == nil || increased || form == .expanded || hovering || focused || showFocus }
 
     private var tag: some View {
-        DS3StatusTagBody(tone: tone, text: text, expanded: expanded, increased: increased, animated: animated)
+        DS3StatusTagBody(tone: tone, text: text, expanded: expanded, increased: increased, animated: animated, storageStyle: storageStyle)
     }
 
     /// Keyboard focus ring: the capsule outline, 2 pt outside the tag, in both forms. An overlay takes no hits.
     private var focusRing: some View {
         Capsule()
-            .strokeBorder(Color(nsColor: .keyboardFocusIndicatorColor), lineWidth: 3)
-            .padding(-2)
-            .opacity(focused ? 1 : 0)
+            .strokeBorder(Color(nsColor: .keyboardFocusIndicatorColor), lineWidth: storageStyle ? 2 : 3)
+            .padding(storageStyle ? -3 : -2)
+            .opacity(focused || showFocus ? 1 : 0)
             .allowsHitTesting(false)
     }
 
@@ -436,11 +440,11 @@ struct DS3StatusTag: View {
     /// 0.12 s tone feedback is lost): without an action the button is disabled and gets no pointer events (no press, no
     /// no-op activation, no default accessibility action), is unfocusable and not announced as a button.
     var body: some View {
-        let interactive = action != nil
+        let interactive = action != nil && !inert
         Button(action: action ?? {}) {
             tag
                 .overlay { focusRing }
-                .frame(minWidth: interactive ? 31 : nil, minHeight: interactive ? 31 : nil)
+                .frame(minWidth: action != nil ? 31 : nil, minHeight: action != nil ? 31 : nil)
                 .contentShape(Rectangle())
         }
         .buttonStyle(DS3StatusTagButtonStyle())
@@ -485,8 +489,12 @@ private struct DS3StatusTagBody: View {
     @State private var toneChanges = 0
     /// Counts form changes: a Reduce Motion collapse snaps its geometry after the fade, unless a newer change came first.
     @State private var moveSerial = 0
+    @State private var delayedReveal: Task<Void, Never>?
 
-    init(tone: DS3Tag.Tone, text: String, expanded: Bool, increased: Bool, animated: Bool) {
+    let storageStyle: Bool
+
+    init(tone: DS3Tag.Tone, text: String, expanded: Bool, increased: Bool, animated: Bool, storageStyle: Bool) {
+        self.storageStyle = storageStyle
         self.tone = tone
         self.text = text
         self.expanded = expanded
@@ -535,6 +543,7 @@ private struct DS3StatusTagBody: View {
             dot
             DS3RevealLayout(open: reveal) {
                 Text(text)
+                    .baselineOffset(storageStyle ? 0.45 : 0)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(increased ? DS3.ink : ink)
                     .lineLimit(1)
@@ -560,6 +569,10 @@ private struct DS3StatusTagBody: View {
             // One observer outside the contrast branches: a branch swap (Increase Contrast toggled while compact)
             // must not drop the observer that is about to fire for the `expanded` change it causes.
             .onChange(of: expanded) { _, now in move(now) }
+            .onChange(of: reduceMotion) { _, reduced in
+                if storageStyle && reduced { move(expanded) }
+            }
+            .onDisappear { delayedReveal?.cancel() }
             .onChange(of: tone) { old, _ in
                 previousTone = old
                 if animated { toneChanges += 1 }
@@ -587,7 +600,12 @@ private struct DS3StatusTagBody: View {
     /// The tone's capsule surface. D25: the light green surface is a green 12 % to 6 % tint over `DS3.chip` with the
     /// neutral rims and a 0.6 pt green ring; every other tone and the dark theme use `ds3TagSurface`.
     @ViewBuilder private func tagSurface(_ t: DS3Tag.Tone) -> some View {
-        if t == .green && colorScheme == .light {
+        if storageStyle {
+            let tint = colour(t)
+            Capsule().fill(LinearGradient(colors: [tint.opacity(0.26), tint.opacity(0.11)],
+                                          startPoint: .top, endPoint: .bottom))
+                .ds3InsetRims(Capsule(), top: DS3.rimMid, ring: tint.opacity(0.45), ringWidth: 0.6)
+        } else if t == .green && colorScheme == .light {
             let green = colour(.green)
             Color.clear
                 .background {
@@ -605,6 +623,14 @@ private struct DS3StatusTagBody: View {
 
     /// The S3 table's tag rows. Reduce Motion snaps the geometry and keeps a 0.12 s fade of the label.
     private func move(_ now: Bool) {
+        delayedReveal?.cancel()
+        if storageStyle && (!animated || reduceMotion || DS3Motion.isFrozen) {
+            reveal = now ? 1 : 0
+            spacing = reveal
+            labelOpacity = reveal
+            labelShift = now ? 0 : 6
+            return
+        }
         moveSerial += 1
         if reduceMotion || DS3Motion.isFrozen {
             let snapGeometry = {
@@ -628,6 +654,17 @@ private struct DS3StatusTagBody: View {
         } else if now {
             withAnimation(CubicBezierCurve.tick.animation(0.38)) { reveal = 1 }
             withAnimation(.easeOut(duration: 0.19)) { spacing = 1 }
+            if storageStyle {
+                delayedReveal = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeOut(duration: 0.24)) {
+                        labelOpacity = 1
+                        labelShift = 0
+                    }
+                }
+                return
+            }
             withAnimation(.easeOut(duration: 0.24).delay(0.15)) {
                 labelOpacity = 1
                 labelShift = 0

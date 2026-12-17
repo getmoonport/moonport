@@ -24,48 +24,68 @@ private let plot = CGRect(x: 0, y: 0, width: 1000, height: 160)
 
     // MARK: placement
 
-    @Test func tooltipSitsFourteenAboveTheMarkerCentredOnTheRule() {
-        let o = SocChartHoverPlacement.tooltipOrigin(x: 500, markerYs: [120], plot: plot)
-        #expect(o == CGPoint(x: 500 - 84, y: 120 - 14 - 80))
+    @Test func tooltipFollowsThePointUsingHistoryPlacement() {
+        #expect(SocChartHoverPlacement.tooltipOrigin(x: 0, markerYs: [110], plot: plot) == CGPoint(x: 0, y: 16))
+        #expect(SocChartHoverPlacement.tooltipOrigin(x: 500, markerYs: [140, 20], plot: plot) == CGPoint(x: 416, y: 34))
+        #expect(SocChartHoverPlacement.tooltipOrigin(x: 1000, markerYs: [160], plot: plot) == CGPoint(x: 832, y: 66))
+        let shifted = CGRect(x: 20, y: 10, width: 800, height: 300)
+        let boundary = shifted.minY + shifted.height * 0.38
+        #expect(SocChartHoverPlacement.tooltipOrigin(x: 420, markerYs: [boundary], plot: shifted)
+                == CGPoint(x: 336, y: boundary + 14))
+        #expect(SocChartHoverPlacement.tooltipOrigin(x: 420, markerYs: [boundary + 1], plot: shifted)
+                == CGPoint(x: 336, y: boundary + 1 - 94))
     }
 
-    @Test func tooltipFlipsBelowWhenTheMarkerIsInTheTopShare() {
-        // 0.38 x 160 = 60.8: 60 is inside the top share, 62 is not.
-        #expect(SocChartHoverPlacement.tooltipOrigin(x: 500, markerYs: [60], plot: plot).y == CGFloat(60 + 14))
-        #expect(SocChartHoverPlacement.tooltipOrigin(x: 500, markerYs: [0], plot: plot).y == CGFloat(14))
-        #expect(SocChartHoverPlacement.tooltipOrigin(x: 500, markerYs: [62], plot: plot).y == CGFloat(62 - 14 - 80))
+    @Test func tooltipStaysInAPlotNarrowerThanTheBox() {
+        let narrow = CGRect(x: 20, y: 10, width: 100, height: 87)
+        let reading = SocChartHoverPlacement.tooltipOrigin(x: 90, markerYs: [], plot: narrow)
+        #expect(reading == CGPoint(x: narrow.minX, y: narrow.minY))
+        let short = CGRect(x: 20, y: 25, width: 400, height: 62)
+        let overlay = CGRect(x: 0, y: 0, width: 450, height: 105)
+        let adjusted = SocChartHoverPlacement.tooltipOrigin(x: 200, markerYs: [30], plot: short, overlay: overlay)
+        #expect(adjusted == CGPoint(x: 116, y: 25))
     }
 
-    @Test func tooltipIsClampedToThePlotAtBothEdges() {
-        #expect(SocChartHoverPlacement.tooltipOrigin(x: 10, markerYs: [120], plot: plot).x == CGFloat(0))
-        #expect(SocChartHoverPlacement.tooltipOrigin(x: 0, markerYs: [120], plot: plot).x == CGFloat(0))
-        #expect(SocChartHoverPlacement.tooltipOrigin(x: 990, markerYs: [120], plot: plot).x == CGFloat(1000 - 168))
-        #expect(SocChartHoverPlacement.tooltipOrigin(x: 1000, markerYs: [120], plot: plot).x == CGFloat(1000 - 168))
+    @Test func pinSurvivesNewSamplesAndExpiresOnEvictionOrReplacement() {
+        let first = SocChartSample(t: Self.t0.addingTimeInterval(-2), cpu: 5, gpu: nil)
+        let next = SocChartSample(t: Self.t0, cpu: 10, gpu: 20)
+        let replacement = SocChartSample(t: first.t, cpu: 4, gpu: nil)
+        #expect(SocHistoryTimeline.retainedPin(first, in: [first, next]) == first)
+        #expect(SocHistoryTimeline.retainedPin(first, in: [next]) == nil)
+        #expect(SocHistoryTimeline.retainedPin(first, in: [replacement, next]) == nil)
+        #expect(SocHistoryTimeline.movePin(first, .next, in: [first, next]) == next)
+        #expect(SocHistoryTimeline.movePin(first, .previous, in: [first, next]) == first)
     }
 
-    @Test func placementFollowsAPlotThatDoesNotStartAtTheOrigin() {
-        let p = CGRect(x: 20, y: 5, width: 1000, height: 160)
-        // Marker 40 below the plot top (< 60.8): flipped below. Left edge clamps to the plot, not to 0.
-        let o = SocChartHoverPlacement.tooltipOrigin(x: 30, markerYs: [45], plot: p)
-        #expect(o == CGPoint(x: 20, y: 45 + 14))
-        // Marker 100 below the plot top: above.
-        #expect(SocChartHoverPlacement.tooltipOrigin(x: 1015, markerYs: [105], plot: p) == CGPoint(x: 1020 - 168, y: 105 - 14 - 80))
-    }
+    // MARK: pointer geometry
 
-    @Test func theTopmostMarkerDecidesAndAGPUOnlySampleUsesTheGPUMarker() {
-        // CPU at 130 (low), GPU at 50 (high on screen): the GPU marker is the topmost, so the box flips below it.
-        let both = SocChartHoverPlacement.tooltipOrigin(x: 500, markerYs: [130, 50], plot: plot)
-        #expect(both.y == CGFloat(50 + 14))
-        // Only the GPU marker exists (nil CPU y is simply absent from `markerYs`).
-        let gpuOnly = SocChartHoverPlacement.tooltipOrigin(x: 500, markerYs: [150], plot: plot)
-        #expect(gpuOnly.y == CGFloat(150 - 14 - 80))
-        // Order of the markers does not matter.
-        #expect(SocChartHoverPlacement.tooltipOrigin(x: 500, markerYs: [50, 130], plot: plot) == both)
-    }
+    @Test func separatePlotsSnapContinuouslyAcrossTheLaneGap() {
+        let plot = CGRect(x: 0, y: 0, width: 300, height: SocLoadChart.plotHeight)
+        let frame = SocChartHoverFrame(plot: plot, xs: [50, 150, 250], cpuYs: [40, 40, 40], gpuYs: [140, 140, 140])
+        let bounds = CGRect(x: 0, y: 0, width: plot.width + SocLoadChart.gutter, height: plot.height)
+        let gapTop = SocLoadChart.laneHeight
+        let gapBottom = gapTop + SocLoadChart.laneGap
+        let gapCenter = (gapTop + gapBottom) / 2
+        let crossing = [gapTop - 1, gapTop, gapCenter, gapBottom, gapBottom + 1]
+        for y in crossing + Array(crossing.reversed()) {
+            let point = CGPoint(x: 149, y: y)
+            #expect(frame.contains(point))
+            #expect(frame.snapIndex(at: point, bounds: bounds, visibleRect: bounds) == 1)
+        }
+        for (x, index) in [(CGFloat(99), 0), (100, 0), (101, 1), (201, 2)] {
+            let point = CGPoint(x: x, y: gapCenter)
+            #expect(frame.snapIndex(at: point, bounds: bounds, visibleRect: bounds) == index)
+        }
 
-    @Test func aPlotNarrowerThanTheBoxStaysAtTheLeftEdge() {
-        let narrow = CGRect(x: 0, y: 0, width: 100, height: 160)
-        #expect(SocChartHoverPlacement.tooltipOrigin(x: 90, markerYs: [120], plot: narrow).x == CGFloat(0))
+        let gutter = CGPoint(x: plot.maxX + 1, y: gapCenter)
+        #expect(!frame.contains(gutter))
+        #expect(frame.snapIndex(at: gutter, bounds: bounds, visibleRect: bounds) == nil)
+        #expect(frame.snapIndex(at: CGPoint(x: plot.maxX - 1, y: gapCenter), bounds: bounds, visibleRect: bounds) == 2)
+        let axis = CGPoint(x: 149, y: plot.maxY + 1)
+        #expect(!frame.contains(axis))
+        #expect(frame.snapIndex(at: axis, bounds: bounds, visibleRect: bounds) == nil)
+        let clipped = CGRect(x: 0, y: gapBottom, width: bounds.width, height: bounds.height - gapBottom)
+        #expect(frame.snapIndex(at: CGPoint(x: 149, y: gapCenter), bounds: bounds, visibleRect: clipped) == nil)
     }
 
     // MARK: hover samples

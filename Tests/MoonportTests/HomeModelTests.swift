@@ -247,9 +247,9 @@ extension SerialTests {
             let stor = tiles.first { $0.page == .storage }!
             #expect(stor.tagTone == .hot && stor.tagText == "drive failing", "storage tag from its first (hottest) task")
             let cpu = tiles.first { $0.page == .cpu }!
-            #expect(cpu.kvs[0].label == L.homeKVLoad15 && cpu.kvs[0].value == fmtFixed(1, decimals: 2) && cpu.kvs[1].value == "412" && cpu.sub == "Apple M3 · 8 cores")
+            #expect(cpu.kvs[0].label == L.socCoresTitle && cpu.kvs[0].value == "8" && cpu.kvs[1].value == "412" && cpu.sub == "Apple M3 · 8 cores")
             #expect(cpu.socRow?.kind == .empty, "no thermal reading: the SoC tile's row is empty and the old tag is not spoken")
-            #expect(cpu.accessibilityText == "\(cpu.name), Apple M3 · 8 cores, Load 15 min \(fmtFixed(1, decimals: 2)), Processes 412")
+            #expect(cpu.accessibilityText == "\(cpu.name), Apple M3 · 8 cores, CPU cores 8, Processes 412")
             let sysTile = tiles.first { $0.page == .system }!
             let brewKV = sysTile.kvs.first { $0.label == "Homebrew" }
             #expect(brewKV?.value == L.homeBrewOutdatedShort(3) && brewKV?.tone == nil, "Homebrew KV is not amber at 3 outdated")
@@ -268,13 +268,16 @@ extension SerialTests {
             #expect(stor.kvs[0].value == "—", "no home folder count yet")
 
             let skel = HomeModel.tiles(input, tasks: tasks, scan: .firstScan)
-            #expect(skel.allSatisfy { $0.accessibilityText == [$0.name, $0.sub].filter { !$0.isEmpty }.joined(separator: ", ") })
-            #expect(skel.allSatisfy { $0.skeleton && !$0.hotRing && $0.kvs.allSatisfy { $0.value == "—" } })
+            let neighbors = skel.filter { $0.page != .cpu }
+            #expect(neighbors.allSatisfy { $0.accessibilityText == [$0.name, $0.sub].filter { !$0.isEmpty }.joined(separator: ", ") })
+            #expect(neighbors.allSatisfy { $0.skeleton && !$0.hotRing && $0.kvs.allSatisfy { $0.value == "—" } })
+            #expect(skel.first { $0.page == .cpu } == cpu)
 
             var comps = DateComponents(); comps.year = 2026; comps.month = 10; comps.day = 18; comps.hour = 9; comps.minute = 12
             let lastGood = Calendar.current.date(from: comps)!
             let failed = HomeModel.tiles(input, tasks: tasks, scan: .failed(.timedOut, lastGoodAt: lastGood))
-            #expect(failed.allSatisfy { $0.sub == "last check 09:12" && $0.subIsFailure })
+            #expect(failed.filter { $0.page != .cpu }.allSatisfy { $0.sub == "last check 09:12" && $0.subIsFailure })
+            #expect(failed.first { $0.page == .cpu } == cpu)
             let failedNoGood = HomeModel.tiles(input, tasks: tasks, scan: .failed(.timedOut, lastGoodAt: nil))
             #expect(failedNoGood.allSatisfy { !$0.subIsFailure })
         }
@@ -391,7 +394,7 @@ extension SerialTests {
             let cells = nowCells(report, live, pressure: .normal)
             #expect(cells.map(\.kind) == [.cpu, .memory, .storage, .battery])
             #expect(cells[0].figures[0].value == "26%" && cells[0].chipText == "48 °C" && cells[0].chipTone == .green)
-            #expect(cells[0].foot == "load 2.10 · 8 cores")
+            #expect(cells[0].foot.isEmpty)
             #expect(cells[1].big == "9.5 GB" && cells[1].tone == .neutral && cells[1].chipText == "pressure low")
             #expect(cells[1].of == "of 16" && cells[1].foot == "swap 1 GB of 8 GB · compressed 1.5 GB")
             #expect(cells[2].big == fmtCapacity(150 * GIB) && cells[2].of == "free" && cells[2].chipText == "healthy")
@@ -446,7 +449,7 @@ extension SerialTests {
             L10nStore.shared.language = .en
             let (report, live) = nowFixture()
             let cells = nowCells(report, live, pressure: .normal)
-            #expect(cells[0].accessibilityText == "SoC, CPU 26%, GPU 23%, 48 °C, load 2.10 · 8 cores")
+            #expect(cells[0].accessibilityText == "SoC, CPU 26%, GPU 23%, Chip temperature 48 °C")
             let m = cells[1]
             #expect(m.accessibilityText == (["Memory", "9.5 GB of 16", "pressure low"] + m.legend.map(\.text)
                                             + ["swap 1 GB of 8 GB · compressed 1.5 GB"]).joined(separator: ", "))
@@ -458,7 +461,7 @@ extension SerialTests {
             #expect(ru.accessibilityText == "Батарея, 76 % от новой, износ, порог износа 80 %, \(ru.foot)")
             L10nStore.shared.language = .en
             let loading = nowCells(report, live, pressure: nil, cpu: nil)[0]
-            #expect(loading.accessibilityText == "SoC, Collecting data…")
+            #expect(loading.accessibilityText == "SoC, CPU Unavailable, GPU 23%, Chip temperature 48 °C")
         }
 
         @Test func nowCellsBatteryMergesReportStatics() {
@@ -561,8 +564,9 @@ extension SerialTests {
             let (report, live) = nowFixture()
             #expect(nowCells(report, live, pressure: nil, hasBattery: false).count == 3)
             let cells = nowCells(report, live, pressure: nil, cpu: nil)
-            #expect(cells[0].loading && cells[0].big == "—" && cells[0].figures.map(\.value) == ["—", "—"] && cells[0].foot == "Collecting data…" && cells[0].chipText == nil)
-            #expect(cells[0].segments == [HomeNowSegment(series: .track, value: 1)] && cells[0].legend.isEmpty)
+            #expect(cells[0].loading && cells[0].big == "—" && cells[0].figures.map(\.value) == ["—", "23%"])
+            #expect(cells[0].foot.isEmpty && cells[0].chipText == "48 °C")
+            #expect(cells[0].segments.isEmpty && cells[0].legend.isEmpty)
             #expect(cells[1].chipText == nil, "no pressure level, no chip")
         }
 
@@ -623,7 +627,7 @@ extension SerialTests {
             }
             func step(_ r: HomeSocRow) -> Int? { if case .thermal(let s, _, _) = r.kind { return s } else { return nil } }
             func text(_ r: HomeSocRow) -> String? {
-                switch r.kind { case .thermal(_, let t, _), .highLoad(let t, _): return t; case .empty: return nil }
+                switch r.kind { case .thermal(_, let t, _), .highLoad(let t, _), .status(let t, _): return t; case .empty: return nil }
             }
             let nom58 = row(.nominal, 58)
             #expect(step(nom58) == 0 && text(nom58) == "normal" && nom58.rightText == "58 °C")
@@ -676,12 +680,40 @@ extension SerialTests {
             if case .thermal? = HomeModel.tiles(input, tasks: tasks, scan: .ok(at: input.now))[0].socRow?.kind {} else { Issue.record("expected thermal row") }
         }
 
+        @Test func sharedSoCWarningIsIndependentOfReportAndThermalState() {
+            let (report, live) = nowFixture()
+            let (good, hot) = (BlockPhase.ok(at: live.t), ThermalLevel.fair)
+            var input = homeInput(report, live)
+            input.socPhase = good
+            input.thermal = hot
+            input.socTempC = 48
+            input.socWarningMinutes = 2
+            let row = HomeModel.socRow(for: input, narrow: false)
+            #expect(row.accessibilityText == L.socWarningNote(2))
+            #expect(row.rightText == nil)
+            let now = HomeModel.nowCells(input, tasks: [], memPressure: nil, socTempC: 48, thermal: hot, gpuUtil: 56,
+                                         cpu: CPUUsage(user: 74, sys: 17, idle: 9), cpuHigh: true, short: false, narrow: false)[0]
+            #expect(now.warningMinutes == 2 && now.accessibilityText.contains(row.accessibilityText))
+
+            input.socPhase = .failed(.timedOut, lastGoodAt: input.now)
+            let tiles = HomeModel.tiles(input, tasks: [], scan: .firstScan)
+            #expect(tiles.first { $0.page == .cpu }?.socRow?.accessibilityText == L.cpuTagReadError)
+            #expect(tiles.filter { $0.page != .cpu }.allSatisfy { $0.skeleton })
+        }
+
         @Test func nowRu() {
             let saved = L10nStore.shared.language
             defer { L10nStore.shared.language = saved }
             L10nStore.shared.language = .ru
             #expect(L.homeLoadCores(fmtFixed(2.1, decimals: 2), 8) == "нагрузка 2,10 · 8 ядер")
             #expect(L.homeBatteryFoot(cycles: 21, charge: nil, state: nil, short: false) == "21 цикл")
+            let (report, live) = nowFixture()
+            let cell = HomeModel.nowCells(homeInput(report, live), tasks: [], memPressure: nil, socTempC: 48,
+                                          thermal: .nominal, gpuUtil: 23, cpu: CPUUsage(user: 20, sys: 5.7, idle: 74.3),
+                                          short: false, narrow: false)[0]
+            #expect(cell.figures.map(\.kicker) == ["CPU", "GPU"])
+            #expect(cell.figures.map(\.value) == ["26%", "23%"])
+            #expect(cell.accessibilityText.contains("CPU 26%, GPU 23%"))
         }
     }
 }

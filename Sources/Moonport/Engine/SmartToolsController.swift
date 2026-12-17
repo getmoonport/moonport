@@ -142,9 +142,10 @@ final class SmartToolsController {
         guard !Task.isCancelled else { return }
         host.afterPass { [weak self] in
             guard let self else { return }
-            if !(keepOldOnFailedRead && disks.isEmpty) { self.host.write(\.smart, .some(disks)) }
+            let acceptsSMART = !(keepOldOnFailedRead && disks.isEmpty)
+            if acceptsSMART { self.host.write(\.smart, .some(disks)) }
             if !(keepOldOnFailedRead && tmDest == nil) { self.deps.markTMUpdated(tmDest) }
-            self.updatedAt = self.time.now()
+            if acceptsSMART { self.updatedAt = self.time.now() }
         }
     }
 

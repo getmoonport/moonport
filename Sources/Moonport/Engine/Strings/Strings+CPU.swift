@@ -63,7 +63,10 @@ protocol CPUStrings {
     func socGPUCores(_ n: Int) -> String
     var socTopByGPU: String { get }
     var socPowerLabel: String { get }
+    var socPowerHelp: String { get }
     var socPowerUnavailable: String { get }
+    func socPowerBatteryState(_ state: String) -> String
+    var socPowerBatteryUnknown: String { get }
     func socWatts(_ s: String) -> String
     var socPowerPrefix: String { get }
     var socChartMinus2: String { get }
@@ -101,6 +104,92 @@ protocol CPUStrings {
     var socSensorIdle: String { get }
     var socSensorIdleHelp: String { get }
     var socSensorNoReading: String { get }
+
+    // MARK: SoC registers
+    var socCPU: String { get }
+    var socGPU: String { get }
+    func socCoreCount(_ count: Int) -> String
+    func socCPUCoreCount(_ count: Int) -> String
+    func socCPUUpdates(_ count: Int, _ seconds: Int) -> String
+    var socAcrossCPU: String { get }
+    var socAcrossGPU: String { get }
+    var socBreakdown: String { get }
+    var socAllCores: String { get }
+    var socTasks: String { get }
+    var socGPUClients: String { get }
+    var socNoClients: String { get }
+    var socGPUIndependent: String { get }
+    var socGPUUnavailable: String { get }
+    var socUnavailable: String { get }
+    var socChartCPU: String { get }
+    var socChartWindow: String { get }
+    var socChartKeys: String { get }
+    var socChartHold: String { get }
+    var socChartLayout: String { get }
+    var socChartSeparate: String { get }
+    var socChartTogether: String { get }
+    var socChartPinned: String { get }
+    var socGroupAverage: String { get }
+    var socGroupMeanHelp: String { get }
+    var socGroupIdleHelp: String { get }
+    var socGroupMissingHelp: String { get }
+    var socGroupClockMissing: String { get }
+    var socCoreOffline: String { get }
+    var socCoreSuper: String { get }
+    var socCoreUnknownType: String { get }
+    var socCoresDisclose: String { get }
+    var socSensorChip: String { get }
+    var socSensorOthers: String { get }
+    var socSensorNoSuper: String { get }
+    var socSensorPrimaryCaption: String { get }
+    var socSensorRange: String { get }
+    var socSensorGPUUnavailable: String { get }
+    var socSensorGPUIdle: String { get }
+    var socSensorCombined: String { get }
+    var socThermalUnknown: String { get }
+    var socThermalNormal: String { get }
+    var socThermalElevated: String { get }
+    var socThermalHigh: String { get }
+    var socThermalCritical: String { get }
+    var socWarmChip: String { get }
+    var socThermalPrefix: String { get }
+    var socHighAlert: String { get }
+    var socProcessSort: String { get }
+    var socProcessMeter: String { get }
+    var socProcessShortMeter: String { get }
+    var socProcessMeterHelp: String { get }
+    var socProcessFoot: String { get }
+    var socProcessCPUHelp: String { get }
+    var socProcessRelativeCPU: String { get }
+    var socProcessRelativeMemory: String { get }
+    var socProcessName: String { get }
+    var socProcessRank: String { get }
+    var socProcessEmpty: String { get }
+    var socProcessReadOnly: String { get }
+    var socProcessForce: String { get }
+    var socProcessForceFinal: String { get }
+    var socProcessCountHelp: String { get }
+    var socProcessMB: String { get }
+    var socProcessGB: String { get }
+    var socCollapse: String { get }
+    var socProcessStale: String { get }
+    func socWarningNote(_ minutes: Int) -> String
+    func socMinuteCue(_ minutes: Int) -> String
+    func socSampleAge(_ seconds: Int) -> String
+    func socAverageRange(_ extent: Int) -> String
+    func socCoreMissing(_ id: String) -> String
+    func socProcessMore(_ count: Int) -> String
+    func socProcessShown(_ shown: Int) -> String
+    func socProcessTop(_ shown: Int, _ count: Int) -> String
+    func socProcessRow(_ rank: Int, _ name: String, _ cpu: String, _ memory: String) -> String
+    func socProcessQuitLabel(_ name: String) -> String
+    func socProcessForceLabel(_ name: String) -> String
+    func socProcessConfirm(_ name: String) -> String
+    func socProcessExited(_ name: String) -> String
+    func socProcessPresent(_ name: String) -> String
+    func socProcessDenied(_ name: String) -> String
+    func socProcessUnknown(_ name: String) -> String
+    func socProcessFailure(_ name: String) -> String
 }
 
 extension StringsEN: CPUStrings {
@@ -163,9 +252,12 @@ extension StringsEN: CPUStrings {
     func socGPUCores(_ n: Int) -> String { "\(n) GPU cores" }
     var socTopByGPU: String { "top by GPU" }
     var socPowerLabel: String { "Power, whole Mac" }
+    var socPowerHelp: String { "Estimated power demand of the whole Mac." }
     var socPowerUnavailable: String { "Power, whole Mac: Not available on this Mac" }
+    func socPowerBatteryState(_ state: String) -> String { "Battery: \(state)." }
+    var socPowerBatteryUnknown: String { "Battery charging state unavailable." }
     func socWatts(_ s: String) -> String { "\(s) W" }
-    var socPowerPrefix: String { "Mac" }
+    var socPowerPrefix: String { "Whole Mac" }
     var socChartMinus2: String { "−2 min" }
     var socChartMinus1: String { "−1 min" }
     var socChartNow: String { "now" }
@@ -201,6 +293,93 @@ extension StringsEN: CPUStrings {
     var socSensorIdle: String { "Idle" }
     var socSensorIdleHelp: String { "The GPU is not working right now. Its temperature appears when it wakes up." }
     var socSensorNoReading: String { "The sensor gave no valid reading. The value returns with the next valid one." }
+
+    var socCPU: String { "CPU" }
+    var socGPU: String { "GPU" }
+    func socCoreCount(_ count: Int) -> String { "\(count) \(count == 1 ? "core" : "cores")" }
+    func socCPUCoreCount(_ count: Int) -> String { "\(count) CPU \(count == 1 ? "core" : "cores")" }
+    func socCPUUpdates(_ count: Int, _ seconds: Int) -> String {
+        "\(socCPUCoreCount(count)) · updates every \(seconds) s"
+    }
+    var socAcrossCPU: String { "Across all CPU cores" }
+    var socAcrossGPU: String { "GPU usage across this Mac" }
+    var socBreakdown: String { "CPU breakdown" }
+    var socAllCores: String { "All cores" }
+    var socTasks: String { "Tasks" }
+    var socGPUClients: String { "Processes by GPU" }
+    var socNoClients: String { "No GPU processes reported." }
+    var socGPUIndependent: String { "GPU usage and process readings are measured separately." }
+    var socGPUUnavailable: String { "GPU data unavailable" }
+    var socUnavailable: String { "Unavailable" }
+    var socChartCPU: String { "CPU, last 2 minutes" }
+    var socChartWindow: String { "last 2 minutes" }
+    var socChartKeys: String { "Use the arrow keys to inspect samples. Escape clears the cursor." }
+    var socChartHold: String { "Click to hold a sample." }
+    var socChartLayout: String { "Chart layout" }
+    var socChartSeparate: String { "Separate" }
+    var socChartTogether: String { "Together" }
+    var socChartPinned: String { "Pinned" }
+    var socGroupAverage: String { "average usage by group" }
+    var socGroupMeanHelp: String { "Mean usage of all cores in this group in the current sample" }
+    var socGroupIdleHelp: String { "All cores in this group are idle" }
+    var socGroupMissingHelp: String { "A core reading is missing. The average is unavailable." }
+    var socGroupClockMissing: String { "Group frequency unavailable" }
+    var socCoreOffline: String { "Per-core usage unavailable" }
+    var socCoreSuper: String { "Super" }
+    var socCoreUnknownType: String { "Unknown type" }
+    var socCoresDisclose: String { "Per core" }
+    var socSensorChip: String { "Chip" }
+    var socSensorOthers: String { "Other parts" }
+    var socSensorNoSuper: String { "No separate reading for Super cores" }
+    var socSensorPrimaryCaption: String { "hottest sensor in each core group and the GPU" }
+    var socSensorRange: String { "Display range. Thermal limits vary by component." }
+    var socSensorGPUUnavailable: String { "GPU temperature unavailable." }
+    var socSensorGPUIdle: String { "GPU idle" }
+    var socSensorCombined: String { "Hottest available CPU sensor" }
+    var socThermalUnknown: String { "Thermal unavailable" }
+    var socThermalNormal: String { "Normal thermal state" }
+    var socThermalElevated: String { "Elevated heat" }
+    var socThermalHigh: String { "High heat" }
+    var socThermalCritical: String { "Critical heat" }
+    var socWarmChip: String { "Warm chip" }
+    var socThermalPrefix: String { "Thermal · " }
+    var socHighAlert: String { "High CPU usage" }
+    var socProcessSort: String { "Sort processes by" }
+    var socProcessMeter: String { "Relative to leader" }
+    var socProcessShortMeter: String { "Relative to highest" }
+    var socProcessMeterHelp: String { "A full bar represents the highest value for the selected metric." }
+    var socProcessFoot: String { "Click a process to see its PID, path and available actions." }
+    var socProcessCPUHelp: String { "100% CPU means one fully used core, 200% means two." }
+    var socProcessRelativeCPU: String { "CPU relative to leader" }
+    var socProcessRelativeMemory: String { "Memory relative to leader" }
+    var socProcessName: String { "Process" }
+    var socProcessRank: String { "Rank" }
+    var socProcessEmpty: String { "No process readings" }
+    var socProcessReadOnly: String { "View only" }
+    var socProcessForce: String { "Force quit…" }
+    var socProcessForceFinal: String { "Force quit" }
+    var socProcessCountHelp: String { "Processes in the latest available sample" }
+    var socProcessMB: String { "MB" }
+    var socProcessGB: String { "GB" }
+    var socCollapse: String { "Collapse" }
+    var socProcessStale: String { "The process changed. Inspect it again." }
+    func socWarningNote(_ minutes: Int) -> String { "High load for \(minutes) min" }
+    func socMinuteCue(_ minutes: Int) -> String { "\(minutes) min" }
+    func socSampleAge(_ seconds: Int) -> String { "\(seconds) s ago" }
+    func socAverageRange(_ extent: Int) -> String { "Tasks · 0–\(extent)" }
+    func socCoreMissing(_ id: String) -> String { "No reading for core \(id)" }
+    func socProcessMore(_ count: Int) -> String { "Show \(count) more" }
+    func socProcessShown(_ shown: Int) -> String { "Top \(shown)" }
+    func socProcessTop(_ shown: Int, _ count: Int) -> String { "top \(shown) of \(count)" }
+    func socProcessRow(_ rank: Int, _ name: String, _ cpu: String, _ memory: String) -> String { "Rank \(rank) · \(name) · CPU \(cpu) · Memory \(memory)" }
+    func socProcessQuitLabel(_ name: String) -> String { "Quit · \(name)" }
+    func socProcessForceLabel(_ name: String) -> String { "Force quit… · \(name)" }
+    func socProcessConfirm(_ name: String) -> String { "Force quit “\(name)”? Unsaved changes will be lost." }
+    func socProcessExited(_ name: String) -> String { "“\(name)” exited." }
+    func socProcessPresent(_ name: String) -> String { "“\(name)” is still running." }
+    func socProcessDenied(_ name: String) -> String { "Permission denied for “\(name)”." }
+    func socProcessUnknown(_ name: String) -> String { "Couldn’t verify whether “\(name)” exited." }
+    func socProcessFailure(_ name: String) -> String { "Couldn’t quit “\(name)”." }
 }
 
 extension StringsRU: CPUStrings {
@@ -263,9 +442,12 @@ extension StringsRU: CPUStrings {
     func socGPUCores(_ n: Int) -> String { "\(n) " + ruPlural(n, "ядро", "ядра", "ядер") + " GPU" }
     var socTopByGPU: String { "топ по GPU" }
     var socPowerLabel: String { "Потребление всего Mac" }
+    var socPowerHelp: String { "Оценка энергопотребления всего Mac." }
     var socPowerUnavailable: String { "Потребление всего Mac: Недоступно на этом Mac" }
+    func socPowerBatteryState(_ state: String) -> String { "Аккумулятор: \(state)." }
+    var socPowerBatteryUnknown: String { "Состояние зарядки аккумулятора неизвестно." }
     func socWatts(_ s: String) -> String { "\(s) Вт" }
-    var socPowerPrefix: String { "Mac" }
+    var socPowerPrefix: String { "Весь Mac" }
     var socChartMinus2: String { "−2 мин" }
     var socChartMinus1: String { "−1 мин" }
     var socChartNow: String { "сейчас" }
@@ -301,4 +483,93 @@ extension StringsRU: CPUStrings {
     var socSensorIdle: String { "В покое" }
     var socSensorIdleHelp: String { "GPU сейчас не работает. Температура появится, когда он проснётся." }
     var socSensorNoReading: String { "Датчик не дал верного значения. Число вернётся со следующим верным." }
+
+    var socCPU: String { "CPU" }
+    var socGPU: String { "GPU" }
+    func socCoreCount(_ count: Int) -> String {
+        "\(count) " + ruPlural(count, "ядро", "ядра", "ядер")
+    }
+    func socCPUCoreCount(_ count: Int) -> String { "\(socCoreCount(count)) CPU" }
+    func socCPUUpdates(_ count: Int, _ seconds: Int) -> String {
+        "\(socCPUCoreCount(count)) · обновляется каждые \(seconds) с"
+    }
+    var socAcrossCPU: String { "По всем ядрам CPU" }
+    var socAcrossGPU: String { "Загрузка GPU на этом Mac" }
+    var socBreakdown: String { "Состав загрузки CPU" }
+    var socAllCores: String { "По всем ядрам" }
+    var socTasks: String { "Задачи" }
+    var socGPUClients: String { "Процессы по GPU" }
+    var socNoClients: String { "Нет данных о процессах GPU." }
+    var socGPUIndependent: String { "Загрузка GPU и показатели процессов измеряются отдельно." }
+    var socGPUUnavailable: String { "Данные GPU недоступны" }
+    var socUnavailable: String { "Нет данных" }
+    var socChartCPU: String { "CPU за последние 2 минуты" }
+    var socChartWindow: String { "последние 2 минуты" }
+    var socChartKeys: String { "Стрелки перемещают указатель по отсчётам. Escape скрывает указатель." }
+    var socChartHold: String { "Щёлкните, чтобы закрепить отсчёт." }
+    var socChartLayout: String { "Вид графика" }
+    var socChartSeparate: String { "Раздельно" }
+    var socChartTogether: String { "Вместе" }
+    var socChartPinned: String { "Закреплено" }
+    var socGroupAverage: String { "средняя загрузка по группам" }
+    var socGroupMeanHelp: String { "Средняя загрузка всех ядер группы в текущем замере" }
+    var socGroupIdleHelp: String { "Все ядра группы в простое" }
+    var socGroupMissingHelp: String { "Нет показания одного из ядер. Среднее недоступно." }
+    var socGroupClockMissing: String { "Частота группы недоступна" }
+    var socCoreOffline: String { "Загрузка по ядрам недоступна" }
+    var socCoreSuper: String { "Суперъядра" }
+    var socCoreUnknownType: String { "Тип неизвестен" }
+    var socCoresDisclose: String { "По ядрам" }
+    var socSensorChip: String { "Чип" }
+    var socSensorOthers: String { "Другие узлы" }
+    var socSensorNoSuper: String { "Отдельное показание для суперъядер недоступно" }
+    var socSensorPrimaryCaption: String { "самый горячий датчик в каждой группе ядер и GPU" }
+    var socSensorRange: String { "Диапазон шкалы. Пределы нагрева зависят от компонента." }
+    var socSensorGPUUnavailable: String { "Температура GPU недоступна." }
+    var socSensorGPUIdle: String { "GPU в покое" }
+    var socSensorCombined: String { "Самый горячий доступный датчик CPU" }
+    var socThermalUnknown: String { "Нагрев неизвестен" }
+    var socThermalNormal: String { "Нагрев в норме" }
+    var socThermalElevated: String { "Нагрев повышен" }
+    var socThermalHigh: String { "Высокий нагрев" }
+    var socThermalCritical: String { "Критический нагрев" }
+    var socWarmChip: String { "Чип тёплый" }
+    var socThermalPrefix: String { "Нагрев · " }
+    var socHighAlert: String { "Высокая загрузка CPU" }
+    var socProcessSort: String { "Сортировка процессов" }
+    var socProcessMeter: String { "Относительно лидера" }
+    var socProcessShortMeter: String { "Доля от максимума" }
+    var socProcessMeterHelp: String { "Полная полоса показывает наибольшее значение выбранного показателя." }
+    var socProcessFoot: String { "Нажмите на процесс, чтобы увидеть PID, путь и доступные действия." }
+    var socProcessCPUHelp: String { "100% CPU — полная загрузка одного ядра, 200% — двух." }
+    var socProcessRelativeCPU: String { "CPU относительно лидера" }
+    var socProcessRelativeMemory: String { "Память относительно лидера" }
+    var socProcessName: String { "Процесс" }
+    var socProcessRank: String { "Место" }
+    var socProcessEmpty: String { "Нет данных о процессах" }
+    var socProcessReadOnly: String { "Только просмотр" }
+    var socProcessForce: String { "Завершить принудительно…" }
+    var socProcessForceFinal: String { "Завершить принудительно" }
+    var socProcessCountHelp: String { "Процессы в последнем доступном замере" }
+    var socProcessMB: String { "МБ" }
+    var socProcessGB: String { "ГБ" }
+    var socCollapse: String { "Свернуть" }
+    var socProcessStale: String { "Процесс изменился. Откройте его снова." }
+    func socWarningNote(_ minutes: Int) -> String { "Высокая нагрузка · \(minutes) мин" }
+    func socMinuteCue(_ minutes: Int) -> String { "\(minutes) мин" }
+    func socSampleAge(_ seconds: Int) -> String { "\(seconds) с назад" }
+    func socAverageRange(_ extent: Int) -> String { "Задачи · 0–\(extent)" }
+    func socCoreMissing(_ id: String) -> String { "Нет показания ядра \(id)" }
+    func socProcessMore(_ count: Int) -> String { "Ещё \(count)" }
+    func socProcessShown(_ shown: Int) -> String { "Топ \(shown)" }
+    func socProcessTop(_ shown: Int, _ count: Int) -> String { "топ \(shown) из \(count)" }
+    func socProcessRow(_ rank: Int, _ name: String, _ cpu: String, _ memory: String) -> String { "Место \(rank) · \(name) · CPU \(cpu) · Память \(memory)" }
+    func socProcessQuitLabel(_ name: String) -> String { "Завершить · \(name)" }
+    func socProcessForceLabel(_ name: String) -> String { "Завершить принудительно… · \(name)" }
+    func socProcessConfirm(_ name: String) -> String { "Завершить «\(name)» принудительно? Несохранённые изменения пропадут." }
+    func socProcessExited(_ name: String) -> String { "«\(name)» завершён." }
+    func socProcessPresent(_ name: String) -> String { "«\(name)» всё ещё работает." }
+    func socProcessDenied(_ name: String) -> String { "Нет разрешения для «\(name)»." }
+    func socProcessUnknown(_ name: String) -> String { "Не удалось проверить завершение «\(name)»." }
+    func socProcessFailure(_ name: String) -> String { "Не удалось завершить «\(name)»." }
 }
