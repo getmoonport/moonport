@@ -275,3 +275,4 @@ jobs:
 
       - name: Instruction and PR scope tests
         run: python3 -I -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
+# Temporary no-cost macOS worker verification.
