@@ -69,15 +69,19 @@ jobs:
           fi
           echo "scope=$scope" >>"$GITHUB_OUTPUT"
 
-  build-and-check:
+  macos-standard:
+    name: macos-standard
     needs: pr-scope
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'docs') }}
     # Same runner and Xcode as release.yml, via the shared select-xcode action: the one
     # pinned Xcode (the pin lives in the action), so CI builds with the toolchain the
     # release uses.
     runs-on: macos-latest
+    concurrency:
+      group: macos-check-${{ github.run_id }}-${{ github.run_attempt }}
+      cancel-in-progress: false
 
-    steps:
+    steps: &macos_checks
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -126,6 +130,78 @@ jobs:
           n="$(grep -Eo 'Test run with [0-9]+ test' "$log" | grep -Eo '[0-9]+' | tail -1 || true)"
           echo "swift-testing tests run (release): ${n:-none}"
           [ "${n:-0}" -gt 0 ] || { echo "::error::release swift test ran no swift-testing tests"; exit 1; }
+
+  watch-macos-queue:
+    needs: pr-scope
+    # Start with trusted same-repository PRs only; keep push/release runner selection unchanged.
+    if: >-
+      ${{ !cancelled() && github.repository == 'getmoonport/moonport' &&
+      vars.MACOS_XLARGE_FALLBACK == 'true' && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) &&
+      (needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'docs') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+    outputs:
+      fallback: ${{ steps.queue.outputs.fallback }}
+    steps:
+      - name: Observe the standard job queue without touching PR code
+        id: queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs
+        run: |
+          set -euo pipefail
+          # Wait for the job to become eligible (after PR scope), not for the workflow age.
+          # Count uninterrupted, observed queue time; uncertain API results reset the clock.
+          queued_since=-1
+          deadline=$((SECONDS + 840))
+          while (( SECONDS < deadline )); do
+            status="$(gh api --paginate "$JOBS?per_page=100" --jq '.jobs[] | select(.name == "macos-standard") | .status')" || status=
+            case "$status" in
+              queued)
+                if (( queued_since < 0 )); then queued_since=$SECONDS; fi
+                if (( SECONDS - queued_since >= 600 )); then
+                  echo 'fallback=true' >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+                ;;
+              in_progress|completed) exit 0 ;;
+              *) queued_since=-1 ;;
+            esac
+            sleep 10
+          done
+
+  macos-xlarge:
+    needs: watch-macos-queue
+    if: ${{ !cancelled() && needs.watch-macos-queue.outputs.fallback == 'true' }}
+    runs-on: macos-26-xlarge
+    timeout-minutes: 30
+    # Switch runners within this exact run/attempt; never cancel the rest of CI.
+    concurrency:
+      group: macos-check-${{ github.run_id }}-${{ github.run_attempt }}
+      cancel-in-progress: true
+    steps: *macos_checks
+
+  build-and-check:
+    needs: [pr-scope, macos-standard, macos-xlarge]
+    # Keep the existing merge/release gate name and docs-only skip semantics.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.pr-scope.result != 'success' || needs.pr-scope.outputs.scope != 'docs') }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require the Release build and tests
+        env:
+          STANDARD: ${{ needs.macos-standard.result }}
+          XLARGE: ${{ needs.macos-xlarge.result }}
+        run: |
+          set -euo pipefail
+          case "$STANDARD:$XLARGE" in
+            success:skipped|success:success|cancelled:success) ;;
+            *) echo "::error::macOS Release checks did not pass (standard=$STANDARD, xlarge=$XLARGE)"; exit 1 ;;
+          esac
 
   agent-config:
     # Check the candidate instructions and classifier independently of pr-scope.
