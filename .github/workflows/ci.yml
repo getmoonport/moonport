@@ -195,32 +195,69 @@ jobs:
           describe() {
             printf "%s: https://github.com/%s/actions/runs/%s\n" "$1" "$REPO" "$2" | tee -a "$GITHUB_STEP_SUMMARY"
           }
-          selected="$(dispatch standard)"
-          describe Standard "$selected"
+          standard="$(dispatch standard)"
+          describe Standard "$standard"
+          reserve=
+          selected="$standard"
           consider_reserve="$ALLOW_PAID"
           queued_since=-1
           while (( SECONDS < 3480 )); do
+            if [[ -n "$reserve" && "$selected" == "$standard" ]]; then
+              # A dispatched reserve is not selected until it starts. While it waits,
+              # the standard worker can still finish and satisfy the required check.
+              if reserve_state="$(worker_state "$reserve")"; then
+                case "$reserve_state" in
+                  completed:skipped)
+                    echo "::warning::XLarge did not run; use the standard worker"
+                    reserve=
+                    ;;
+                  in_progress:*|completed:*)
+                    # Once selected, an unsuccessful reserve cannot be masked by standard.
+                    selected="$reserve"
+                    ;;
+                  "")
+                    reserve_result="$(run_status "$reserve")" || reserve_result=
+                    if [[ "$reserve_result" == completed:* ]]; then
+                      echo "::warning::XLarge ended without a worker; use the standard worker"
+                      reserve=
+                    fi
+                    ;;
+                esac
+              fi
+            fi
             state="$(worker_state "$selected")" || state=
             case "$state" in
               completed:*)
-                # A selected job failure is final. A successful job must also have a successful run.
                 if [[ "$state" != completed:success ]]; then
                   echo "::error::Selected macOS worker ended with $state"
                   exit 1
                 fi
-                if [[ "$(run_status "$selected")" == completed:success ]]; then exit 0; fi
+                result="$(run_status "$selected")" || result=
+                if [[ "$result" == completed:success ]]; then
+                  # Do not let a stale read or API error conceal an already-started reserve.
+                  if [[ -z "$reserve" || "$selected" == "$reserve" ]]; then exit 0; fi
+                  case "$(worker_state "$reserve" || printf unknown)" in
+                    queued:*|requested:*|waiting:*|pending:*|completed:skipped) exit 0 ;;
+                    "")
+                      case "$(run_status "$reserve" || printf unknown)" in
+                        queued:*|requested:*|waiting:*|pending:*) exit 0 ;;
+                      esac
+                      ;;
+                  esac
+                elif [[ "$result" == completed:* ]]; then
+                  echo "::error::Selected child run ended with $result despite successful worker"
+                  exit 1
+                fi
                 ;;
               in_progress:*) consider_reserve=false ;;
               queued:*)
                 if (( queued_since < 0 )); then queued_since=$SECONDS; fi
                 if [[ "$consider_reserve" == true ]] && (( SECONDS - queued_since >= 600 )); then
                   consider_reserve=false
-                  # Recheck immediately before dispatch. Never cancel a standard worker:
-                  # GitHub can start it between this read and the separate reserve request.
-                  if [[ "$(worker_state "$selected")" == queued: ]]; then
+                  # Never cancel a worker: GitHub can start it between the read and a write.
+                  if [[ "$(worker_state "$standard")" == queued: ]]; then
                     if reserve="$(dispatch xlarge)"; then
                       describe XLarge "$reserve"
-                      selected="$reserve"
                     else
                       echo "::warning::XLarge dispatch was not confirmed; keep waiting for the standard worker"
                     fi
