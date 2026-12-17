@@ -8,6 +8,8 @@ import AppKit
 extension EnvironmentValues {
     @Entry var socSolidMaterial = false
     @Entry var socReducedMotion = false
+    @Entry var socReduceMotionOverride: Bool? = nil
+    var socEffectiveReduceMotion: Bool { socReduceMotionOverride ?? accessibilityReduceMotion }
     @Entry var socEffectsVisible = true
     @Entry var socFrozen = DS3Motion.isFrozen
     @Entry var socInScrollViewport = false

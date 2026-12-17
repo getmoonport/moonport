@@ -1344,6 +1344,41 @@ extension SerialTests {
             }
         }
 
+        @Test func reducedMotionRemovesInspectionSurfaceImmediately() async throws {
+            let fake = FakeSocReaders()
+            try await withOwnedSampler(readers: fake.readers, time: .live) { model in
+                model.applySocR18Fixture(try #require(SocR18Fixture(state: "open")), pinLocale: false)
+                let interactions = SocPageInteractions()
+                let host = SocHost(SocProcessCard(model: model, transport: model.socFixtureTransport,
+                                                  interactions: interactions)
+                    .environment(\.socFrozen, false)
+                    .environment(\.socReduceMotionOverride, true))
+                let surface = try #require(host.firstView(SocInspectionSurface.Surface.self))
+                let escape = try #require(interactions.processEscape)
+                #expect(escape())
+                host.settle(0.02)
+                #expect(host.inspectionSurfaces == 0 && surface.window == nil)
+                host.close()
+                #expect(surface.window == nil && host.inspectionSurfaces == 0 && interactions.processEscape == nil)
+            }
+        }
+
+        @Test func reducedMotionOmitsChargingPulse() async throws {
+            let fake = FakeSocReaders()
+            try await withOwnedSampler(readers: fake.readers, time: .live) { model in
+                model.applyVisualFixture()
+                try #require(model.battery?.state == .charging)
+                let host = SocHost(SocReadoutChip(model: model, narrow: false, tagVisible: false)
+                    .environment(\.socFrozen, false)
+                    .environment(\.socReduceMotionOverride, true))
+                defer { host.close() }
+                #expect(host.firstView(SocPowerPulseView.self) == nil)
+                model.battery = nil
+                host.settle()
+                #expect(host.firstView(SocPowerPulseView.self) == nil)
+            }
+        }
+
         @Test func closingInspectionSurfaceIsRemovedOnTeardown() async throws {
             let fake = FakeSocReaders()
             try await withOwnedSampler(readers: fake.readers, time: .live) { model in
@@ -1351,7 +1386,8 @@ extension SerialTests {
                 let interactions = SocPageInteractions()
                 let host = SocHost(SocProcessCard(model: model, transport: model.socFixtureTransport,
                                                   interactions: interactions)
-                    .environment(\.socFrozen, false))
+                    .environment(\.socFrozen, false)
+                    .environment(\.socReduceMotionOverride, false))
                 let surface = try #require(host.firstView(SocInspectionSurface.Surface.self))
                 let escape = try #require(interactions.processEscape)
                 #expect(escape())
@@ -1368,7 +1404,8 @@ extension SerialTests {
                 model.applyVisualFixture()
                 try #require(model.battery?.state == .charging)
                 let host = SocHost(SocReadoutChip(model: model, narrow: false, tagVisible: false)
-                    .environment(\.socFrozen, false))
+                    .environment(\.socFrozen, false)
+                    .environment(\.socReduceMotionOverride, false))
                 defer { host.close() }
                 let pulse = try #require(host.firstView(SocPowerPulseView.self))
                 #expect(!host.window.isVisible && pulse.pulseCount == 0)

@@ -47,7 +47,7 @@ struct SocReadoutChip: View {
     let tagVisible: Bool
     @Environment(\.socEffectsVisible) private var effectsVisible
     @Environment(\.macDisplay) private var macDisplay
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.socEffectiveReduceMotion) private var reduceMotion
     @Environment(\.socReducedMotion) private var fixtureMotion
     @Environment(\.socFrozen) private var frozen
 

@@ -104,6 +104,9 @@ jobs:
         # The test step below reuses this build via --skip-build and never compiles.
         run: tools/check-warnings.sh --release "$RUNNER_TEMP/build"
 
+      - name: Report runner Reduce Motion setting
+        run: defaults read com.apple.universalaccess reduceMotion || true
+
       - name: Run swift-testing suite in release (MoonportTests)
         # The only test gate (CHECKS-SWIFT-TESTING). It runs in release only (CI-TEST-SPEED) and
         # needs the Testing module that ships with the Xcode selected above.

@@ -153,7 +153,7 @@ struct SocProcessCard: View {
     @State private var sortFocused = false
     @Environment(\.colorSchemeContrast) private var systemContrast
     @Environment(\.ds3ContrastOverride) private var contrastOverride
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.socEffectiveReduceMotion) private var reduceMotion
     @Environment(\.socReducedMotion) private var fixtureMotion
     @Environment(\.socFrozen) private var frozen
     @Environment(\.socInScrollViewport) private var scrollViewport
