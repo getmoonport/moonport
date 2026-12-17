@@ -499,7 +499,13 @@ final class AppModel {
         claudeRun = ClaudeBackupController(host: reportHost, time: time, deps: .live(settings: settings))
         // Controller→controller write (series convention): SMART's destination reads stamp Time Machine.
         smart = SmartToolsController(host: reportHost, time: time,
-                                     deps: .live(markTMUpdated: { tm.recordDestination($0) }))
+                                     deps: .live(markTMUpdated: { tm.recordDestination($0) },
+                                                 invalidateCommittedConnections: {
+                                                     guard let model = link.model else { return }
+                                                     let old = model.lastCommittedReport.smart
+                                                     let cleared = SmartToolsController.withoutExternalConnections(old)
+                                                     if old != cleared { model.lastCommittedReport.smart = cleared }
+                                                 }))
         let crash = CrashReportsController(host: reportHost, time: time, deps: .live(settings: settings))
         crashReports = crash
         let st = StorageController(host: reportHost, time: time,
@@ -930,6 +936,7 @@ final class AppModel {
     /// Starts one pass. Internal, not private: ReportHostTests starts a pass on a fake collect without `refreshReport`'s update check and folder count (PASS-WAIT-PARTIAL).
     func beginPass(trigger: CollectTrigger) {
         reportTask?.cancel()
+        let smartGeneration = smart.topologyGeneration
         // Snapshot BEFORE the collect wipes `report` section by section: this is what the
         // fast tick assesses for the duration of the pass (V2-HONEST-READINGS).
         lastCommittedReport = report
@@ -989,6 +996,7 @@ final class AppModel {
                         else { self.failBlock(.scan, .noReading) }
                     }
                     var shown = partial
+                    self.smart.clearStaleConnections(in: &shown, generation: smartGeneration)
                     self.storage.applyBackground(to: &shown)
                     self.report = shown
                     if let sys = partial.system { self.lastKnownSystem = sys }
@@ -1003,6 +1011,7 @@ final class AppModel {
             guard !Task.isCancelled else { return }
             let commit = PerfSignposts.begin(PerfSignposts.reportCommit)
             var final = collected
+            self.smart.clearStaleConnections(in: &final, generation: smartGeneration)
             self.storage.applyBackground(to: &final)
 
             // brew actually ran this pass — refill the session cache (never with a failed check; see BrewController.record).

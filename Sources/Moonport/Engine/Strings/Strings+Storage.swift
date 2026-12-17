@@ -46,6 +46,9 @@ protocol StorageStrings {
     var storageInternal: String { get }
     var storageExternal: String { get }
     var storageLink: String { get }
+    func storageLinkGbitPerSecond(_ value: UInt64) -> String
+    func storageLinkMbitPerSecond(_ value: UInt64) -> String
+    var storageLinkLowSpeedUSB: String { get }
     var storageFailing: String { get }
     var storageWorn: String { get }
     func storageFailureCount(_ count: Int) -> String
@@ -221,6 +224,9 @@ extension StringsEN: StorageStrings {
     var storageInternal: String { "Internal" }
     var storageExternal: String { "External" }
     var storageLink: String { "Link —" }
+    func storageLinkGbitPerSecond(_ value: UInt64) -> String { "Link \(value) Gbit/s" }
+    func storageLinkMbitPerSecond(_ value: UInt64) -> String { "Link \(value) Mbit/s" }
+    var storageLinkLowSpeedUSB: String { "Link 1.5 Mbit/s" }
     var storageFailing: String { "Failing" }
     var storageWorn: String { "Worn" }
     func storageFailureCount(_ count: Int) -> String { "\(count) failing" }
@@ -394,6 +400,9 @@ extension StringsRU: StorageStrings {
     var storageInternal: String { "Внутренний" }
     var storageExternal: String { "Внешний" }
     var storageLink: String { "Соединение —" }
+    func storageLinkGbitPerSecond(_ value: UInt64) -> String { "Соединение \(value) Гбит/с" }
+    func storageLinkMbitPerSecond(_ value: UInt64) -> String { "Соединение \(value) Мбит/с" }
+    var storageLinkLowSpeedUSB: String { "Соединение 1,5 Мбит/с" }
     var storageFailing: String { "Сбой" }
     var storageWorn: String { "Износ" }
     func storageFailureCount(_ count: Int) -> String { "\(count) \(ruPlural(count, "сбой", "сбоя", "сбоев"))" }

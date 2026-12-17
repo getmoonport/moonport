@@ -255,6 +255,17 @@ enum SmartStatus: Equatable, Sendable {
         }
     }
 }
+struct StorageConnectionInfo: Equatable, Sendable {
+    enum Location: Equatable, Sendable { case `internal`, external }
+    enum Transport: Equatable, Sendable { case appleFabric, usb4, usb }
+    enum StorageProtocol: Equatable, Sendable { case nvme }
+
+    let location: Location
+    let transport: Transport?
+    let negotiatedBitsPerSecond: UInt64?
+    let storageProtocol: StorageProtocol?
+}
+
 struct SmartDisk: Identifiable, Equatable, Sendable {
     var id: String { device }
     var device: String          // "/dev/disk4" or "internal"
@@ -263,11 +274,13 @@ struct SmartDisk: Identifiable, Equatable, Sendable {
     var attrs: [(String, String)] = []   // ordered SMART attributes (already human labels)
     var severity: Severity = .good
     var health: SmartHealth? = nil
+    var connection: StorageConnectionInfo? = nil
     func displayTitle(_ s: AppStrings) -> String { title ?? s.reportCollectorInternalDiskFallbackTitle }
     @MainActor var localizedTitle: String { displayTitle(L) }
     static func == (l: Self, r: Self) -> Bool {
         l.device == r.device && l.title == r.title && l.status == r.status &&
-        l.severity == r.severity && l.health == r.health && l.attrs.elementsEqual(r.attrs, by: { $0 == $1 })
+        l.severity == r.severity && l.health == r.health && l.connection == r.connection &&
+        l.attrs.elementsEqual(r.attrs, by: { $0 == $1 })
     }
 }
 struct EnergySettings: Equatable, Sendable { var battery: [(String, String)]; var ac: [(String, String)]

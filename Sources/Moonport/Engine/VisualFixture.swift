@@ -1044,11 +1044,25 @@ extension VisualFixture {
                                                      dataUnitsRead: 17_000_000, dataUnitsWritten: 12_000_000,
                                                      mediaErrors: 0, errorLogEntries: 1, criticalWarning: 0))
         let absent = SmartDisk(device: external.device, title: external.title, status: .noAccess)
+        func withConnections(_ disks: [SmartDisk], externalLinks: [(StorageConnectionInfo.Transport, UInt64?)] = []) -> [SmartDisk] {
+            var drives = disks
+            drives[0].connection = StorageConnectionInfo(location: .internal, transport: .appleFabric,
+                                                         negotiatedBitsPerSecond: nil, storageProtocol: .nvme)
+            for (offset, link) in externalLinks.enumerated() {
+                let index = offset + 1
+                drives[index].connection = StorageConnectionInfo(location: .external, transport: link.0,
+                                                                 negotiatedBitsPerSecond: link.1,
+                                                                 storageProtocol: drives[index].health.map { _ in .nvme })
+            }
+            return drives
+        }
         switch state {
         case "smart-loading", "status-loading": return nil
         case "smart-empty", "smart-empty-tools": return []
-        case "smart-one": return [first]
-        case "smart-wear": first.health?.percentageUsed = 82
+        case "smart-one": return withConnections([first])
+        case "smart-wear":
+            first.health?.percentageUsed = 82
+            return withConnections([first, external], externalLinks: [(.usb4, 40_000_000_000)])
         case "smart-fallback": first.health?.percentageUsed = nil; first.status = .wearHigh
         case "smart-failing", "status-other": return [first, externalFailingDisk]
         case "smart-unavailable", "smart-read-failed": return [first, absent]
@@ -1073,6 +1087,13 @@ extension VisualFixture {
                     if i == 4 && state == "smart-mixed" { drive.health?.mediaErrors = 1 }
                 }
                 drives.append(drive)
+            }
+            if state == "smart-four" {
+                return withConnections(drives, externalLinks: [(.usb4, 40_000_000_000), (.usb4, nil), (.usb, 5_000_000_000)])
+            }
+            if state == "smart-many-open" {
+                return withConnections(drives, externalLinks: [(.usb4, 40_000_000_000), (.usb4, nil), (.usb, 480_000_000),
+                                                               (.usb, 5_000_000_000), (.usb, nil)])
             }
             return drives
         default:
