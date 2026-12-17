@@ -297,6 +297,9 @@ implementation, review and verification.
 OpenAI Codex also helped diagnose the IPSW resume test race, implement the
 fix and verify it under rdskcm’s direction.
 
+For the hidden content and SoC tests, OpenAI Codex helped replace fixed
+waits, review the changes and measure test times under rdskcm’s direction.
+
 Nearly all of the code was written from scratch for this project — nothing
 else was copied from elsewhere. One narrow technical technique was adapted
 from open-source prior art:

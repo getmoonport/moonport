@@ -30,7 +30,22 @@ private final class Host {
     func settle(_ s: TimeInterval = 0.6) async {
         window.contentView?.layoutSubtreeIfNeeded()
         do {
-            try await Task.sleep(for: .seconds(s))
+            // Explicit observation windows and live animations need their full duration.
+            if VisualFixture.forced && s == 0.6 {
+                let deadline = ContinuousClock.now + .seconds(s)
+                var previous = (views, rims)
+                var stable = 0
+                while ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                    window.contentView?.layoutSubtreeIfNeeded()
+                    let current = (views, rims)
+                    stable = current == previous ? stable + 1 : 0
+                    if stable >= 3 { break }
+                    previous = current
+                }
+            } else {
+                try await Task.sleep(for: .seconds(s))
+            }
         } catch {
             Issue.record(error)
         }
