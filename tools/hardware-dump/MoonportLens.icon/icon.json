@@ -1,0 +1,106 @@
+{
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": false,
+          "image-name": "Facet.png",
+          "name": "Optical reflections"
+        }
+      ],
+      "lighting": "individual",
+      "shadow": {
+        "kind": "none",
+        "opacity": 0
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": true,
+          "refractivity": {
+            "enabled": true,
+            "strength": 0.075,
+            "depth": 0.08
+          },
+          "image-name": "Arrow.svg",
+          "name": "Lens"
+        }
+      ],
+      "refractivity": {
+        "enabled": true,
+        "strength": 0.075,
+        "depth": 0.08
+      },
+      "lighting": "individual",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.32
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.38
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": false,
+          "image-name": "dark-4-ring.png",
+          "name": "dark-4-ring"
+        },
+        {
+          "glass": false,
+          "image-name": "dark-3-moon.png",
+          "name": "dark-3-moon"
+        }
+      ],
+      "lighting": "individual",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "layers": [
+        {
+          "glass": false,
+          "image-name": "dark-2-glow.png",
+          "name": "dark-2-glow",
+          "blend-mode": "plus-lighter"
+        },
+        {
+          "glass": false,
+          "image-name": "dark-1-background.png",
+          "name": "dark-1-background"
+        }
+      ],
+      "lighting": "individual",
+      "shadow": {
+        "kind": "none",
+        "opacity": 0
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

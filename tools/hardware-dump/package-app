@@ -1,0 +1,202 @@
+#!/bin/sh
+umask 077
+[ "$#" -eq 1 ] || exit 64
+case "$1" in
+    check) ;;
+    liveCanary) [ "${MACDASH_LIVE-}" = 1 ] || exit 64 ;;
+    *) exit 64 ;;
+esac
+[ "$(/usr/bin/id -u)" != 0 ] || exit 64
+case "$0" in
+    */*) cd -P -- "${0%/*}" 2>/dev/null || exit 1 ;;
+esac
+
+stage=$(/usr/bin/mktemp -d /private/tmp/moonport-hardware-package-XXXXXX 2>/dev/null) || exit 1
+output=
+cleanup() {
+    /bin/rm -rf -- "$stage"
+    [ -z "$output" ] || /bin/rm -rf -- "$output"
+}
+trap 'cleanup 2>/dev/null' EXIT
+trap 'exit 1' HUP INT TERM
+fail() { echo "hardware-dump packaging failed ($1)" >&2; exit 1; }
+quiet() { "$@" >/dev/null 2>&1; }
+compile() {
+    if ! /usr/bin/xcrun --toolchain XcodeDefault swiftc -swift-version 6 -target arm64-apple-macosx26.0 \
+        "$@" >"$stage/compiler.log" 2>&1; then
+        /usr/bin/sed -En 's#^([.a-zA-Z0-9_-]*/)*([a-zA-Z0-9_-]+\.swift:[0-9]+:[0-9]+: (error|warning|note): .*)$#\2#p' \
+            "$stage/compiler.log" | /usr/bin/sed -E 's|/[^[:space:]]+|<path>|g' >&2
+        /usr/bin/sed -n 's/^sandbox-exec:.*Operation not permitted.*$/Swift macro sandbox could not initialize/p' \
+            "$stage/compiler.log" >&2
+        fail compilation
+    fi
+}
+
+app="$stage/Moonport Lens.app"
+engine=../../Sources/Moonport/Engine
+quiet /bin/mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources" || fail staging
+compile -framework Foundation -framework IOKit -framework SystemConfiguration \
+    HardwareDump.swift Redaction.swift Registry.swift Sysctl.swift IOReport.swift SMC.swift Commands.swift HardwareDumpTests.swift CaptureOutcomeTests.swift \
+    "$engine/CommandRunner.swift" "$engine/ReportIdentityReader.swift" "$engine/ReportAnonymizer.swift" "$engine/IdentifierMask.swift" \
+    -o "$app/Contents/Helpers/hardware-dump"
+compile -parse-as-library -framework AppKit PortableApp.swift -o "$app/Contents/MacOS/Moonport Lens"
+compile -parse-as-library -framework AppKit -D PORTABLE_APP_TEST PortableApp.swift PortableAppTests.swift PortableOutcomeTests.swift PortableDesktopTests.swift -o "$stage/portable-tests"
+
+/bin/cat >"$app/Contents/Info.plist" 2>/dev/null <<'EOF' || fail plist
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>app.moonport.lens</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>2</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleDevelopmentRegion</key><string>ru</string>
+    <key>CFBundleExecutable</key><string>Moonport Lens</string>
+    <key>CFBundleName</key><string>Moonport Lens</string>
+    <key>CFBundleDisplayName</key><string>Moonport Lens</string>
+    <key>CFBundleIconName</key><string>MoonportLens</string>
+    <key>CFBundleIconFile</key><string>MoonportLens</string>
+    <key>LSMinimumSystemVersion</key><string>26.0</string>
+</dict>
+</plist>
+EOF
+
+quiet /usr/bin/xcrun actool --compile "$app/Contents/Resources" --platform macosx \
+    --minimum-deployment-target 26.0 --app-icon MoonportLens \
+    --output-partial-info-plist "$stage/partial.plist" "$PWD/MoonportLens.icon" || fail 'app icon compilation'
+quiet /usr/bin/codesign --sign - --timestamp=none "$app/Contents/Helpers/hardware-dump" || fail 'helper signing'
+quiet /usr/bin/codesign --sign - --timestamp=none "$app" || fail 'bundle signing'
+output=$(/usr/bin/mktemp -d /private/tmp/moonport-hardware-transfer-XXXXXX 2>/dev/null) || fail output
+archive="$output/Moonport Lens.zip"
+quiet /usr/bin/ditto -c -k --keepParent --norsrc --noextattr "$app" "$archive" || fail archive
+
+expected='Moonport Lens.app/
+Moonport Lens.app/Contents/
+Moonport Lens.app/Contents/Helpers/
+Moonport Lens.app/Contents/Helpers/hardware-dump
+Moonport Lens.app/Contents/Info.plist
+Moonport Lens.app/Contents/MacOS/
+Moonport Lens.app/Contents/MacOS/Moonport Lens
+Moonport Lens.app/Contents/Resources/
+Moonport Lens.app/Contents/Resources/Assets.car
+Moonport Lens.app/Contents/Resources/MoonportLens.icns
+Moonport Lens.app/Contents/_CodeSignature/
+Moonport Lens.app/Contents/_CodeSignature/CodeResources'
+LC_ALL=C; export LC_ALL
+/usr/bin/zipinfo -1 "$archive" >"$stage/archive.list" 2>/dev/null || fail 'archive listing'
+[ "$(/usr/bin/sort "$stage/archive.list")" = "$expected" ] || fail 'archive contents'
+
+extracted="$stage/extracted app"
+quiet /bin/mkdir "$extracted" || fail 'extraction staging'
+quiet /usr/bin/ditto -x -k "$archive" "$extracted" || fail extraction
+cd -P -- "$extracted" 2>/dev/null || fail 'extraction directory'
+app="$extracted/Moonport Lens.app"
+launcher="$app/Contents/MacOS/Moonport Lens"
+helper="$app/Contents/Helpers/hardware-dump"
+plist="$app/Contents/Info.plist"
+resources="$app/Contents/Resources"
+
+verify_tree() {
+    /usr/bin/find -s 'Moonport Lens.app' -print >"$stage/extracted.list" 2>/dev/null || return 1
+    [ "$(/bin/cat "$stage/extracted.list")" = "$(echo "$expected" | /usr/bin/sed 's:/$::')" ] || return 1
+    [ -z "$(/usr/bin/find 'Moonport Lens.app' -type l -print 2>/dev/null)" ] || return 1
+    for folder in "$app" "$app/Contents" "$app/Contents/MacOS" "$app/Contents/Helpers" "$resources" "$app/Contents/_CodeSignature"; do
+        [ -d "$folder" ] || return 1
+    done
+    [ -f "$plist" ] && [ -f "$app/Contents/_CodeSignature/CodeResources" ] || return 1
+    for asset in "$resources/Assets.car" "$resources/MoonportLens.icns"; do
+        [ -f "$asset" ] && [ -s "$asset" ] || return 1
+    done
+    [ -f "$launcher" ] && [ -x "$launcher" ] && [ -f "$helper" ] && [ -x "$helper" ]
+}
+
+plist_value() { /usr/bin/plutil -extract "$1" raw -o - "$plist" 2>/dev/null; }
+verify_metadata() {
+    quiet /usr/bin/plutil -lint "$plist" &&
+        [ "$(plist_value CFBundleIdentifier)" = app.moonport.lens ] &&
+        [ "$(plist_value CFBundlePackageType)" = APPL ] &&
+        [ "$(plist_value CFBundleVersion)" = 2 ] &&
+        [ "$(plist_value CFBundleShortVersionString)" = 1.0 ] &&
+        [ "$(plist_value CFBundleDevelopmentRegion)" = ru ] &&
+        [ "$(plist_value CFBundleExecutable)" = 'Moonport Lens' ] &&
+        [ "$(plist_value CFBundleName)" = 'Moonport Lens' ] &&
+        [ "$(plist_value CFBundleDisplayName)" = 'Moonport Lens' ] &&
+        [ "$(plist_value CFBundleIconName)" = MoonportLens ] &&
+        [ "$(plist_value CFBundleIconFile)" = MoonportLens ] &&
+        [ "$(plist_value LSMinimumSystemVersion)" = 26.0 ]
+}
+
+verify_binary() {
+    [ "$(/usr/bin/lipo -archs "$1" 2>/dev/null)" = arm64 ] || return 1
+    /usr/bin/otool -l "$1" >"$stage/load.list" 2>/dev/null || return 1
+    /usr/bin/awk '
+        $1 == "cmd" { build = $2 == "LC_BUILD_VERSION"; rpath = $2 == "LC_RPATH" }
+        build && $1 == "platform" && tolower($2) ~ /^(macos|1)$/ { mac = 1 }
+        build && $1 == "minos" && $2 == "26.0" { minimum = 1 }
+        rpath && $1 == "path" && $2 !~ /^\/(usr\/lib|System\/Library)\// { bad = 1 }
+        END { exit !(mac && minimum && !bad) }
+    ' "$stage/load.list" || return 1
+    /usr/bin/otool -L "$1" >"$stage/link.list" 2>/dev/null || return 1
+    /usr/bin/awk 'NR > 1 && ($1 !~ /^\/(usr\/lib|System\/Library)\// || $1 ~ /\/\.\.?\//) { bad = 1 }
+        END { exit !(NR > 1 && !bad) }' "$stage/link.list"
+}
+
+verify_signatures() {
+    /usr/bin/codesign -dv "$1/Contents/Helpers/hardware-dump" >"$stage/signature.log" 2>&1 &&
+        /usr/bin/grep -qx 'Signature=adhoc' "$stage/signature.log" &&
+        quiet /usr/bin/codesign --verify --strict "$1/Contents/Helpers/hardware-dump" &&
+        /usr/bin/codesign -dv "$1" >"$stage/signature.log" 2>&1 &&
+        /usr/bin/grep -qx 'Signature=adhoc' "$stage/signature.log" &&
+        quiet /usr/bin/codesign --verify --strict --deep "$1"
+}
+
+verify_tree || fail 'extracted contents'
+verify_metadata || fail 'extracted plist'
+verify_binary "$launcher" && verify_binary "$helper" || fail 'architecture, minimum OS or linkage'
+verify_signatures "$app" || fail signatures
+missing="$stage/negative copy/Moonport Lens.app"
+quiet /usr/bin/ditto "$app" "$missing" || fail 'signature control copy'
+verify_signatures "$missing" || fail 'signature control setup'
+quiet /bin/rm "$missing/Contents/Helpers/hardware-dump" || fail 'signature control removal'
+if quiet /usr/bin/codesign --verify --strict --deep "$missing"; then fail 'missing helper signature control'; fi
+echo 'V8 passed'
+
+run_check() {
+    /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C "$@" >"$stage/check.log" 2>&1 &
+    child=$!
+    trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; exit 1' HUP INT TERM
+    wait "$child"
+    status=$?
+    trap 'exit 1' HUP INT TERM
+    return "$status"
+}
+
+run_check "$helper" test || fail 'V1–V5'
+[ "$(/bin/cat "$stage/check.log")" = 'V1 passed
+V2 passed
+V3 passed
+V4 passed
+V5 passed' ] || fail 'V1–V5 output'
+/bin/cat "$stage/check.log"
+if ! run_check "$stage/portable-tests" check; then
+    /usr/bin/sed -En '/^V9 failed at line [0-9]+$/p' "$stage/check.log" >&2
+    fail V9
+fi
+[ "$(/bin/cat "$stage/check.log")" = 'V9 passed' ] || fail 'V9 output'
+/bin/cat "$stage/check.log"
+
+if [ "$1" = liveCanary ]; then
+    run_check MACDASH_LIVE=1 "$helper" liveCanary || fail V6
+    /usr/bin/grep -qx 'V6 passed' "$stage/check.log" || fail 'V6 output'
+    /bin/cat "$stage/check.log"
+    if ! run_check MACDASH_LIVE=1 "$stage/portable-tests" liveCanary "$app"; then
+        /usr/bin/sed -En '/^V10 failed at line [0-9]+$/p' "$stage/check.log" >&2
+        fail V10
+    fi
+    /usr/bin/grep -qx 'V10 passed' "$stage/check.log" || fail 'V10 output'
+    /bin/cat "$stage/check.log"
+fi
+
+printf '%s\n' "$archive"
+output=
