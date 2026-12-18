@@ -1,0 +1,33 @@
+#!/bin/sh
+umask 077
+[ "$#" -eq 1 ] || exit 64
+case "$1" in
+    capture|test) ;;
+    liveCanary) [ "${MACDASH_LIVE-}" = 1 ] || exit 64 ;;
+    *) exit 64 ;;
+esac
+[ "$(/usr/bin/id -u)" != 0 ] || exit 64
+case "$0" in
+    */*) cd -P -- "${0%/*}" 2>/dev/null || exit 1 ;;
+esac
+build=$(/usr/bin/mktemp -d /private/tmp/moonport-hardware-build-XXXXXX 2>/dev/null) || exit 1
+cleanup() { /bin/rm -f -- "$build/hardware-dump" "$build/compiler.log"; /bin/rmdir -- "$build"; }
+trap 'cleanup 2>/dev/null' EXIT
+trap 'exit 1' HUP INT TERM
+engine=../../Sources/Moonport/Engine
+if ! /usr/bin/xcrun --toolchain XcodeDefault swiftc -swift-version 6 -target "$(/usr/bin/uname -m)-apple-macosx26.0" \
+    -framework Foundation -framework IOKit -framework SystemConfiguration \
+    HardwareDump.swift Redaction.swift Registry.swift Sysctl.swift IOReport.swift SMC.swift Commands.swift HardwareDumpTests.swift CaptureOutcomeTests.swift \
+    "$engine/CommandRunner.swift" "$engine/ReportIdentityReader.swift" "$engine/ReportAnonymizer.swift" "$engine/IdentifierMask.swift" \
+    -o "$build/hardware-dump" >"$build/compiler.log" 2>&1; then
+    /usr/bin/sed -En 's#^([.a-zA-Z0-9_-]*/)*([a-zA-Z0-9_-]+\.swift:[0-9]+:[0-9]+: (error|warning|note): .*)$#\2#p' \
+        "$build/compiler.log" | /usr/bin/sed -E 's|/[^[:space:]]+|<path>|g' >&2
+    /usr/bin/sed -n 's/^sandbox-exec:.*Operation not permitted.*$/Swift macro sandbox could not initialize/p' \
+        "$build/compiler.log" >&2
+    echo 'hardware-dump compilation failed' >&2
+    exit 1
+fi
+"$build/hardware-dump" "$1" &
+child=$!
+trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; exit 1' HUP INT TERM
+wait "$child"
