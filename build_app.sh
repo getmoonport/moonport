@@ -4,6 +4,10 @@
 # Usage: ./build_app.sh [--install]
 #   --install             also moves the built app to ~/Applications (dist.noindex/ is left empty)
 set -euo pipefail
+# Swift module caches: default to /private/tmp (writable in the Codex sandbox); a caller's value wins.
+: "${CLANG_MODULE_CACHE_PATH:=/private/tmp/clang-cache}"
+: "${SWIFTPM_MODULECACHE_OVERRIDE:=/private/tmp/swiftpm-cache}"
+export CLANG_MODULE_CACHE_PATH SWIFTPM_MODULECACHE_OVERRIDE
 cd "$(dirname "$0")"
 
 INSTALL=0

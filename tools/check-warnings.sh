@@ -17,6 +17,10 @@
 # Swift 6 language mode (SWIFT6-MODE, Package.swift): concurrency violations are compiler errors, so this
 # check needs no staging hook; -warnings-as-errors below covers every remaining warning class.
 set -euo pipefail
+# Swift module caches: default to /private/tmp (writable in the Codex sandbox); a caller's value wins.
+: "${CLANG_MODULE_CACHE_PATH:=/private/tmp/clang-cache}"
+: "${SWIFTPM_MODULECACHE_OVERRIDE:=/private/tmp/swiftpm-cache}"
+export CLANG_MODULE_CACHE_PATH SWIFTPM_MODULECACHE_OVERRIDE
 
 # CONFIG_FLAGS is never empty: macOS /bin/bash 3.2 treats "${a[@]}" of an empty array as unbound
 # under set -u. -c debug is SwiftPM's default, so the debug build is the same as before.
