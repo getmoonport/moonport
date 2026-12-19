@@ -338,38 +338,45 @@ private struct KeepFocusScroll: ViewModifier {
 
 extension View {
     /// Deep-link focus ring: a 3 pt accent ring on the card; `active` flips true when the page was opened
-    /// with this card as `focus`. Opacity only, no geometry depends on it (`animation-value-size-coupling`).
+    /// with this card as `focus`. Opacity only (a Core Animation fade, DS3FocusRingLayer), no geometry depends on it (`animation-value-size-coupling`).
     func sectionFocusPulse(_ active: Bool, cornerRadius: CGFloat = 30) -> some View {
         modifier(SectionFocusPulse(active: active, cornerRadius: cornerRadius))
     }
 }
 
+private enum FocusRingPhase { case off, on, fading }
+
 private struct SectionFocusPulse: ViewModifier {
     let active: Bool
     let cornerRadius: CGFloat
-    @State private var ring = 0.0
+    @State private var phase = FocusRingPhase.off
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(DS3.accent, lineWidth: 3)
-                    .opacity(ring)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            )
+            .overlay {
+                // Mounted only while visible (`no-unseen-work`); the fade itself is a CA animation, no per-frame state.
+                if phase != .off {
+                    DS3FocusRingLayer(cornerRadius: cornerRadius, fading: phase == .fading)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .transition(.identity)
+                }
+            }
             .task(id: active) {
-                guard active, !DS3Motion.isFrozen else { ring = 0; return }
+                guard active, !DS3Motion.isFrozen else { phase = .off; return }
+                func pause(_ s: Double) async -> Bool { (try? await Task.sleep(for: .seconds(s))) != nil }
                 if reduceMotion {
-                    ring = 1
-                    try? await Task.sleep(for: .seconds(1.5))
-                    ring = 0
+                    phase = .on
+                    guard await pause(1.5) else { phase = .off; return }
+                    phase = .off
                 } else {
-                    try? await Task.sleep(for: .seconds(0.45))
-                    ring = 1
-                    try? await Task.sleep(for: .seconds(1.3))
-                    withAnimation(.easeOut(duration: 0.9)) { ring = 0 }
+                    guard await pause(0.45) else { phase = .off; return }
+                    phase = .on
+                    guard await pause(1.3) else { phase = .off; return }
+                    phase = .fading
+                    guard await pause(DS3FocusRingView.fadeDuration + 0.05) else { phase = .off; return }
+                    phase = .off
                 }
             }
     }
