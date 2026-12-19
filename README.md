@@ -304,6 +304,10 @@ For disk connection speeds in SMART, rdskcm provided the hardware and
 chose how to validate USB speeds. OpenAI Codex helped design, implement,
 review and test the reader and the English and Russian display.
 
+For overnight storage management, rdskcm set the simulation-only scope.
+OpenAI Codex helped design, implement, review and test the storage checks
+and recovery simulation.
+
 Nearly all of the code was written from scratch for this project — nothing
 else was copied from elsewhere. One narrow technical technique was adapted
 from open-source prior art:

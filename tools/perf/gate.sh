@@ -45,10 +45,32 @@ G9_MAX=""
 
 NPASS=0; NFAIL=0; NNOISY=0; INVALID=0; NERROR=0; QUIET_EXIT=0; LS_DIRTY=0; STARTED=0; VERDICT_DONE=0
 PIDS=""; HOMEDIR=""; BIN=""; PID=""; CAND_APP=""; BASE_APP=""; CUR_PREFIX=""; POS_CHECK=0
+PROTECTION_ID=""; PROTECTION_SCOPE=""
+PROTECTION_NIGHT="${NIGHT_PROTECTION_ROOT:-$PERF/out/night.noindex}"
 
 usage() { sed -n '2,/^[^#]/{/^#/p;}' "$0" | sed 's/^# \{0,1\}//'; }
 log() { echo "[$(date +%T)] $*" | tee -a "${OUT:-/dev/null}/gate.log" 2>/dev/null; }
 fatal() { local code=$1; shift; echo "gate: $*" >&2; exit "$code"; }
+
+capacity_check() {   # mode unit
+  [ "${NIGHT_STOP_EPOCH+x}" = x ] || return 0
+  local mode="$1" unit="$2" line rc status
+  line="$(python3 -IB "$PERF/night_capacity.py" "$mode" --path "$OUT" --unit "$unit" --deadline "$NIGHT_STOP_EPOCH")"; rc=$?
+  case "$rc" in 0) status=allow ;; 75) status=pause ;; 70) status=error ;; *) status="" ;; esac
+  if [ -z "$status" ] || [[ "$line" != "CAPACITY $status {"* || "$line" == *$'\n'* ]] ||
+     ! python3 -IB -c '
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("night_capacity", sys.argv[1])
+capacity = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(capacity)
+capacity.validate_record(sys.stdin, sys.argv[2])
+' "$PERF/night_capacity.py" "$status" <<< "${line#CAPACITY "$status" }" 2>/dev/null; then
+    line='CAPACITY error {"reason":"capacity helper missing or invalid response"}'; rc=70
+  fi
+  printf '%s\n' "$line"
+  [ "$STARTED" = 0 ] || printf '%s\n' "$line" >> "$OUT/gate.log"
+  [ "$mode" = after ] || [ "$rc" = 0 ]
+}
 
 # ---------------------------------------------------------------- process tracking
 track()   { [ -n "$PIDS" ] && echo "$1" >> "$PIDS"; }
@@ -84,7 +106,7 @@ on_exit() {
   fi
   [ "$QUIET_EXIT" = 1 ] && exit "$rc"
   kill_tracked
-  [ -n "${OUT:-}" ] && rm -rf "$OUT/apps"
+  [ "$STARTED" = 1 ] && rm -rf "$OUT/apps"
   if [ "$LS_DIRTY" = 1 ]; then
     # Running a bench copy's binary registered it with LaunchServices (LS-PRUNE-MISSES); drop the records (tools/ls-prune.sh).
     local ls_out
@@ -94,6 +116,16 @@ on_exit() {
   local line="GATE: exit=$rc pass=$NPASS fail=$NFAIL noisy=$NNOISY invalid=$INVALID error=$NERROR"
   [ "$STARTED" = 1 ] && [ -d "$OUT" ] && echo "$line" >> "$OUT/report.md"
   echo "$line"
+  if [ -n "$PROTECTION_ID" ] && [ "$PROTECTION_ID" != unmanaged ]; then
+    local comparable=0
+    if [ "$PROTECTION_SCOPE" = full ] && [ "$VERDICT_DONE" = 1 ] && [ -s "$OUT/summary.tsv" ] &&
+       { [ "$rc" = 0 ] || { [ "$rc" = 1 ] && [ "$NFAIL" -gt 0 ]; }; }; then
+      comparable=1
+    fi
+    python3 -IB "$PERF/night_protection.py" finish --out-root "$OUT_ROOT" --night-root "$PROTECTION_NIGHT" \
+      --id "$PROTECTION_ID" --exit "$rc" --comparable "$comparable" >/dev/null ||
+      echo "gate: warning: could not finish protection record" >&2
+  fi
   exit "$rc"
 }
 trap on_exit EXIT
@@ -159,7 +191,8 @@ for t in $(echo "$SCENARIOS" | tr ',' ' '); do
 done
 
 OUT_DEFAULT="$PERF/out/$(date +%Y%m%d-%H%M%S)"
-OUT="$(abspath "${OUT:-$OUT_DEFAULT}")"
+OUT_INPUT="${OUT:-$OUT_DEFAULT}"
+OUT="$(abspath "$OUT_INPUT")"
 OUT_ROOT="$(abspath "$PERF/out")"
 case "$OUT/" in "$OUT_ROOT"/?*) ;; *) fatal 64 "--out must be inside $OUT_ROOT (got $OUT)" ;; esac
 
@@ -203,8 +236,16 @@ if [ -n "$FOREIGN" ]; then
   fi
 fi
 
+# No setup has run yet, so the exit trap has no output directory to clean.
+capacity_check once gate-setup || { OUT=""; exit 75; }
+PROTECTION_SCOPE="${NIGHT_GATE_SCOPE:-full}"
+PROTECTION_ORIGIN=direct
+[ -z "${NIGHT_GATE_SCOPE:-}" ] || PROTECTION_ORIGIN=scheduled
+PROTECTION_ITEMS="$(printf '%s\n' $ITEMS | LC_ALL=C sort | paste -sd ',' -)"
+PROTECTION_ID="$(python3 -IB "$PERF/night_protection.py" begin --out-root "$PERF/out" --night-root "$PROTECTION_NIGHT" \
+  --path "$OUT_INPUT" --kind "gate:$PROTECTION_ORIGIN:$PROTECTION_SCOPE:$PROTECTION_ITEMS")" ||
+  fatal 70 "could not claim result directory $OUT"
 mkdir -p "$OUT" || fatal 70 "cannot create $OUT"
-"$ROOT/tools/keep-latest.sh" --exclude "$OUT" "$OUT_ROOT" '^[0-9]{8}-[0-9]{6}$' 5 > "$OUT/prune.log" 2>&1 || true   # NIGHT-STANDING-JOBS retention: 5 newest stamp runs
 STARTED=1
 # Bench copies: own bundle id, so the gate never touches the real defaults domain (R11); removed on exit.
 CAND_APP="$("$ROOT/tools/bench-app.sh" "$APP" "$OUT/apps/cand")" || fatal 70 "bench copy of --app failed"
@@ -699,6 +740,13 @@ PID_LAST=""
 # ---------------------------------------------------------------- run loop
 default_runs() { echo "${RUNS:-3}"; }
 
+guarded_attempt() {   # item arm repetition app try -> arc is the native attempt status
+  local unit="$1-$2-$3-try$5"
+  capacity_check once "$unit" || exit 75
+  attempt "$1" "$2" "$3" "$4"; arc=$?
+  capacity_check after "$unit"
+}
+
 {
   echo "# Perf gate report"
   echo
@@ -720,11 +768,11 @@ for item in $ITEMS; do
     arms="cand"; [ -n "$BASELINE" ] && arms="cand base"
     for arm in $arms; do
       app="$CAND_APP"; [ "$arm" = "base" ] && app="$BASE_APP"
-      attempt "$item" "$arm" "$r" "$app"; arc=$?
+      guarded_attempt "$item" "$arm" "$r" "$app" 1
       if [ "$arc" = 1 ]; then
         log "$item-$arm$r: re-recording once"
         sleep 5
-        attempt "$item" "$arm" "$r" "$app"; arc=$?
+        guarded_attempt "$item" "$arm" "$r" "$app" 2
         if [ "$arc" = 1 ]; then INVALID=1; break; fi
       fi
       if [ "$arc" = 2 ]; then ERRORED=1; break; fi

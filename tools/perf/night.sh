@@ -205,10 +205,27 @@ brightness_bin() {
 REPORTED=0
 write_report() {   # date line... -> reports/<date>.md, or <date>-2.md, -3 … when that date already has a report (a second
   # run the same date never overwrites the first, GATE-AX-MISS); latest.md = this report unless a later date has one
-  local d="$1" f n=2 newest; shift
+  local d="$1" f n=2 newest storage staged; shift
+  local capacity_log="$NIGHT/runs/$d/capacity.log"
   f="$NIGHT/reports/$d.md"
-  while [ -e "$f" ]; do f="$NIGHT/reports/$d-$n.md"; n=$((n + 1)); done
-  printf '%s\n' "$@" > "$f"
+  while [ -e "$f" ] || [ -L "$f" ]; do f="$NIGHT/reports/$d-$n.md"; n=$((n + 1)); done
+  storage=$'## storage\nCapacity statistics unavailable for this invocation.'
+  if [ "${REPORT_STORAGE:-0}" = 1 ] && [ -f "$capacity_log" ]; then
+    local summary
+    if summary="$(if [ -n "${REPORT_CAPACITY_OFFSET:-}" ]; then
+                     tail -c "+$((REPORT_CAPACITY_OFFSET + 1))" "$capacity_log"
+                   else cat "$capacity_log"; fi | python3 -IB "$PERF/night_cleanup.py" report)"; then
+      storage="$summary"
+    fi
+  fi
+  # Publish the report and its identity together so an interrupted write cannot mark a run as reported.
+  staged="$(mktemp "$NIGHT/reports/.report.XXXXXXXX")" || return 1
+  if ! { printf '%s\n' "$@" && printf '\n%s\n' "$storage" &&
+      { [ -z "${REPORT_INVOCATION:-}" ] || printf '\n<!-- Invocation: %s -->\n' "$REPORT_INVOCATION"; }; } > "$staged" ||
+      ! mv -n "$staged" "$f" || [ -e "$staged" ]; then
+    rm -f "$staged"
+    return 1
+  fi
   newest="$(ls -1 "$NIGHT/reports" | grep -E '^[0-9]{8}(-[0-9]+)?\.md$' | cut -c1-8 | sort | tail -1)"
   [ "$newest" = "$d" ] && cp "$f" "$NIGHT/latest.md"
   REPORTED=1
@@ -312,42 +329,173 @@ standing_list() {   # NIGHT-STANDING-JOBS: the standing set in run order
   done
   [ "$n" -gt 0 ] || echo "standing set empty"
 }
-waiting_line() {   # -> REP += one "queue: …" line
-  local f n=0 s=""
-  for f in "$NIGHT"/queue/*.job; do
-    [ -f "$f" ] || continue; grep -q '^started: ' "$f" && continue
-    n=$((n + 1)); s="$s #$(jf "$f" id) $(jf "$f" name) ($(jf "$f" minutes) min),"
-  done
-  if [ "$n" = 0 ]; then REP+=("queue: empty"); else REP+=("queue: $n job(s) waiting:${s%,}"); fi
-}
-interrupted_jobs() {   # date-regex -> queue files whose "started: <date>" line matches were running when their night run died
-  local f d id name
+waiting_line() {   # date -> REP += queue counts and the reasons requests are held
+  local d="$1" f id name collision reason n=0 s="" held=()
   for f in "$NIGHT"/queue/*.job; do
     [ -f "$f" ] || continue
-    d="$(sed -nE "s/^started: ($1) .*/\1/p" "$f" | head -1)"; [ -n "$d" ] || continue
+    id="$(jf "$f" id)"; name="$(jf "$f" name)"; reason=""
+    if [ -L "$f" ] || ! [[ "$id" =~ ^[0-9]+$ && "$name" =~ ^[A-Za-z0-9._-]{1,40}$ ]]; then
+      reason="invalid request"
+    elif [ "$(tail -c 1 "$f" && printf '.')" != $'\n.' ]; then
+      reason="unterminated request"
+    else
+      for collision in "$NIGHT/runs/$d/job-${f##*/}" "$NIGHT/runs/$d/job-$id-$name.out" \
+                       "$NIGHT"/runs/*/job-"${f##*/}" "$NIGHT"/runs/*/job-"$id"-*.job "$NIGHT"/runs/*/job-"$id"-*.out; do
+        if [ -e "$collision" ] || [ -L "$collision" ]; then
+          reason="job log or archive already exists: ${collision#"$NIGHT/"}"; break
+        fi
+      done
+      if [ -z "$reason" ] && grep -Eiq '^[[:space:]]*(started|result)([[:space:]]*:|[[:space:]]|$)' "$f"; then
+        reason="prior job markers"
+      fi
+    fi
+    if [ -n "$reason" ]; then held+=("- ${f##*/}: HELD — $reason"); continue; fi
+    n=$((n + 1)); s="$s #$id $name ($(jf "$f" minutes) min),"
+  done
+  if [ "$n" = 0 ]; then REP+=("queue: empty"); else REP+=("queue: $n job(s) waiting:${s%,}"); fi
+  [ "${#held[@]}" = 0 ] || REP+=("queue: ${#held[@]} job(s) held for review" "${held[@]}")
+}
+interrupted_jobs() {   # date-regex -> queue files whose "started: <date>" line matches were running when their night run died
+  local f d id name markers started result dest suffix='(; left processes behind after its exit: killed)?'
+  for f in "$NIGHT"/queue/*.job; do
+    [ -f "$f" ] || continue
+    markers="$(grep -Ei '^[[:space:]]*(started|result)([[:space:]]*:|[[:space:]]|$)' "$f")"
+    [ -n "$markers" ] || continue
     id="$(jf "$f" id)"; name="$(jf "$f" name)"
-    REP+=("- #$id $name: INTERRUPTED on night $d — it was running when the night run ended; log runs/$d/job-$id-$name.out")
-    REP+=("    re-queue: $(requeue_hint "$f")")
+    started="${markers%%$'\n'*}"
+    if [ -L "$f" ] || ! [[ "$id" =~ ^[0-9]+$ && "$name" =~ ^[A-Za-z0-9._-]{1,40}$ &&
+        "$started" =~ ^started:\ ([0-9]{8})\ ([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+      REP+=("- #$id $name: HELD — invalid or conflicting job markers"); continue
+    fi
+    d="${BASH_REMATCH[1]}"
+    [[ "$d" =~ ^($1)$ ]] || continue
+    if [ "$(tail -c 1 "$f" && printf '.')" != $'\n.' ]; then
+      REP+=("- #$id $name: HELD — unterminated job markers"); continue
+    fi
+    result=""
+    if [ "$started" != "$markers" ]; then
+      result="${markers#*$'\n'}"
+      result="${result#result: }"
+      if [[ "${markers#*$'\n'}" != "result: "* || "$result" = *$'\n'* ]] ||
+          ! [[ "$result" =~ ^DONE$suffix$ ||
+                "$result" =~ ^FAILED\ exit\ ([1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])$suffix$ ||
+                "$result" =~ ^STOPPED\ AT\ ([01][0-9]|2[0-3]):[0-5][0-9]\ \(.+\)$ ||
+                "$result" =~ ^INTERRUPTED\ (\(the\ night\ run\ ended\ while\ it\ ran\)|—\ .+\ \(.+\))$ ]]; then
+        REP+=("- #$id $name: HELD — invalid or conflicting job markers"); continue
+      fi
+    fi
+    dest="$NIGHT/runs/$d/job-${f##*/}"
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      REP+=("- #$id $name: HELD — existing archive runs/$d/${dest##*/}"); continue
+    fi
+    if [ -n "$result" ]; then
+      REP+=("- #$id $name: $result on night $d — recovered terminal result; log runs/$d/job-$id-$name.out")
+    else
+      REP+=("- #$id $name: INTERRUPTED on night $d — it was running when the night run ended; log runs/$d/job-$id-$name.out")
+      REP+=("    re-queue: $(requeue_hint "$f")")
+    fi
     [ "$DRY" = 1 ] && continue
-    echo "result: INTERRUPTED (the night run ended while it ran)" >> "$f"
-    mkdir -p "$NIGHT/runs/$d"; mv "$f" "$NIGHT/runs/$d/job-$(basename "$f")"
+    if [ -z "$result" ] && ! printf '%s\n' "result: INTERRUPTED (the night run ended while it ran)" >> "$f"; then
+      REP+=("    held for review — could not record result"); continue
+    fi
+    if ! mkdir -p "$NIGHT/runs/$d" || ! mv -n "$f" "$dest" || [ -e "$f" ] || [ -L "$f" ]; then
+      REP+=("    held for review — could not archive job")
+    fi
   done
 }
-pending_report() {   # date -> SKIPPED / INTERRUPTED report of that night when it has none (caller checked !busy)
-  local d="$1" v r l
-  # a missing or non-numeric first-check means "no report yet": return 0 on purpose (R2.3)
-  local fu; fu="$(cat "$NIGHT/state/first-check" 2>/dev/null)"; [[ "$fu" =~ ^[0-9]+$ ]] || return 0
-  [ "$fu" -le "$(date -j -f '%Y%m%d%H%M' "${d}0300" +%s)" ] || return 0   # that night ended before the first --check: nothing to report
-  [ -f "$NIGHT/reports/$d.md" ] && return 0
-  if [ -f "$NIGHT/runs/$d/started" ]; then
-    v="NIGHT $d: INTERRUPTED — the run started at $(cat "$NIGHT/runs/$d/started") did not finish (restart, crash or interrupted)"
+pending_report() {   # date -> SKIPPED / INTERRUPTED report for a missing invocation (caller checked !busy)
+  local d="$1" v r l f hm fu REPORT_STORAGE=0 REPORT_INVOCATION="" REPORT_CAPACITY_OFFSET=""
+  local marker="$NIGHT/runs/$d/started"
+  if [ -f "$marker" ]; then
+    IFS= read -r hm < "$marker"
+    REPORT_INVOCATION="$(jf "$marker" invocation-id)"
+    REPORT_CAPACITY_OFFSET="$(jf "$marker" capacity-offset)"
+  fi
+  if [ -n "$REPORT_INVOCATION$REPORT_CAPACITY_OFFSET" ]; then
+    [[ "$REPORT_INVOCATION" =~ ^[0-9A-Fa-f-]{36}$ && "$REPORT_CAPACITY_OFFSET" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+    if grep -Fxq -- "<!-- Invocation: $REPORT_INVOCATION -->" "$NIGHT/reports/$d.md" "$NIGHT/reports/$d"-*.md 2>/dev/null; then return 0; fi
+  else
+    # A night that ended before the first --check needs no date-only report (R2.3).
+    fu="$(cat "$NIGHT/state/first-check" 2>/dev/null)"; [[ "$fu" =~ ^[0-9]+$ ]] || return 0
+    [ "$fu" -le "$(date -j -f '%Y%m%d%H%M' "${d}0300" +%s)" ] || return 0
+    [ -f "$NIGHT/reports/$d.md" ] && return 0
+  fi
+  if [ -f "$marker" ]; then
+    v="NIGHT $d: INTERRUPTED — the run started at $hm did not finish (restart, crash or interrupted)"
+    REPORT_STORAGE=1
   else
     r="$(sed 's/^[0-9:]* //' "$NIGHT/state/last-skip-$d" 2>/dev/null)"
     v="NIGHT $d: SKIPPED — ${r:-the Mac was asleep or never idle between 00:00 and 03:00}"
   fi
-  REP=("$v"); l="$(hold_line "$d")"; [ -z "$l" ] || REP+=("evening hold: $l"); interrupted_jobs "$d"; waiting_line
+  REP=("$v"); l="$(hold_line "$d")"; [ -z "$l" ] || REP+=("evening hold: $l")
+  for f in "$NIGHT/runs/$d"/job-*.job; do
+    [ -f "$f" ] || continue
+    r="$(jf "$f" result)"; [ -z "$r" ] || REP+=("- #$(jf "$f" id) $(jf "$f" name): $r")
+  done
+  interrupted_jobs "$d"; waiting_line "$d"
   if [ "$DRY" = 1 ]; then printf 'would write report %s:\n' "$d"; printf '  %s\n' "${REP[@]}"
-  else write_report "$d" "${REP[@]}"; rm -f "$(hold_events "$d")"; decide "report $d: $v"; fi
+  else
+    write_report "$d" "${REP[@]}" || return 1
+    rm -f "$(hold_events "$d")"
+    decide "report $d: $v"
+  fi
+  return 0
+}
+
+start_invocation() {   # only --check reserves its invocation for one automatic --run
+  local mode="$1" dir="$NIGHT/runs/$DATE" id="" offset=0 hm staged reservation
+  local marker="$dir/started" capacity_log="$dir/capacity.log"
+  if [ -f "$marker" ]; then
+    [ "$mode" != check ] || return 1
+    id="$(jf "$marker" invocation-id)"; offset="$(jf "$marker" capacity-offset)"
+    if [ -n "$id$offset" ]; then
+      [[ "$id" =~ ^[0-9A-Fa-f-]{36}$ && "$offset" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+      reservation="$dir/.reserved-$id"
+      if [ "$mode" = automatic ] && [ -d "$reservation" ] &&
+          ! grep -Fxq -- "<!-- Invocation: $id -->" "$NIGHT/reports/$DATE.md" "$NIGHT/reports/$DATE"-*.md 2>/dev/null; then
+        # An exclusive claim survives a crash before admission, without changing the start marker.
+        if mkdir "$reservation/claimed" 2>/dev/null; then
+          REPORT_INVOCATION="$id"; REPORT_CAPACITY_OFFSET="$offset"; return 0
+        fi
+        [ -d "$reservation/claimed" ] || return 1
+      fi
+    fi
+    pending_report "$DATE" || return 1
+  elif [ -e "$marker" ] || [ -L "$marker" ]; then
+    return 1
+  fi
+  mkdir -p "$dir" || return 1
+  offset=0
+  if [ -e "$capacity_log" ]; then
+    offset="$(wc -c < "$capacity_log")" || return 1
+    offset="${offset// /}"
+    [[ "$offset" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+  fi
+  id="$(uuidgen)" || return 1
+  [[ "$id" =~ ^[0-9A-Fa-f-]{36}$ ]] || return 1
+  hm="$(date '+%H:%M')" || return 1
+  staged="$(mktemp "$dir/.started.XXXXXXXX")" || return 1
+  if ! printf '%s\ninvocation-id: %s\ncapacity-offset: %s\n' "$hm" "$id" "$offset" > "$staged"; then
+    rm -f "$staged"
+    return 1
+  fi
+  if [ "$mode" = check ]; then
+    reservation="$dir/.reserved-$id"
+    if ! mkdir "$reservation"; then
+      rm -f "$staged"
+      return 1
+    fi
+    if ! ln -h "$staged" "$marker"; then
+      rmdir "$reservation"
+      rm -f "$staged"
+      return 1
+    fi
+    rm -f "$staged"
+  elif ! mv -f "$staged" "$marker"; then
+    rm -f "$staged"
+    return 1
+  fi
+  REPORT_INVOCATION="$id"; REPORT_CAPACITY_OFFSET="$offset"
 }
 decide() {   # --check decision: stdout with --dry-run; otherwise agent.log, only when it differs from the previous one
   if [ "$DRY" = 1 ]; then echo "$*"; return; fi
@@ -549,7 +697,7 @@ if [ "$MODE" = "--stop-tonight" ]; then
   { [ "$m" -gt 180 ] && [ "$m" -lt 780 ]; } || fatal 64 "--stop-tonight must be after 03:00 and before 13:00"
   n="$(stop_night "$(date +%H)")"
   if [ "$n" = "$DATE" ] && [ -f "$NIGHT/runs/$DATE/started" ]; then
-    fatal 64 "tonight's run already started at $(cat "$NIGHT/runs/$DATE/started"); a started night keeps its stop"
+    fatal 64 "tonight's run already started at $(head -1 "$NIGHT/runs/$DATE/started"); a started night keeps its stop"
   fi
   { echo "$n $STOP_TONIGHT" > "$NIGHT/state/stop-tonight.tmp" && mv "$NIGHT/state/stop-tonight.tmp" "$NIGHT/state/stop-tonight"; } \
     || fatal 70 "cannot write $NIGHT/state/stop-tonight"
@@ -590,7 +738,7 @@ if [ "$MODE" = "--check" ]; then
   [ "${IS:-0}" -ge "$T" ] || skip "not idle: ${IS:-0} s < $T s"
   busy && skip "another gate or night run is running"
   if [ "$DRY" = 1 ]; then echo "would start tonight's run (idle ${IS} s >= $T s); queue: $(ls -1 "$NIGHT"/queue/*.job 2>/dev/null | wc -l | tr -d ' ') job(s); standing set: $(ls -1 "$NIGHT"/standing/*.job 2>/dev/null | wc -l | tr -d ' ') job(s); job stop $(next_stop "$H")"; exit 0; fi
-  mkdir -p "$NIGHT/runs/$DATE"; date '+%H:%M' > "$NIGHT/runs/$DATE/started"
+  start_invocation check || fatal 70 "cannot record the start of night $DATE"
   decide "starting run in Terminal (idle $IS s >= $T s)"
   open -a Terminal "$PERF/night.command"
   exit 0
@@ -598,10 +746,13 @@ fi
 
 # ---------------------------------------------------------------- --run
 busy && fatal 70 "another night run or gate is running"   # a second run would reap the first one's job as interrupted
-mkdir -p "$NIGHT/runs/$DATE"
-[ "$NOW" = 1 ] && date '+%H:%M' > "$NIGHT/runs/$DATE/started"
+if [ "$NOW" = 1 ]; then
+  start_invocation hand || fatal 70 "cannot recover the prior report or record the start of night $DATE"
+else
+  start_invocation automatic || fatal 70 "cannot recover the prior report or record the start of night $DATE"
+fi
 START_EPOCH="$(date +%s)"; START_HM="$(date +%H:%M)"
-SRC=""; SIGNAME=""; FINISHED=0; CAF=""; CAF_SEEN="no"; IDLE0="?"; THR="?" HOLD_NIGHT=""
+SRC=""; SIGNAME=""; FINISHED=0; CAF=""; CAF_SEEN="no"; IDLE0="?"; THR="?" HOLD_NIGHT=""; REPORT_STORAGE=0
 NIGHT_VERDICT=""   # only for a whole-night outcome (SKIPPED / ERROR); otherwise line 1 = gate verdict + job counts
 GATE_VERDICT=""; GATE_LINES=(); JOB_LINES=(); NOTES=(); REP=()
 NDONE=0; NFAILED=0; NSTOPPED=0; NINT=0; NNOT=0
@@ -619,6 +770,50 @@ STOP_EPOCH="$(date -j -f '%Y%m%d %H:%M:%S' "$(date +%Y%m%d) $STOP_HM:00" +%s)"
 SOFT_HM="$(date -r $((STOP_EPOCH - 900)) +%H:%M)"        # D7: STOP_AT for self-stopping jobs
 [ "$JOBS" = 1 ] && echo "$STOP_EPOCH $STOP_HM" > "$NIGHT/state/running-stop"   # NIGHT-QUIET-CHECK: the stop a job queued mid-run gets
 STANDING=0; { [ "$NOW" = 0 ] || [ "$STANDING_FLAG" = 1 ]; } && STANDING=1   # NIGHT-STANDING-JOBS: automatic runs always, hand runs with --standing
+
+capacity_check() {   # mode path unit deadline -> CAPACITY_WHY on refusal
+  local mode="$1" path="$2" unit="$3" deadline="$4" line rc status summary
+  CAPACITY_WHY=""; CAPACITY_PRESSURE=0
+  line="$(python3 -IB "$PERF/night_cleanup.py" "$mode" --path "$path" --unit "$unit" --deadline "$deadline")"; rc=$?
+  case "$rc" in 0) status=allow ;; 75) status=pause ;; 70) status=error ;; *) status="" ;; esac
+  if [ -n "$status" ] && [[ "$line" == "CAPACITY $status {"* && "$line" != *$'\n'* ]]; then
+    if summary="$(python3 -IB "$PERF/night_cleanup.py" validate "$status" "$mode" "$path" "$unit" \
+        <<< "${line#CAPACITY "$status" }" 2>/dev/null)"; then
+      CAPACITY_PRESSURE="${summary%%$'\n'*}"; summary="${summary#*$'\n'}"
+    else status=""; fi
+  else
+    status=""
+  fi
+  if [ -z "$status" ]; then
+    status=error; rc=70
+    summary="capacity helper missing or invalid response"
+    line="$(printf 'CAPACITY error {"mode":"%s","unit":"%s","reason":"capacity helper missing or invalid response"}' "$mode" "$unit")"
+  fi
+  if ! printf '%s\n' "$line" >> "$NIGHT/runs/$DATE/capacity.log"; then
+    rc=70; status=error; summary="cannot write capacity.log"
+  elif [ "$mode:$unit" = admit:night-state ]; then
+    REPORT_STORAGE=1
+  fi
+  local reason="${summary%%$'\n'*}" detail=""
+  [[ "$summary" != *$'\n'* ]] || detail=" (${summary#*$'\n'})"
+  NOTES+=("Storage $unit: $status — $reason$detail")
+  [ "$rc" = 0 ] || CAPACITY_WHY="storage $unit: $reason"
+  [ "$mode" != after ] || return 0
+  if [ "$rc" = 0 ]; then
+    case "$unit" in
+      gate-builds|gate-log|gate-output)
+        if ! power_ok; then CAPACITY_WHY="on battery or Low Power Mode on"
+        elif ! unlocked; then CAPACITY_WHY="screen locked"
+        elif [ "$NOW" = 0 ] && CAPACITY_WHY="$(claude_working)"; then :
+        elif [ "$(date +%s)" -ge "$deadline" ]; then CAPACITY_WHY="stop time reached"
+        else CAPACITY_WHY=""; fi
+        if [ -n "$CAPACITY_WHY" ]; then
+          NOTES+=("Gate $unit: skipped — $CAPACITY_WHY"); return 75
+        fi ;;
+    esac
+  fi
+  return "$rc"
+}
 
 # GATE-AX-MISS: every Moonport process is closed before the gate and before each job (tools/perf/foreign-copies.sh:
 # copies SIGTERM then SIGKILL, the installed app by a polite AppleScript quit, never killed).
@@ -650,7 +845,7 @@ stop_job() {   # reason grace -> TERM the job's process group, KILL after grace.
 }
 job_done() {   # records the finished/stopped job: report lines and result. A queued job's file moves to runs/<date>/; a
                # standing job's file stays, and a DONE standing run is diffed against the previous DONE one (NIGHT-STANDING-JOBS)
-  local id name res st l
+  local id name res st l dest
   id="$(jf "$JF" id)"; name="$(jf "$JF" name)"
   case "$JSTOPPED" in
     stopped\|*)     st=STOPPED; res="STOPPED AT $JSTOP_HM (${JSTOPPED#*|})" ;;
@@ -660,27 +855,40 @@ job_done() {   # records the finished/stopped job: report lines and result. A qu
   [ -z "$JLEFT" ] || res="$res; $JLEFT"
   if [ "$JKIND" = standing ]; then
     case "$st" in DONE) SDONE=$((SDONE + 1)) ;; FAILED) SFAILED=$((SFAILED + 1)) ;; STOPPED) SSTOPPED=$((SSTOPPED + 1)) ;; *) SINT=$((SINT + 1)) ;; esac
-    STAND_LINES+=("- $name: $res, $(date -r "$JSTART" +%H:%M)-$(date +%H:%M) ($(( ($(date +%s) - JSTART) / 60 )) min, cap $JSTOP_HM); log runs/$DATE/standing-$name.out")
-    while IFS= read -r l; do STAND_LINES+=("    | $l"); done < <(tail -3 "$JOUT" 2>/dev/null | cut -c1-200)
+    STAND_LINES+=("- $name: $res, $(date -r "$JSTART" +%H:%M)-$(date +%H:%M) ($(( ($(date +%s) - JSTART) / 60 )) min, cap $JSTOP_HM); log runs/$DATE/${JOUT##*/}")
+    while IFS= read -r l; do STAND_LINES+=("    | $l"); done < <(grep -E '^CAPACITY (pause|error) ' "$JOUT" 2>/dev/null)
+    while IFS= read -r l; do STAND_LINES+=("    | $l"); done < <(tail -3 "$JOUT" 2>/dev/null | grep -Ev '^CAPACITY (pause|error) ' | cut -c1-200)
     [ "$st" != DONE ] || standing_diff "$name"
   else
     case "$st" in DONE) NDONE=$((NDONE + 1)) ;; FAILED) NFAILED=$((NFAILED + 1)) ;; STOPPED) NSTOPPED=$((NSTOPPED + 1)) ;; *) NINT=$((NINT + 1)) ;; esac
     RAN_NAMES="$RAN_NAMES$name "
     JOB_LINES+=("- #$id $name: $res, $(date -r "$JSTART" +%H:%M)-$(date +%H:%M) ($(( ($(date +%s) - JSTART) / 60 )) min); log runs/$DATE/job-$id-$name.out")
-    while IFS= read -r l; do JOB_LINES+=("    | $l"); done < <(tail -3 "$JOUT" 2>/dev/null | cut -c1-200)
+    while IFS= read -r l; do JOB_LINES+=("    | $l"); done < <(grep -E '^CAPACITY (pause|error) ' "$JOUT" 2>/dev/null)
+    while IFS= read -r l; do JOB_LINES+=("    | $l"); done < <(tail -3 "$JOUT" 2>/dev/null | grep -Ev '^CAPACITY (pause|error) ' | cut -c1-200)
     [ "$res" = DONE ] || JOB_LINES+=("    re-queue: $(requeue_hint "$JF")")
-    echo "result: $res" >> "$JF"
-    mv "$JF" "$NIGHT/runs/$DATE/job-$(basename "$JF")"
+    dest="$NIGHT/runs/$DATE/job-${JF##*/}"
+    if [ ! -f "$JF" ] || [ -L "$JF" ] ||
+        [ "$(tail -c 1 "$JF" && printf '.')" != $'\n.' ] ||
+        { [ -n "${JEXPECTED:-}" ] && [ "$(cat "$JF" && printf '.')" != "$JEXPECTED" ]; } ||
+        grep -Eiq '^[[:space:]]*result([[:space:]]*:|[[:space:]]|$)' "$JF"; then
+      JOB_LINES+=("    held for review — job file changed after launch")
+    elif ! echo "result: $res" >> "$JF"; then
+      JOB_LINES+=("    held for review — could not record result")
+    elif [ -e "$dest" ] || [ -L "$dest" ]; then
+      JOB_LINES+=("    held for review — existing archive runs/$DATE/${dest##*/}")
+    elif ! mv -n "$JF" "$dest" || [ -e "$JF" ] || [ -L "$JF" ]; then
+      JOB_LINES+=("    held for review — could not archive job")
+    fi
   fi
   JPID=""; JF=""; JSTOPPED=""; JLEFT=""; JKIND=""
 }
 standing_diff() {   # name -> STAND_LINES += the diff of tonight's DONE run against the last DONE one; updates standing/last-<name>
-  local name="$1" out prev pdate l first=1
+  local name="$1" out prev="" pdate="" l first=1
   out="$(sed -n 's/^out: //p' "$JOUT" | tail -1)"
   if [ -z "$out" ] || [ ! -d "$out" ]; then
     STAND_LINES+=("    diff: none — the log has no \"out: <dir>\" line naming an existing directory"); return
   fi
-  pdate="$(cut -f1 "$NIGHT/standing/last-$name" 2>/dev/null)"; prev="$(cut -f2 "$NIGHT/standing/last-$name" 2>/dev/null)"
+  IFS=$'\t' read -r pdate prev 2>/dev/null < "$NIGHT/standing/last-$name"
   if [ -z "$prev" ] || [ ! -d "$prev" ]; then prev="-"; pdate=""; fi
   while IFS= read -r l; do
     if [ "$first" = 1 ]; then
@@ -689,7 +897,10 @@ standing_diff() {   # name -> STAND_LINES += the diff of tonight's DONE run agai
     else STAND_LINES+=("      $l"); fi
   done < <(python3 -I "$PERF/standing-diff.py" "$name" "$prev" "$out" 2>&1 | head -20)
   [ "$first" = 0 ] || STAND_LINES+=("    diff: standing-diff.py printed nothing")
-  printf '%s\t%s\n' "$DATE" "$out" > "$NIGHT/standing/last-$name"
+  if ! python3 -IB "$PERF/night_protection.py" publish --out-root "$PERF/out" --night-root "$NIGHT" \
+      --name "$name" --date "$DATE" --path "$out" >/dev/null; then
+    STAND_LINES+=("    diff: could not update standing/last-$name")
+  fi
 }
 job_check() {   # file -> WHY = "" when the job may start now, else why not (D4-D9); a run-wide reason is kept in HALT
   local min now
@@ -701,39 +912,84 @@ job_check() {   # file -> WHY = "" when the job may start now, else why not (D4-
   elif ! unlocked; then HALT="screen locked"; WHY="$HALT"; fi
   return 0
 }
+job_admit() {   # file path unit -> WHY, preserving the inclusive fit at the last start second
+  local file="$1" path="$2" unit="$3" min latest now rc=0
+  min="$(jf "$file" minutes)"
+  latest=$((STOP_EPOCH - min * 60)); now="$(date +%s)"
+  CAPACITY_WHY=""; CAPACITY_PRESSURE=0
+  if [ "$now" -lt "$latest" ]; then
+    capacity_check admit "$path" "$unit" "$latest"; rc=$?
+    if [ "$rc" = 75 ]; then now="$(date +%s)"; fi
+  fi
+  if [ "$now" -eq "$latest" ] && [ "$CAPACITY_PRESSURE" = 0 ] && [ "$rc" != 70 ]; then
+    capacity_check continuous "$path" "$unit" "$STOP_EPOCH"
+  fi
+  job_check "$file"
+  [ -n "$WHY" ] || WHY="$CAPACITY_WHY"
+}
 run_one() {   # file kind stop-epoch -> runs one job in the foreground in its own process group until it exits or the stop
               # epoch (SIGTERM, SIGKILL 120 s later), then job_done. kind: queue | standing
-  local f="$1" id name dir cmd jid t
-  id="$(jf "$f" id)"; name="$(jf "$f" name)"; dir="$(jf "$f" dir)"; cmd="$(jf "$f" cmd)"
-  JF="$f"; JKIND="$2"; JSTOP_EPOCH="$3"; JSTOP_HM="$(date -r "$3" +%H:%M)"
-  if [ "$JKIND" = queue ]; then
-    jid="$id"; echo "started: $DATE $(date +%H:%M)" >> "$f"; JOUT="$NIGHT/runs/$DATE/job-$id-$name.out"
+  local f="$1" kind="$2" snapshot="$4" id name dir cmd jid t target archive marker JEXPECTED=""
+  if [ ! -f "$f" ] || [ -L "$f" ]; then WHY="request missing or changed"; return 1; fi
+  id="$(jf /dev/stdin id <<< "$snapshot")"; name="$(jf /dev/stdin name <<< "$snapshot")"
+  dir="$(jf /dev/stdin dir <<< "$snapshot")"; cmd="$(jf /dev/stdin cmd <<< "$snapshot")"
+  if ! [[ "$id" =~ ^[0-9]+$ && "$name" =~ ^[A-Za-z0-9._-]{1,40}$ && "$dir" = /* && -n "$cmd" ]] ||
+      [ "$(grep -Ec '^(id|name|minutes|dir|cmd): ' <<< "$snapshot")" != 5 ] ||
+      grep -Eiq '^[[:space:]]*(started|result)([[:space:]]*:|[[:space:]]|$)' <<< "$snapshot" ||
+      [[ "$snapshot" != *$'\n.' ]]; then
+    WHY="invalid request"; return 1
+  fi
+  if [ "$kind" = queue ]; then
+    jid="$id"; target="$NIGHT/runs/$DATE/job-$id-$name.out"
+    for archive in "$NIGHT"/runs/*/job-"${f##*/}" "$NIGHT"/runs/*/job-"$id"-*.job "$NIGHT"/runs/*/job-"$id"-*.out; do
+      if [ -e "$archive" ] || [ -L "$archive" ]; then WHY="job log or archive already exists"; return 1; fi
+    done
+    marker="$DATE $(date +%H:%M)"
   else
-    jid="s$id"; JOUT="$NIGHT/runs/$DATE/standing-$name.out"
+    jid="s$id"; target="$NIGHT/runs/$DATE/standing-$name.out${RUN_LOG_SUFFIX:-}"
   fi
-  JSTART="$(date +%s)"; JSTOPPED=""; JLEFT=""
-  if [ ! -d "$dir" ]; then echo "night.sh: job directory missing: $dir" > "$JOUT"; JRC=66; job_done; return; fi
-  ( cd "$dir" || exit 66
-    export STOP_AT="$(date -r $((JSTOP_EPOCH - 900)) +%H:%M)" NIGHT_STOP_EPOCH="$JSTOP_EPOCH" NIGHT_JOB_DATE="$DATE" NIGHT_JOB_ID="$jid"
-    exec /usr/bin/perl -e 'setpgrp(0,0) or die "setpgrp: $!\n"; exec @ARGV or die "exec: $!\n"' /bin/bash -c "$cmd"
-  ) < /dev/null > "$JOUT" 2>&1 &
-  JPID=$!
-  while kill -0 "$JPID" 2>/dev/null; do
-    if [ "$(date +%s)" -ge "$JSTOP_EPOCH" ]; then stop_job stopped 120; break; fi
-    sleep 5
-  done
-  if [ -z "$JSTOPPED" ]; then
-    wait "$JPID"; JRC=$?
-    t=0; while kill -0 -- "-$JPID" 2>/dev/null && [ "$t" -lt 10 ]; do sleep 2; t=$((t + 2)); done
-    if kill -0 -- "-$JPID" 2>/dev/null; then   # a job must run in the foreground; whatever it left behind is ended
-      kill -TERM -- "-$JPID" 2>/dev/null; sleep 3; kill -KILL -- "-$JPID" 2>/dev/null
-      JLEFT="left processes behind after its exit: killed"
+  if [ -e "$target" ] || [ -L "$target" ]; then WHY="job log already exists"; return 1; fi
+  if [ "$(cat "$f" && printf '.')" != "$snapshot" ]; then WHY="request missing or changed"; return 1; fi
+  job_check "$f"
+  [ -z "$WHY" ] || return 1
+  set -C
+  if {
+    set +C
+    if [ ! -f "$f" ] || [ -L "$f" ] || [ "$(cat "$f" && printf '.')" != "$snapshot" ]; then
+      WHY="request missing or changed"; return 1
     fi
-  fi
-  job_done
+    if [ "$kind" = queue ]; then
+      if ! echo "started: $marker" >> "$f"; then WHY="could not record started marker"; return 1; fi
+      JEXPECTED="${snapshot%.}started: $marker"$'\n.'
+    fi
+    JF="$f"; JKIND="$kind"; JSTOP_EPOCH="$3"; JSTOP_HM="$(date -r "$3" +%H:%M)"
+    JOUT="$target"; JSTART="$(date +%s)"; JSTOPPED=""; JLEFT=""
+    if [ ! -d "$dir" ]; then echo "night.sh: job directory missing: $dir" >&8; JRC=66; job_done; return; fi
+    ( cd "$dir" || exit 66
+      export STOP_AT="$(date -r $((JSTOP_EPOCH - 900)) +%H:%M)" NIGHT_STOP_EPOCH="$JSTOP_EPOCH" NIGHT_JOB_DATE="$DATE" NIGHT_JOB_ID="$jid"
+      [ "$JKIND" != standing ] || export NIGHT_PROTECTION_ROOT="$NIGHT"
+      exec /usr/bin/perl -e 'setpgrp(0,0) or die "setpgrp: $!\n"; exec @ARGV or die "exec: $!\n"' /bin/bash -c "$cmd"
+    ) < /dev/null >&8 2>&1 8>&- &
+    JPID=$!
+    while kill -0 "$JPID" 2>/dev/null; do
+      if [ "$(date +%s)" -ge "$JSTOP_EPOCH" ]; then stop_job stopped 120; break; fi
+      sleep 5
+    done
+    if [ -z "$JSTOPPED" ]; then
+      wait "$JPID"; JRC=$?
+      t=0; while kill -0 -- "-$JPID" 2>/dev/null && [ "$t" -lt 10 ]; do sleep 2; t=$((t + 2)); done
+      if kill -0 -- "-$JPID" 2>/dev/null; then   # a job must run in the foreground; whatever it left behind is ended
+        kill -TERM -- "-$JPID" 2>/dev/null; sleep 3; kill -KILL -- "-$JPID" 2>/dev/null
+        JLEFT="left processes behind after its exit: killed"
+      fi
+    fi
+    job_done
+  } 8> "$target"; then return 0; fi
+  set +C
+  WHY="could not claim job log"; return 1
 }
 run_jobs() {   # D4-D10: queue order, fit check, re-checks, one at a time
-  local f c tried=" " id name
+  local f c tried=" " id name min snapshot collision
   while :; do
     f=""
     for c in "$NIGHT"/queue/*.job; do
@@ -741,44 +997,93 @@ run_jobs() {   # D4-D10: queue order, fit check, re-checks, one at a time
     done
     [ -n "$f" ] || break
     tried="$tried$f "
-    id="$(jf "$f" id)"; name="$(jf "$f" name)"
+    if [ -L "$f" ] || ! snapshot="$(cat "$f" && printf '.')"; then
+      JOB_LINES+=("- ${f##*/}: HELD — could not read request"); continue
+    fi
+    id="$(jf /dev/stdin id <<< "$snapshot")"; name="$(jf /dev/stdin name <<< "$snapshot")"
+    min="$(jf /dev/stdin minutes <<< "$snapshot")"
+    if [[ "$snapshot" != *$'\n.' ]]; then
+      JOB_LINES+=("- #$id $name: HELD — unterminated request"); continue
+    fi
+    if ! [[ "$id" =~ ^[0-9]+$ && "$name" =~ ^[A-Za-z0-9._-]{1,40}$ && "$min" =~ ^[1-9][0-9]{0,2}$ ]] ||
+        [ "$min" -gt 540 ] || grep -Eiq '^[[:space:]]*(started|result)([[:space:]]*:|[[:space:]]|$)' <<< "$snapshot"; then
+      JOB_LINES+=("- #$id $name: HELD — invalid request or prior job markers"); continue
+    fi
+    for collision in "$NIGHT"/runs/*/job-"${f##*/}" "$NIGHT"/runs/*/job-"$id"-*.job "$NIGHT"/runs/*/job-"$id"-*.out; do
+      [ ! -e "$collision" ] && [ ! -L "$collision" ] || break
+    done
+    if [ -e "$collision" ] || [ -L "$collision" ]; then
+      JOB_LINES+=("- #$id $name: HELD — job log or archive already exists"); continue
+    fi
     job_check "$f"
+    [ -n "$WHY" ] || job_admit "$f" "$NIGHT/runs/$DATE" "job-$id-log"
     if [ -z "$WHY" ]; then
-      close_copies "job #$id $name" || WHY="$CLOSE_WHY"
+      if close_copies "job #$id $name"; then job_check "$f"; else WHY="$CLOSE_WHY"; fi
       [ "${#CLOSE_LINES[@]}" = 0 ] || JOB_LINES+=("${CLOSE_LINES[@]}")
     fi
     if [ -n "$WHY" ]; then
       NNOT=$((NNOT + 1)); JOB_LINES+=("- #$id $name: NOT STARTED — $WHY; stays queued")
-      sed -i '' '/^last: /d' "$f"; echo "last: $DATE not started, $WHY" >> "$f"
+      if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(cat "$f" && printf '.')" = "$snapshot" ]; then
+        if ! sed -i '' '/^last: /d' "$f" || ! echo "last: $DATE not started, $WHY" >> "$f"; then
+          JOB_LINES+=("    could not update last admission")
+        fi
+      fi
       continue
     fi
-    run_one "$f" queue "$STOP_EPOCH"
+    if run_one "$f" queue "$STOP_EPOCH" "$snapshot"; then
+      capacity_check after "$NIGHT/runs/$DATE" "job-$id-log" "$STOP_EPOCH"
+    else
+      NNOT=$((NNOT + 1)); JOB_LINES+=("- #$id $name: HELD — $WHY")
+    fi
   done
 }
 run_standing() {   # NIGHT-STANDING-JOBS: every standing job in file order after the queue, each capped at its minutes (D3)
-  local f name min cap
+  local f name min cap snapshot log prior
   STAND_REACHED=1
   for f in "$NIGHT"/standing/*.job; do
     [ -f "$f" ] || continue
     name="$(jf "$f" name)"; min="$(jf "$f" minutes)"
     case "$RAN_NAMES" in *" $name "*) SSKIP=$((SSKIP + 1)); STAND_LINES+=("- $name: SKIPPED — ran tonight as a queued job (see ## jobs)"); continue ;; esac
+    log="$NIGHT/runs/$DATE/standing-$name.out${RUN_LOG_SUFFIX:-}"
+    if [ "$NOW" = 0 ]; then
+      for prior in "$log".*; do
+        if [ -e "$prior" ] || [ -L "$prior" ]; then log="$prior"; break; fi
+      done
+    fi
+    if [ -e "$log" ] || [ -L "$log" ]; then
+      SSKIP=$((SSKIP + 1)); STAND_LINES+=("- $name: SKIPPED — prior log runs/$DATE/${log##*/}"); continue
+    fi
+    if ! snapshot="$(cat "$f" && printf '.')"; then
+      SNOT=$((SNOT + 1)); STAND_LINES+=("- $name: NOT STARTED — could not read request"); continue
+    fi
     job_check "$f"
+    [ -n "$WHY" ] || job_admit "$f" "$NIGHT/runs/$DATE" "standing-$name-log"
+    [ -n "$WHY" ] || job_admit "$f" "$PERF/out" "standing-$name-output"
     if [ -z "$WHY" ]; then
-      close_copies "standing job $name" || WHY="$CLOSE_WHY"
+      if close_copies "standing job $name"; then job_check "$f"; else WHY="$CLOSE_WHY"; fi
       [ "${#CLOSE_LINES[@]}" = 0 ] || STAND_LINES+=("${CLOSE_LINES[@]}")
     fi
     if [ -n "$WHY" ]; then SNOT=$((SNOT + 1)); STAND_LINES+=("- $name: NOT STARTED — $WHY"); continue; fi
     cap=$(( $(date +%s) + min * 60 )); [ "$cap" -le "$STOP_EPOCH" ] || cap="$STOP_EPOCH"
-    run_one "$f" standing "$cap"
+    if run_one "$f" standing "$cap" "$snapshot"; then
+      capacity_check after "$NIGHT/runs/$DATE" "standing-$name-log" "$STOP_EPOCH"
+      capacity_check after "$PERF/out" "standing-$name-output" "$STOP_EPOCH"
+    else
+      SNOT=$((SNOT + 1)); STAND_LINES+=("- $name: NOT STARTED — $WHY")
+    fi
   done
 }
 
 # A finished night build: build.ok and the bench copy tools/bench-app.sh writes (MoonportBench.app since
-# LS-PRUNE-MISSES). A build directory from before holds Moonport.app and counts as unfinished: the candidate
-# is rebuilt, and such a directory is never a baseline and is removed by the bookkeeping prune.
+# LS-PRUNE-MISSES). Older build directories with only Moonport.app count as unfinished and are kept.
 night_built() { [ -f "$1/build.ok" ] && [ -d "$1/MoonportBench.app" ]; }
 run_gate() {
-  local OFFLINE="" SHA BASE="" BASE_SHA="" GOUT GRC GLINE NOISY NFAILG NERR PRUNE_OK PRUNE_NOTE="" VERDICT IDLE d l crc
+  local OFFLINE="" SHA BASE="" BASE_SHA="" GOUT GRC GLINE NOISY NFAILG NERR SCOPE=full VERDICT IDLE d l crc
+  local gate_log="$NIGHT/runs/$DATE/gate.out${RUN_LOG_SUFFIX:-}" build_log="$NIGHT/runs/$DATE/build.log${RUN_LOG_SUFFIX:-}"
+  if ! capacity_check admit "$NIGHT" gate-builds "$STOP_EPOCH" ||
+     ! capacity_check admit "$PERF/out" gate-output "$STOP_EPOCH"; then
+    GATE_VERDICT="SKIPPED — $CAPACITY_WHY"; return
+  fi
   # 5. candidate
   GIT_TERMINAL_PROMPT=0 git -C "$ROOT" -c core.sshCommand="ssh -o BatchMode=yes" fetch --quiet origin main >/dev/null 2>&1 || OFFLINE="offline: local origin/main"
   SHA="$(git -C "$ROOT" rev-parse --short=10 origin/main)" || { GATE_VERDICT="ERROR — cannot resolve origin/main"; return; }
@@ -786,15 +1091,29 @@ run_gate() {
     GATE_VERDICT="SKIPPED (main unchanged since $(awk '{print $2}' "$NIGHT/state/last-measured-sha"), $SHA)"; return
   fi
   if ! night_built "$NIGHT/builds/$SHA"; then
+    if [ -e "$NIGHT/builds/$SHA" ] || [ -L "$NIGHT/builds/$SHA" ]; then
+      GATE_VERDICT="ERROR — rebuild of $SHA blocked by existing incomplete build"; return
+    fi
+    if [ -e "$build_log" ] || [ -L "$build_log" ]; then
+      GATE_VERDICT="ERROR — rebuild of $SHA blocked by prior runs/$DATE/${build_log##*/}"; return
+    fi
+    if ! capacity_check once "$NIGHT" gate-builds "$STOP_EPOCH"; then
+      GATE_VERDICT="SKIPPED — $CAPACITY_WHY"; return
+    fi
     SRC="$(mktemp -d "$NIGHT/src.XXXXXX")"
     git -C "$ROOT" archive --format=tar origin/main | tar -x -C "$SRC"
-    if ! (cd "$SRC" && ./build_app.sh) > "$NIGHT/runs/$DATE/build.log" 2>&1; then
-      rm -rf "$SRC"; SRC=""
-      GATE_VERDICT="ERROR — build of $SHA failed, see runs/$DATE/build.log"; return
+    if ! capacity_check once "$NIGHT" gate-builds "$STOP_EPOCH"; then
+      GATE_VERDICT="SKIPPED — $CAPACITY_WHY"; return
     fi
-    rm -rf "$NIGHT/builds/$SHA"
-    "$ROOT/tools/bench-app.sh" "$SRC/dist.noindex/Moonport.app" "$NIGHT/builds/$SHA" >> "$NIGHT/runs/$DATE/build.log" 2>&1 \
-      || { GATE_VERDICT="ERROR — bench copy of $SHA failed, see runs/$DATE/build.log"; return; }
+    if ! (set -C; cd "$SRC" && ./build_app.sh > "$build_log" 2>&1); then
+      rm -rf "$SRC"; SRC=""
+      GATE_VERDICT="ERROR — build of $SHA failed, see runs/$DATE/${build_log##*/}"; return
+    fi
+    if ! mkdir "$NIGHT/builds/$SHA"; then
+      GATE_VERDICT="ERROR — rebuild of $SHA blocked: could not claim build directory"; return
+    fi
+    "$ROOT/tools/bench-app.sh" "$SRC/dist.noindex/Moonport.app" "$NIGHT/builds/$SHA" >> "$build_log" 2>&1 \
+      || { GATE_VERDICT="ERROR — bench copy of $SHA failed, see runs/$DATE/${build_log##*/}"; return; }
     echo "$SHA $(date '+%Y-%m-%d %H:%M')" > "$NIGHT/builds/$SHA/build.ok"
     rm -rf "$SRC"; SRC=""
   fi
@@ -815,35 +1134,30 @@ run_gate() {
   # 7. gate
   GOUT="$PERF/out/night-$DATE"
   [ ! -e "$GOUT" ] || GOUT="$GOUT-$(date +%H%M%S)"
-  env -u GATE_TEST_ALLOW_FOREIGN -u GATE_TEST_RANGE_SCALE -u GATE_TEST_CAND_POS_HZ "$PERF/gate.sh" --app "$NIGHT/builds/$SHA/MoonportBench.app" ${BASE:+--baseline "$BASE"} \
-    --scenarios "${LIST:-all}" --runs "${N:-3}" --out "$GOUT" > "$NIGHT/runs/$DATE/gate.out" 2>&1
+  if ! capacity_check admit "$NIGHT" gate-log "$STOP_EPOCH" ||
+     ! capacity_check admit "$PERF/out" gate-output "$STOP_EPOCH"; then
+    GATE_VERDICT="SKIPPED — $CAPACITY_WHY"; return
+  fi
+  [ "${LIST:-all}" = all ] || SCOPE=partial
+  NIGHT_STOP_EPOCH="$STOP_EPOCH" NIGHT_PROTECTION_ROOT="$NIGHT" NIGHT_GATE_SCOPE="$SCOPE" \
+    env -u GATE_TEST_ALLOW_FOREIGN -u GATE_TEST_RANGE_SCALE -u GATE_TEST_CAND_POS_HZ "$PERF/gate.sh" --app "$NIGHT/builds/$SHA/MoonportBench.app" ${BASE:+--baseline "$BASE"} \
+    --scenarios "${LIST:-all}" --runs "${N:-3}" --out "$GOUT" > "$gate_log" 2>&1
   GRC=$?
-  "$ROOT/tools/keep-latest.sh" --exclude "$GOUT" "$PERF/out" '^night-[0-9]{8}(-[0-9]{6})?$' 5 >> "$NIGHT/runs/$DATE/prune.log" 2>&1 || true   # NIGHT-STANDING-JOBS retention
-  GLINE="$(grep '^GATE:' "$NIGHT/runs/$DATE/gate.out" | tail -1)"
+  capacity_check after "$GOUT" gate-output "$STOP_EPOCH"
+  while IFS= read -r l; do GATE_LINES+=("$l"); done < <(grep -E '^CAPACITY (pause|error) ' "$gate_log")
+  if [ "$GRC" = 75 ]; then
+    GATE_VERDICT="STOPPED — storage admission refused — main $SHA"
+    GATE_LINES+=("storage stop (exit 75); log runs/$DATE/${gate_log##*/}")
+    return
+  fi
+  GLINE="$(grep '^GATE:' "$gate_log" | tail -1)"
   NOISY="$(echo "$GLINE" | sed -n 's/.*noisy=\([0-9]*\).*/\1/p')"
   NFAILG="$(echo "$GLINE" | sed -n 's/.*fail=\([0-9]*\).*/\1/p')"
   NERR="$(echo "$GLINE" | sed -n 's/.*error=\([0-9]*\).*/\1/p')"
 
   # 8. bookkeeping
-  # Prune only after a successful full measured run (S6): a failed or partial run keeps every build, and a run that
-  # found no baseline while another finished build exists keeps them too (that would be a selection bug, not a first night).
   if { [ "$GRC" = 0 ] || { [ "$GRC" = 1 ] && [ "${NFAILG:-0}" -gt 0 ]; }; } && [ "${LIST:-all}" = "all" ]; then
     echo "$SHA $(date '+%Y-%m-%d')" > "$NIGHT/state/last-measured-sha"
-    PRUNE_OK=1
-    if [ -z "$BASE_SHA" ]; then
-      for d in "$NIGHT"/builds/*/; do
-        d="${d%/}"
-        [ "$(basename "$d")" != "$SHA" ] && night_built "$d" && PRUNE_OK=0
-      done
-    fi
-    if [ "$PRUNE_OK" = 1 ]; then
-      for d in "$NIGHT"/builds/*/; do
-        d="${d%/}"; [ -d "$d" ] || continue
-        case "$(basename "$d")" in "$SHA"|"$BASE_SHA") ;; *) rm -rf "$d" ;; esac
-      done
-    else
-      PRUNE_NOTE="builds/ not pruned: no baseline was chosen although another finished build exists"
-    fi
   fi
 
   # 9. report lines
@@ -852,18 +1166,18 @@ run_gate() {
     1) if [ "${NFAILG:-0}" -gt 0 ]; then VERDICT="FAIL"; else VERDICT="ERROR (gate exit 1 without a measured FAIL: shell error in gate.sh?)"; fi ;;
     3) VERDICT="INVALID" ;;
     4) VERDICT="DEFAULTS-CHANGED" ;;
-    65) VERDICT="SKIPPED — gate refused to start: $(grep '^gate: precondition refused: ' "$NIGHT/runs/$DATE/gate.out" | tail -1 | sed 's/^gate: precondition refused: //')" ;;
+    65) VERDICT="SKIPPED — gate refused to start: $(grep '^gate: precondition refused: ' "$gate_log" | tail -1 | sed 's/^gate: precondition refused: //')" ;;
     5) VERDICT="ERROR in ${NERR:-?} scenario(s)"
        if [ "${NFAILG:-0}" -gt 0 ]; then VERDICT="$VERDICT, $NFAILG FAIL"; fi ;;
-    *) VERDICT="ERROR (exit $GRC: $(grep -v '^GATE:' "$NIGHT/runs/$DATE/gate.out" | tail -1))" ;;
+    *) VERDICT="ERROR (exit $GRC: $(grep -v '^GATE:' "$gate_log" | tail -1))" ;;
   esac
   [ -z "$BASE" ] && GATE_LINES+=("no baseline build in builds/: absolute limits only")
   [ -z "$OFFLINE" ] || GATE_LINES+=("$OFFLINE")
   GATE_LINES+=("${GLINE:-GATE: (no GATE line in gate.out)}")
+  GATE_LINES+=("log: runs/$DATE/${gate_log##*/}")
   if [ -s "$GOUT/errors.tsv" ]; then
     while IFS= read -r l; do GATE_LINES+=("$l"); done < <(awk -F'\t' '{print "- ERROR " $1 " (" $2 "): " $3 "; diagnostics: " $4}' "$GOUT/errors.tsv" | head -10)
   fi
-  [ -z "$PRUNE_NOTE" ] || GATE_LINES+=("$PRUNE_NOTE")
   if [ -f "$GOUT/summary.tsv" ]; then
     while IFS= read -r l; do GATE_LINES+=("$l"); done < <(awk -F'\t' '$2=="cand" && $3=="agg" && ($7=="FAIL" || $7=="NOISY") {print "- " $7 " " $1 " " $4 ": " $5 " (" $6 ")"}' "$GOUT/summary.tsv" | head -15)
     IDLE="$(awk -F'\t' '$4=="scrollable" && $3!="agg" && $5=="0" {print $1 " (" $2 ")"}' "$GOUT/summary.tsv" | sort -u | tr '\n' ' ')"
@@ -912,7 +1226,7 @@ finish() {
   else first="NIGHT $DATE: ${GATE_VERDICT:-gate not reached}; $jobs; $standing${BUDGET_HEAD:+; $BUDGET_HEAD}"; fi
   REP=("$first")
   case "$NIGHT_VERDICT" in
-    SKIPPED*) ;;   # a skipped night stays a short report
+    SKIPPED*) [ "${CAPACITY_WHY+x}" != x ] || REP+=("${NOTES[@]}") ;;
     *) REP+=("time: $START_HM - $(date +%H:%M), $(( ($(date +%s) - START_EPOCH) / 60 )) min; job stop $STOP_HM$STOP_NOTE (jobs get STOP_AT=$SOFT_HM)")
        REP+=("idle at start: $IDLE0 s, threshold $THR s$([ "$NOW" = 1 ] && echo ' (--now: window, idle and Claude Code activity checks skipped)')")
        REP+=("preconditions: AC power and Low Power Mode off, screen unlocked")
@@ -925,7 +1239,7 @@ finish() {
        REP+=("## standing"); [ "${#STAND_LINES[@]}" = 0 ] || REP+=("${STAND_LINES[@]}")
        [ -z "$BUDGET_HEAD" ] || { REP+=("## budgets"); [ "${#BUDGET_LINES[@]}" = 0 ] || REP+=("${BUDGET_LINES[@]}"); } ;;
   esac
-  waiting_line
+  waiting_line "$DATE"
   write_report "$DATE" "${REP[@]}"
   [ -z "$CAF" ] || kill "$CAF" 2>/dev/null
   if [ -t 1 ]; then clear; fi
@@ -941,6 +1255,12 @@ trap 'trap_sig HUP' HUP
 ensure_excluded || NOTES+=("Time Machine exclusion of $NIGHT failed (tmutil addexclusion); the next run retries")
 if ! power_ok; then NIGHT_VERDICT="SKIPPED — on battery or Low Power Mode on ($(tail -1 "$NIGHT/state/power.log"))"; exit 0; fi
 if ! unlocked; then NIGHT_VERDICT="SKIPPED — screen locked"; exit 0; fi
+if ! capacity_check admit "$NIGHT" night-state "$STOP_EPOCH"; then
+  NIGHT_VERDICT="SKIPPED — $CAPACITY_WHY"; exit 0
+fi
+if ! power_ok; then NIGHT_VERDICT="SKIPPED — on battery or Low Power Mode on ($(tail -1 "$NIGHT/state/power.log"))"; exit 0; fi
+if ! unlocked; then NIGHT_VERDICT="SKIPPED — screen locked"; exit 0; fi
+if [ "$(date +%s)" -ge "$STOP_EPOCH" ]; then NIGHT_VERDICT="SKIPPED — stop time reached"; exit 0; fi
 IDLE0="$(idle_secs)"; THR="$(idle_threshold)"
 caffeinate -d -i -s -w $$ &
 CAF=$!
@@ -954,7 +1274,29 @@ caffeinate -u -t 2
 dim_light display display; DISP_LINE="$LIGHT_LINE"
 dim_light kbd keyboard; KBD_LINE="$LIGHT_LINE"
 REP=(); interrupted_jobs '[0-9]{8}'; [ "${#REP[@]}" = 0 ] || JOB_LINES+=("${REP[@]}")   # jobs a dead earlier run left "started"
-if [ "$NO_GATE" = 1 ]; then GATE_VERDICT="gate not run (--no-gate)"; else run_gate; fi
+RUN_LOG_SUFFIX=""; repeat=2; prior_gate=0
+for f in "$NIGHT/runs/$DATE/gate.out" "$NIGHT/runs/$DATE"/gate.out.* "$PERF/out/night-$DATE" "$PERF/out/night-$DATE"-*; do
+  if [ -e "$f" ] || [ -L "$f" ]; then prior_gate=1; break; fi
+done
+if [ "$NOW" = 1 ]; then
+  while :; do
+    for f in "$NIGHT/runs/$DATE/gate.out$RUN_LOG_SUFFIX" "$NIGHT/runs/$DATE/build.log$RUN_LOG_SUFFIX" \
+             "$NIGHT/runs/$DATE"/standing-*.out"$RUN_LOG_SUFFIX"; do
+      [ ! -e "$f" ] && [ ! -L "$f" ] || break
+    done
+    [ -e "$f" ] || [ -L "$f" ] || break
+    RUN_LOG_SUFFIX=".$repeat"; repeat=$((repeat + 1))
+  done
+fi
+if [ "$NOW" = 0 ]; then
+  for f in "$NIGHT/runs/$DATE"/job-*.job; do
+    [ -f "$f" ] || continue
+    name="$(jf "$f" name)"; [ -z "$name" ] || RAN_NAMES="$RAN_NAMES$name "
+  done
+fi
+if [ "$NO_GATE" = 1 ]; then GATE_VERDICT="gate not run (--no-gate)"
+elif [ "$NOW" = 0 ] && [ "$prior_gate" = 1 ]; then GATE_VERDICT="SKIPPED — prior gate output for this night"
+else run_gate; fi
 [ "$JOBS" = 1 ] && run_jobs
 [ "$STANDING" = 1 ] && run_standing
 exit 0
