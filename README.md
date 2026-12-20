@@ -308,6 +308,9 @@ For overnight storage management, rdskcm set the simulation-only scope.
 OpenAI Codex helped design, implement, review and test the storage checks
 and recovery simulation.
 
+OpenAI Codex helped diagnose, fix, review and test duplicate suppression
+in the overnight hold log under rdskcm’s direction.
+
 Nearly all of the code was written from scratch for this project — nothing
 else was copied from elsewhere. One narrow technical technique was adapted
 from open-source prior art:
