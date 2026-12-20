@@ -513,8 +513,9 @@ HOLD_MAX=21600                        # 6 h = 21:00 -> 03:00; also caps a test-s
 hold_events() { echo "$NIGHT/state/hold-night-$1"; }
 hold_note() {   # night text -> stdout with --dry-run; otherwise agent.log "hold: …" and the night's event file, once per change
   if [ "$DRY" = 1 ]; then echo "hold: $2"; return; fi
-  [ "$2" = "$(cat "$NIGHT/state/hold-last-note" 2>/dev/null)" ] && return
-  echo "$2" > "$NIGHT/state/hold-last-note"; log "hold: $2"
+  local key="$1 $2"
+  [ "$key" = "$(cat "$NIGHT/state/hold-last-note" 2>/dev/null)" ] && return
+  printf '%s\n' "$key" > "$NIGHT/state/hold-last-note"; log "hold: $2"
   echo "$(date +%H:%M) $2" >> "$(hold_events "$1")"
 }
 hold_live() {   # -> pid of the live hold caffeinate on stdout; 1 when there is none
