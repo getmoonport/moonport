@@ -311,6 +311,9 @@ and recovery simulation.
 OpenAI Codex helped diagnose, fix, review and test duplicate suppression
 in the overnight hold log under rdskcm’s direction.
 
+OpenAI Codex also helped diagnose, fix, review and test the stop time
+shown when an overnight job queues another job.
+
 Nearly all of the code was written from scratch for this project — nothing
 else was copied from elsewhere. One narrow technical technique was adapted
 from open-source prior art:

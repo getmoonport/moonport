@@ -289,7 +289,9 @@ tonight_stop() {   # night -> that night's one-night stop HH:MM; empty when none
 running_stop() {   # NIGHT-QUIET-CHECK: HH:MM job stop of the night run in progress (state/running-stop, written by a --run
                    # that runs jobs, removed when it ends); exit 1 when none is alive or its stop has passed
   local f="$NIGHT/state/running-stop" e hm
-  [ -f "$f" ] && busy || return 1
+  [ -f "$f" ] || return 1
+  # A job can queue more work from inside the night run, so its ancestors count here.
+  pgrep -a -f '^[^[:space:]]*bash ([^-].*/)?tools/perf/night\.sh --run([[:space:]]|$)' >/dev/null 2>&1 || return 1
   read -r e hm < "$f"
   [[ "$e" =~ ^[0-9]+$ ]] && [[ "$hm" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] && [ "$(date +%s)" -lt "$e" ] || return 1
   echo "$hm"
