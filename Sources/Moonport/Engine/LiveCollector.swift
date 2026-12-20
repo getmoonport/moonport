@@ -374,8 +374,7 @@ extension LiveCollector {
 
 private extension Array where Element == ProcEntry {
     // Re-index rank so ProcEntry.id ("\(rank)-\(name)", used only when pid is nil)
-    // stays unique after re-sorting; pid is preserved unchanged (it, not rank, is
-    // what ProcessListCard tracks across live ticks for expansion/detail fetch).
+    // stays unique after re-sorting; pid is preserved unchanged.
     func reranked() -> [ProcEntry] {
         enumerated().map { rank, entry in
             var row = entry
@@ -405,14 +404,14 @@ private func procTieBreak(_ a: ProcEntry, _ b: ProcEntry) -> Bool {
 // own non-private extension instead of joining that one.
 extension Array where Element == ProcEntry {
     /// Ranks by the CPU% the row actually DISPLAYS — tenths of a percent, matching
-    /// `fmtNum(_:decimals: 1)` in ProcessRowView — not by the raw Double, then breaks
+    /// `fmtNum(_:decimals: 1)` — not by the raw Double, then breaks
     /// ties deterministically.
     ///
     /// V2-RELAYOUT-RESIDUAL: `sorted { ($0.cpu ?? 0) > ($1.cpu ?? 0) }` was neither
     /// stable nor display-aligned, so the near-identical sub-1% tail of the list (and
     /// with it the `prefix(limit)` membership) re-permuted on sampling noise every 6 s
-    /// tick. Every permutation changed `ProcessListCard.rowOrder`, which opened the
-    /// 0.45 s reorder transaction (`ProcessCards.swift:241`) — the single most expensive
+    /// tick. Every permutation changed the process card's row order, which opened its
+    /// reorder transaction — the single most expensive
     /// thing this app does — to animate a change the user cannot see in the numbers.
     /// Rows still reorder for any difference the display shows; they no longer reorder
     /// for differences it doesn't.

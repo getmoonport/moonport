@@ -10,32 +10,10 @@ struct SocSensorsCard: View {
     /// The end of the bar axis (°C): a round number for the bar axis, not a norm or warning threshold. A reading above it
     /// shows a full bar and its true figure. Bars are value / this, clamped to 0...1.
     static let scaleMaxCelsius: Double = 100
-    /// label 19 + 2 + figure 25 + 8 + bar 5.
-    static let cellHeight: CGFloat = 59
-    /// Space above and below the hairline.
-    static let rowGap: CGFloat = 16
-    /// Two rows: 59 + 16 + 1 + 16 + 59 = 151.
-    static let twoRowBodyHeight: CGFloat = cellHeight + rowGap + 1 + rowGap + cellHeight
-    /// The body height of a state: full while collecting or unavailable and with both rows, one row otherwise.
-    static func bodyHeight(for state: SensorsState) -> CGFloat {
-        guard case .rows(let readings) = state else { return bodyHeight(for: nil) }
-        return bodyHeight(for: SocSensorsModel.cardRows(readings))
-    }
-    /// `nil` = not `.rows`: full height.
-    static func bodyHeight(for rows: SocSensorsModel.CardRows?) -> CGFloat {
-        guard let rows else { return twoRowBodyHeight }
-        return rows.chip.isEmpty || rows.other.isEmpty ? cellHeight : twoRowBodyHeight
-    }
     /// Bar colour by kind, never by value: core kinds as the CPU cores card, GPU lime, the other parts the calm grey.
     static func barColor(_ kind: SensorKind) -> Color {
         if let hue = SocSensorsModel.coreHueIndex(kind) { return SocCoresCard.hue(hue) }
         return kind == .gpu ? DS3.s6 : DS3.s4
-    }
-
-    static func nextHeight(latched: Bool, isRows: Bool, target: CGFloat, committed: CGFloat?) -> (height: CGFloat?, latched: Bool) {
-        if !latched && isRows { return (target, true) }
-        if latched && target > (committed ?? 0) { return (target, true) }
-        return (committed, latched)
     }
 
     @Environment(\.macDisplay) private var macDisplay

@@ -6,16 +6,10 @@ import Foundation
 protocol CPUStrings {
     // MARK: Process cards
     var processesTitle: String { get }
-    var processSegCPU: String { get }
     var processSegMem: String { get }
-    var processesMetricA11y: String { get }
     var processLoadingDetails: String { get }
     var processDetailPath: String { get }
     var processQuit: String { get }
-    var processForceQuit: String { get }
-    var processForceQuitConfirm: String { get }
-    func processTerminateA11y(_ name: String) -> String
-    func processKillA11y(_ name: String) -> String
 
     // MARK: CPU page + restyled Processes card (REDESIGN-CPU)
     var cpuLiveSnapshot: String { get }
@@ -48,20 +42,14 @@ protocol CPUStrings {
     var procsTopByCPU: String { get }
     var procsTopByMemory: String { get }
     func procsCount(_ n: Int) -> String
-    var procsFoot: String { get }
     var processOwner: String { get }
     var processQuitting: String { get }
-    func processForceQuitQuestion(_ name: String) -> String
-    func processSignalFailed(_ name: String) -> String
 
     // MARK: SoC page details (SOC-DETAILS stage 1: the keys the pure view models in Engine/SocPageModel.swift use)
     var socCoresUnknown: String { get }
-    var socLoadPerCore: String { get }
     var socFrequencyIdle: String { get }
     var socFrequencyHelp: String { get }
     func socGHz(_ s: String) -> String
-    func socGPUCores(_ n: Int) -> String
-    var socTopByGPU: String { get }
     var socPowerLabel: String { get }
     var socPowerHelp: String { get }
     var socPowerUnavailable: String { get }
@@ -81,20 +69,16 @@ protocol CPUStrings {
     var socCoresTitle: String { get }
     var socCoreTypePerformance: String { get }
     var socCoreTypeEfficiency: String { get }
-    var socFrequency: String { get }
     var cpuIdle: String { get }
     var socLoadAverage: String { get }
     func socLoadMin(_ n: Int) -> String
     var socLoadAverageHelp: String { get }
-    var socLoadAverageUnavailable: String { get }
-    var socGPUListEmpty: String { get }
     var socTemperatureHelp: String { get }
     var socTemperatureUnavailable: String { get }
     var socChartTitle: String { get }
 
     // MARK: Sensors card (TEMP-SENSORS-DETAIL)
     var socSensorsTitle: String { get }
-    var socSensorsCaption: String { get }
     var socSensorsUnavailable: String { get }
     var socSensorECores: String { get }
     var socSensorPCores: String { get }
@@ -111,11 +95,8 @@ protocol CPUStrings {
     func socCoreCount(_ count: Int) -> String
     func socCPUCoreCount(_ count: Int) -> String
     func socCPUUpdates(_ count: Int, _ seconds: Int) -> String
-    var socAcrossCPU: String { get }
-    var socAcrossGPU: String { get }
     var socBreakdown: String { get }
     var socAllCores: String { get }
-    var socTasks: String { get }
     var socGPUClients: String { get }
     var socNoClients: String { get }
     var socGPUIndependent: String { get }
@@ -136,7 +117,6 @@ protocol CPUStrings {
     var socGroupClockMissing: String { get }
     var socCoreOffline: String { get }
     var socCoreSuper: String { get }
-    var socCoreUnknownType: String { get }
     var socCoresDisclose: String { get }
     var socSensorChip: String { get }
     var socSensorOthers: String { get }
@@ -155,7 +135,6 @@ protocol CPUStrings {
     var socThermalPrefix: String { get }
     var socHighAlert: String { get }
     var socProcessSort: String { get }
-    var socProcessMeter: String { get }
     var socProcessShortMeter: String { get }
     var socProcessMeterHelp: String { get }
     var socProcessFoot: String { get }
@@ -163,12 +142,10 @@ protocol CPUStrings {
     var socProcessRelativeCPU: String { get }
     var socProcessRelativeMemory: String { get }
     var socProcessName: String { get }
-    var socProcessRank: String { get }
     var socProcessEmpty: String { get }
     var socProcessReadOnly: String { get }
     var socProcessForce: String { get }
     var socProcessForceFinal: String { get }
-    var socProcessCountHelp: String { get }
     var socProcessMB: String { get }
     var socProcessGB: String { get }
     var socCollapse: String { get }
@@ -195,16 +172,10 @@ protocol CPUStrings {
 extension StringsEN: CPUStrings {
     // MARK: Process cards
     var processesTitle: String { "Processes" }
-    var processSegCPU: String { "CPU" }
     var processSegMem: String { "Memory" }
-    var processesMetricA11y: String { "Process metric" }
     var processLoadingDetails: String { "Loading details…" }
     var processDetailPath: String { "Path" }
     var processQuit: String { "Quit" }
-    var processForceQuit: String { "Force quit…" }
-    var processForceQuitConfirm: String { "Force quit" }
-    func processTerminateA11y(_ name: String) -> String { "Quit process “\(name)”" }
-    func processKillA11y(_ name: String) -> String { "Force quit process “\(name)”" }
 
     // MARK: CPU page + restyled Processes card (REDESIGN-CPU)
     // REDESIGN-CPU
@@ -237,20 +208,14 @@ extension StringsEN: CPUStrings {
     var procsTopByCPU: String { "top by CPU" }
     var procsTopByMemory: String { "top by memory" }
     func procsCount(_ n: Int) -> String { n == 1 ? "1 process" : "\(n) processes" }
-    var procsFoot: String { "click a process to see its PID, path and the Quit / Force quit buttons" }
     var processOwner: String { "Owner" }
     var processQuitting: String { "Quitting…" }
-    func processForceQuitQuestion(_ name: String) -> String { "Force quit “\(name)”? Unsaved changes will be lost." }
-    func processSignalFailed(_ name: String) -> String { "Couldn’t quit “\(name)”." }
 
     // MARK: SoC page details (SOC-DETAILS)
     var socCoresUnknown: String { "Cores" }
-    var socLoadPerCore: String { "load per core" }
     var socFrequencyIdle: String { "idle" }
     var socFrequencyHelp: String { "Average speed while the cores were active." }
     func socGHz(_ s: String) -> String { "\(s) GHz" }
-    func socGPUCores(_ n: Int) -> String { "\(n) GPU cores" }
-    var socTopByGPU: String { "top by GPU" }
     var socPowerLabel: String { "Power, whole Mac" }
     var socPowerHelp: String { "Estimated power demand of the whole Mac." }
     var socPowerUnavailable: String { "Power, whole Mac: Not available on this Mac" }
@@ -270,20 +235,16 @@ extension StringsEN: CPUStrings {
     var socCoresTitle: String { "CPU cores" }
     var socCoreTypePerformance: String { "Performance" }
     var socCoreTypeEfficiency: String { "Efficiency" }
-    var socFrequency: String { "Frequency" }
     var cpuIdle: String { "Idle" }
     var socLoadAverage: String { "Load average" }
     func socLoadMin(_ n: Int) -> String { "\(n) min" }
     var socLoadAverageHelp: String { "Average number of tasks running or waiting. Compare it with the number of cores." }
-    var socLoadAverageUnavailable: String { "Load average: Not available on this Mac" }
-    var socGPUListEmpty: String { "No process is using the GPU." }
     var socTemperatureHelp: String { "Chip temperature. Warm from 100 °C. Hot while the thermal state is elevated, high or critical." }
     var socTemperatureUnavailable: String { "Chip temperature: Not available on this Mac" }
     var socChartTitle: String { "CPU and GPU, last 2 minutes" }
 
     // MARK: Sensors card (TEMP-SENSORS-DETAIL)
     var socSensorsTitle: String { "Sensors" }
-    var socSensorsCaption: String { "Current temperatures. Core and GPU rows show the hottest sensor." }
     var socSensorsUnavailable: String { "Temperature sensors are not available on this Mac." }
     var socSensorECores: String { "Efficiency cores" }
     var socSensorPCores: String { "Performance cores" }
@@ -301,11 +262,8 @@ extension StringsEN: CPUStrings {
     func socCPUUpdates(_ count: Int, _ seconds: Int) -> String {
         "\(socCPUCoreCount(count)) · updates every \(seconds) s"
     }
-    var socAcrossCPU: String { "Across all CPU cores" }
-    var socAcrossGPU: String { "GPU usage across this Mac" }
     var socBreakdown: String { "CPU breakdown" }
     var socAllCores: String { "All cores" }
-    var socTasks: String { "Tasks" }
     var socGPUClients: String { "Processes by GPU" }
     var socNoClients: String { "No GPU processes reported." }
     var socGPUIndependent: String { "GPU usage and process readings are measured separately." }
@@ -326,7 +284,6 @@ extension StringsEN: CPUStrings {
     var socGroupClockMissing: String { "Group frequency unavailable" }
     var socCoreOffline: String { "Per-core usage unavailable" }
     var socCoreSuper: String { "Super" }
-    var socCoreUnknownType: String { "Unknown type" }
     var socCoresDisclose: String { "Per core" }
     var socSensorChip: String { "Chip" }
     var socSensorOthers: String { "Other parts" }
@@ -345,7 +302,6 @@ extension StringsEN: CPUStrings {
     var socThermalPrefix: String { "Thermal · " }
     var socHighAlert: String { "High CPU usage" }
     var socProcessSort: String { "Sort processes by" }
-    var socProcessMeter: String { "Relative to leader" }
     var socProcessShortMeter: String { "Relative to highest" }
     var socProcessMeterHelp: String { "A full bar represents the highest value for the selected metric." }
     var socProcessFoot: String { "Click a process to see its PID, path and available actions." }
@@ -353,12 +309,10 @@ extension StringsEN: CPUStrings {
     var socProcessRelativeCPU: String { "CPU relative to leader" }
     var socProcessRelativeMemory: String { "Memory relative to leader" }
     var socProcessName: String { "Process" }
-    var socProcessRank: String { "Rank" }
     var socProcessEmpty: String { "No process readings" }
     var socProcessReadOnly: String { "View only" }
     var socProcessForce: String { "Force quit…" }
     var socProcessForceFinal: String { "Force quit" }
-    var socProcessCountHelp: String { "Processes in the latest available sample" }
     var socProcessMB: String { "MB" }
     var socProcessGB: String { "GB" }
     var socCollapse: String { "Collapse" }
@@ -385,16 +339,10 @@ extension StringsEN: CPUStrings {
 extension StringsRU: CPUStrings {
     // MARK: Process cards
     var processesTitle: String { "Процессы" }
-    var processSegCPU: String { "CPU" }
     var processSegMem: String { "Память" }
-    var processesMetricA11y: String { "Метрика процессов" }
     var processLoadingDetails: String { "Загружаем детали…" }
     var processDetailPath: String { "Путь" }
     var processQuit: String { "Завершить" }
-    var processForceQuit: String { "Снять принудительно…" }
-    var processForceQuitConfirm: String { "Снять принудительно" }
-    func processTerminateA11y(_ name: String) -> String { "Завершить процесс „\(name)“" }
-    func processKillA11y(_ name: String) -> String { "Принудительно снять процесс „\(name)“" }
 
     // MARK: CPU page + restyled Processes card (REDESIGN-CPU)
     // REDESIGN-CPU
@@ -427,20 +375,14 @@ extension StringsRU: CPUStrings {
     var procsTopByCPU: String { "топ по CPU" }
     var procsTopByMemory: String { "топ по памяти" }
     func procsCount(_ n: Int) -> String { "\(n) " + ruPlural(n, "процесс", "процесса", "процессов") }
-    var procsFoot: String { "нажмите на процесс, чтобы увидеть PID, путь и кнопки «Завершить» / «Снять принудительно»" }
     var processOwner: String { "Владелец" }
     var processQuitting: String { "Завершение…" }
-    func processForceQuitQuestion(_ name: String) -> String { "Снять «\(name)» принудительно? Несохранённые изменения будут потеряны." }
-    func processSignalFailed(_ name: String) -> String { "Не удалось завершить «\(name)»." }
 
     // MARK: SoC page details (SOC-DETAILS)
     var socCoresUnknown: String { "Ядра" }
-    var socLoadPerCore: String { "загрузка каждого ядра" }
     var socFrequencyIdle: String { "простой" }
     var socFrequencyHelp: String { "Средняя частота, пока ядра были активны." }
     func socGHz(_ s: String) -> String { "\(s) ГГц" }
-    func socGPUCores(_ n: Int) -> String { "\(n) " + ruPlural(n, "ядро", "ядра", "ядер") + " GPU" }
-    var socTopByGPU: String { "топ по GPU" }
     var socPowerLabel: String { "Потребление всего Mac" }
     var socPowerHelp: String { "Оценка энергопотребления всего Mac." }
     var socPowerUnavailable: String { "Потребление всего Mac: Недоступно на этом Mac" }
@@ -460,20 +402,16 @@ extension StringsRU: CPUStrings {
     var socCoresTitle: String { "Ядра CPU" }
     var socCoreTypePerformance: String { "Производительные" }
     var socCoreTypeEfficiency: String { "Энергоэффективные" }
-    var socFrequency: String { "Частота" }
     var cpuIdle: String { "Простой" }
     var socLoadAverage: String { "Средняя нагрузка" }
     func socLoadMin(_ n: Int) -> String { "\(n) мин" }
     var socLoadAverageHelp: String { "Среднее число задач, которые выполняются или ждут. Сравните его с числом ядер." }
-    var socLoadAverageUnavailable: String { "Средняя нагрузка: Недоступно на этом Mac" }
-    var socGPUListEmpty: String { "Ни один процесс не использует GPU." }
     var socTemperatureHelp: String { "Температура чипа. Тепло от 100 °C. Горячо, пока нагрев повышен, высокий или критический." }
     var socTemperatureUnavailable: String { "Температура чипа: Недоступно на этом Mac" }
     var socChartTitle: String { "CPU и GPU за последние 2 минуты" }
 
     // MARK: Sensors card (TEMP-SENSORS-DETAIL)
     var socSensorsTitle: String { "Датчики" }
-    var socSensorsCaption: String { "Текущие температуры. Для ядер и графики показан самый горячий датчик." }
     var socSensorsUnavailable: String { "Датчики температуры недоступны на этом Mac." }
     var socSensorECores: String { "Энергоэффективные ядра" }
     var socSensorPCores: String { "Производительные ядра" }
@@ -493,11 +431,8 @@ extension StringsRU: CPUStrings {
     func socCPUUpdates(_ count: Int, _ seconds: Int) -> String {
         "\(socCPUCoreCount(count)) · обновляется каждые \(seconds) с"
     }
-    var socAcrossCPU: String { "По всем ядрам CPU" }
-    var socAcrossGPU: String { "Загрузка GPU на этом Mac" }
     var socBreakdown: String { "Состав загрузки CPU" }
     var socAllCores: String { "По всем ядрам" }
-    var socTasks: String { "Задачи" }
     var socGPUClients: String { "Процессы по GPU" }
     var socNoClients: String { "Нет данных о процессах GPU." }
     var socGPUIndependent: String { "Загрузка GPU и показатели процессов измеряются отдельно." }
@@ -518,7 +453,6 @@ extension StringsRU: CPUStrings {
     var socGroupClockMissing: String { "Частота группы недоступна" }
     var socCoreOffline: String { "Загрузка по ядрам недоступна" }
     var socCoreSuper: String { "Суперъядра" }
-    var socCoreUnknownType: String { "Тип неизвестен" }
     var socCoresDisclose: String { "По ядрам" }
     var socSensorChip: String { "Чип" }
     var socSensorOthers: String { "Другие узлы" }
@@ -537,7 +471,6 @@ extension StringsRU: CPUStrings {
     var socThermalPrefix: String { "Нагрев · " }
     var socHighAlert: String { "Высокая загрузка CPU" }
     var socProcessSort: String { "Сортировка процессов" }
-    var socProcessMeter: String { "Относительно лидера" }
     var socProcessShortMeter: String { "Доля от максимума" }
     var socProcessMeterHelp: String { "Полная полоса показывает наибольшее значение выбранного показателя." }
     var socProcessFoot: String { "Нажмите на процесс, чтобы увидеть PID, путь и доступные действия." }
@@ -545,12 +478,10 @@ extension StringsRU: CPUStrings {
     var socProcessRelativeCPU: String { "CPU относительно лидера" }
     var socProcessRelativeMemory: String { "Память относительно лидера" }
     var socProcessName: String { "Процесс" }
-    var socProcessRank: String { "Место" }
     var socProcessEmpty: String { "Нет данных о процессах" }
     var socProcessReadOnly: String { "Только просмотр" }
     var socProcessForce: String { "Завершить принудительно…" }
     var socProcessForceFinal: String { "Завершить принудительно" }
-    var socProcessCountHelp: String { "Процессы в последнем доступном замере" }
     var socProcessMB: String { "МБ" }
     var socProcessGB: String { "ГБ" }
     var socCollapse: String { "Свернуть" }

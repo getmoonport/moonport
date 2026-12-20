@@ -125,47 +125,6 @@ extension SerialTests {
             #expect(SocSensorsModel.coreHueIndex(.battery) == nil)
         }
 
-        @Test func bodyHeightFollowsTheSensorSet() {
-            let chipOnly = allReadings.filter { SocSensorsModel.chipKinds.contains($0.kind) }
-            let otherOnly = allReadings.filter { !SocSensorsModel.chipKinds.contains($0.kind) }
-            #expect(SocSensorsCard.bodyHeight(for: .notYet) == 151)
-            #expect(SocSensorsCard.bodyHeight(for: .unavailable) == 151)
-            #expect(SocSensorsCard.bodyHeight(for: .rows(allReadings)) == 151)
-            #expect(SocSensorsCard.bodyHeight(for: .rows(chipOnly)) == 59)
-            #expect(SocSensorsCard.bodyHeight(for: .rows(otherOnly)) == 59)
-            #expect(SocSensorsCard.twoRowBodyHeight == 151)
-            #expect(SocSensorsCard.cellHeight == 59)
-        }
-
-        @Test func heightCommitsOncePerVisit() {
-            let chipOnly = allReadings.filter { SocSensorsModel.chipKinds.contains($0.kind) }
-            // Seeded at the full height while collecting; the first rows (one row) commit once and latch.
-            var step = SocSensorsCard.nextHeight(latched: false, isRows: true, target: SocSensorsCard.bodyHeight(for: .rows(chipOnly)), committed: 151)
-            #expect(step.height == 59 && step.latched)
-            // A later pass with the same one row changes nothing.
-            step = SocSensorsCard.nextHeight(latched: step.latched, isRows: true, target: 59, committed: step.height)
-            #expect(step.height == 59 && step.latched)
-            // notYet -> unavailable: no commit, no latch.
-            let u = SocSensorsCard.nextHeight(latched: false, isRows: false, target: 151, committed: 151)
-            #expect(u.height == 151 && !u.latched)
-            // (a) First reading two-row: latches at 151; a one-row reading later stays 151.
-            var a = SocSensorsCard.nextHeight(latched: false, isRows: true, target: 151, committed: 151)
-            #expect(a.height == 151 && a.latched)
-            a = SocSensorsCard.nextHeight(latched: a.latched, isRows: true, target: 59, committed: a.height)
-            #expect(a.height == 151 && a.latched)
-            // (b) One row (59), then two rows grow to 151, then one row stays 151.
-            var b = SocSensorsCard.nextHeight(latched: false, isRows: true, target: 59, committed: 151)
-            #expect(b.height == 59 && b.latched)
-            b = SocSensorsCard.nextHeight(latched: b.latched, isRows: true, target: 151, committed: b.height)
-            #expect(b.height == 151 && b.latched)
-            b = SocSensorsCard.nextHeight(latched: b.latched, isRows: true, target: 59, committed: b.height)
-            #expect(b.height == 151 && b.latched)
-            // (c) Latched at one row, then unavailable (full height, not rows): grows to 151.
-            var c = SocSensorsCard.nextHeight(latched: false, isRows: true, target: 59, committed: 151)
-            c = SocSensorsCard.nextHeight(latched: c.latched, isRows: false, target: 151, committed: c.height)
-            #expect(c.height == 151 && c.latched)
-        }
-
         @Test func scaleMaxIsTheAxisEnd() {
             #expect(SocSensorsCard.scaleMaxCelsius == 100)
         }
@@ -174,7 +133,7 @@ extension SerialTests {
             defer { L10nStore.shared.language = .en }
             for lang in [AppLanguage.en, .ru] {
                 L10nStore.shared.language = lang
-                let strings = [L.socSensorsTitle, L.socSensorsCaption, L.socSensorsUnavailable, L.socSensorECores,
+                let strings = [L.socSensorsTitle, L.socSensorsUnavailable, L.socSensorECores,
                                L.socSensorPCores, L.socSensorWireless, L.socSensorSSD, L.socSensorCharger,
                                L.socSensorIdle, L.socSensorIdleHelp, L.socSensorNoReading]
                 for s in strings {
