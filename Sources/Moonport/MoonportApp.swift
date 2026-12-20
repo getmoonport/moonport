@@ -9,6 +9,7 @@ struct MoonportApp: App {
     @State private var glass: GlassSettings
     @State private var activity: AppActivityMonitor?
     @State private var volumes: VolumeMountMonitor?
+    private let benchDisplayID = BenchDisplay.requestedDisplayID()
 
     init() {
         // MOONPORT-RENAME: before any store reads or creates a folder or AppSettings.shared is first read, in this order:
@@ -37,6 +38,7 @@ struct MoonportApp: App {
             MainWindowView(model: model)
                 .environment(glass)
                 .frame(minWidth: 900, minHeight: 620)
+                .background { if let id = benchDisplayID { BenchDisplayAnchor(displayID: id) } }
                 .onAppear {
                     if VisualFixture.isRequested {
                         model.applyVisualFixture()
