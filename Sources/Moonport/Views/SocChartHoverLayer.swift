@@ -246,8 +246,6 @@ final class SocChartHoverTextLayer: CALayer {
 /// tooltip is a per-session container that pops in with the shared spring, slides 0.12 s ease-out to the next sample
 /// with a text cross-fade, and pops out on leave. Reduce Motion: fade-only on entry and exit, no slide, text replaced at once.
 final class SocChartHoverView: NSView {
-    /// Copied from `HistoryHoverView.textFade`: date and values cross-fade on a sample change.
-    static let textFade = true
     /// Copied from `HistoryHoverView.fade(from:to:duration:)`, `slide(to:animated:)`, `popIn`/`popOut`.
     private static let fadeDuration: CFTimeInterval = 0.12
     private static let slideDuration: CFTimeInterval = 0.12
@@ -877,7 +875,7 @@ final class SocChartHoverView: NSView {
         }
         fadingText?.removeFromSuperlayer()
         fadingText = nil
-        if animate && Self.textFade {
+        if animate {
             newText.add(fade(from: 0, to: 1, duration: Self.fadeDuration), forKey: "opacity")
             fadingText = old
             CATransaction.begin()

@@ -225,25 +225,6 @@ extension SerialTests {
             }
         }
 
-        // MARK: columns (design 7.5)
-
-        @Test func columnsFourPerGroupAtEveryWidth() {
-            for a in [584, 834, 1484] as [CGFloat] { #expect(SocCoresCardModel.columns(count: 4, cellsArea: a) == 4, "A = \(a)") }
-        }
-
-        @Test func columnsSixteenCoresBalanceTheRows() {
-            #expect(SocCoresCardModel.columns(count: 16, cellsArea: 584) == 4)    // fit 5 -> 4 rows of 4
-            #expect(SocCoresCardModel.columns(count: 16, cellsArea: 834) == 6)    // fit 7 -> 6 + 6 + 4
-            #expect(SocCoresCardModel.columns(count: 16, cellsArea: 1484) == 8)   // fit 13 -> 8 + 8
-        }
-
-        @Test func columnsEdges() {
-            #expect(SocCoresCardModel.columns(count: 1, cellsArea: 10) == 1)
-            #expect(SocCoresCardModel.columns(count: 0, cellsArea: 500) == 1)
-            #expect(SocCoresCardModel.columns(count: 2, cellsArea: 0) == 1)        // fit = max(1, 0) = 1 -> 2 rows of 1
-            #expect(SocCoresCardModel.columns(count: 128, cellsArea: 1484) == 13)  // fit 13 -> 10 rows, no upper limit on n
-        }
-
         @Test func independentTaskAndClientScales() {
             #expect(SocUsageScale.tasks(values: [0, 2.34, .nan], cores: 8) == 8)
             #expect(SocUsageScale.tasks(values: [8.01], cores: 8) == 9)
@@ -429,42 +410,27 @@ extension SerialTests {
             CoreGroupLoad(group: g, loads: loads, frequency: f)
         }
 
-        /// The cells of one group through the live per-cell helpers, as the cores card builds them.
-        private func cells(_ item: CoreGroupLoad, loadFailed: Bool = false, hasReading: Bool = true) -> [SocCoresCardModel.Cell] {
-            item.group.coreIndices.indices.map { n in
-                let load: Int? = n < item.loads.count ? item.loads[n] : nil
-                return SocCoresCardModel.cell(id: SocCoresCardModel.cellID(groupName: item.group.name, index: n), load: load,
-                                              loadFailed: loadFailed, hasReading: hasReading)
-            }
+        /// The cell IDs of one group through the live per-cell helper, as the cores card builds them.
+        private func cellIDs(_ item: CoreGroupLoad) -> [String] {
+            item.group.coreIndices.indices.map { SocCoresCardModel.cellID(groupName: item.group.name, index: $0) }
         }
 
         @Test func coresCardHeadingsCellsAndFrequency() {
             withEnglish {
                 let p = load(perf, [13, 1, 2, 100], .mhz(3953)), e = load(eff, [14, 14, 9, nil], .idle)
-                #expect(SocCoresCardModel.caption(loadFailed: false) == "load per core")
-                #expect([perf, eff].map(SocCoresCardModel.heading) == ["Performance · 4", "Efficiency · 4"])
+                #expect([perf, eff].map { SocCoresCardModel.typeName($0.name) } == ["Performance", "Efficiency"])
                 #expect([perf, eff].map { SocCoresCardModel.hue(forName: $0.name) } == [0, 1])
-                #expect(cells(p).map(\.id) == ["P1", "P2", "P3", "P4"])
-                #expect(cells(p).map(\.valueText) == ["13%", "1%", "2%", "100%"])
-                #expect(cells(p)[3].fraction == 1)
-                #expect(cells(e)[3].valueText == "—" && cells(e)[3].fraction == 0)
+                #expect(cellIDs(p) == ["P1", "P2", "P3", "P4"])
                 let f0 = SocCoresCardModel.frequency(p.frequency)
                 #expect(f0.text == "3.95 GHz" && f0.help == "Average speed while the cores were active.")
                 #expect(SocCoresCardModel.frequency(e.frequency).text == "idle")
             }
         }
 
-        @Test func coresCardReadingWithAllNilLoadsShowsDash() {
-            withEnglish {
-                #expect(cells(load(perf, [nil, nil, nil, nil])).allSatisfy { $0.valueText == "—" && $0.fraction == 0 })
-            }
-        }
-
         @Test func coresCardNotYetKeepsHeadingsWithEmptyCells() {
             withEnglish {
-                let p = load(perf, [nil, nil, nil, nil]), e = load(eff, [nil, nil, nil, nil])
-                #expect([perf, eff].map(SocCoresCardModel.heading) == ["Performance · 4", "Efficiency · 4"])
-                #expect((cells(p, hasReading: false) + cells(e, hasReading: false)).allSatisfy { $0.valueText == "" && $0.fraction == 0 })
+                let p = load(perf, [nil, nil, nil, nil])
+                #expect([perf, eff].map { SocCoresCardModel.typeName($0.name) } == ["Performance", "Efficiency"])
                 let f = SocCoresCardModel.frequency(p.frequency)
                 #expect(f.text == "—" && f.help == nil)
             }
@@ -473,8 +439,6 @@ extension SerialTests {
         @Test func coresCardFailedCallKeepsGroupsAndChangesTheCaption() {
             withEnglish {
                 let p = load(perf, [nil, nil, nil, nil], .unavailable)
-                #expect(SocCoresCardModel.caption(loadFailed: true) == "Not available on this Mac")
-                #expect(cells(p, loadFailed: true).allSatisfy { $0.valueText == "" })
                 let f = SocCoresCardModel.frequency(p.frequency)
                 #expect(f.text == "—" && f.help == "Not available on this Mac")
             }
@@ -484,8 +448,8 @@ extension SerialTests {
             withEnglish {
                 let g = CoreGroup(name: nil, count: 8, coreIndices: Array(0..<8))
                 let item = load(g, Array(repeating: 5, count: 8), .unavailable)
-                #expect(SocCoresCardModel.heading(g) == "Cores · 8" && SocCoresCardModel.hue(forName: g.name) == 0)
-                #expect(cells(item).map(\.id) == ["1", "2", "3", "4", "5", "6", "7", "8"])
+                #expect(SocCoresCardModel.typeName(g.name) == "Cores" && SocCoresCardModel.hue(forName: g.name) == 0)
+                #expect(cellIDs(item) == ["1", "2", "3", "4", "5", "6", "7", "8"])
                 #expect(SocCoresCardModel.frequency(item.frequency).text == "—")
             }
         }
@@ -493,21 +457,13 @@ extension SerialTests {
         @Test func coresCardThirdTypeAndUnfamiliarName() {
             withEnglish {
                 let sup = CoreGroup(name: "Super", count: 2, coreIndices: [8, 9])
-                #expect([sup, perf, eff].map(SocCoresCardModel.heading) == ["Super · 2", "Performance · 4", "Efficiency · 4"])
+                #expect([sup, perf, eff].map { SocCoresCardModel.typeName($0.name) } == ["Super", "Performance", "Efficiency"])
                 #expect([sup, perf, eff].map { SocCoresCardModel.hue(forName: $0.name) } == [2, 0, 1])
-                #expect(cells(load(sup, [1, 2])).map(\.id) == ["S1", "S2"])
+                #expect(cellIDs(load(sup, [1, 2])) == ["S1", "S2"])
             }
         }
 
         // MARK: GPU list
-
-        @Test func gpuListCaption() {
-            withEnglish {
-                #expect(SocGPUListModel.caption(coreCount: 8) == "8 GPU cores · top by GPU")
-                #expect(SocGPUListModel.caption(coreCount: nil) == "top by GPU")
-                #expect(SocGPUListModel.caption(coreCount: 128) == "128 GPU cores · top by GPU")
-            }
-        }
 
         @Test func gpuListRows() {
             withEnglish {
@@ -518,7 +474,6 @@ extension SerialTests {
                 #expect(list.map(\.id) == [108, 101, 5])
                 #expect(list.map(\.valueText) == ["12.3%", "0.0%", "—"])
                 #expect(list.map(\.muted) == [false, true, true])
-                #expect(abs(list[0].fraction - 0.1234) < 1e-9 && list[2].fraction == 0)
             }
         }
 

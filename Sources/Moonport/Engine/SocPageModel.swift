@@ -169,31 +169,13 @@ enum SocGroupSummary {
 // MARK: - CPU cores card (design 7.5)
 
 struct SocCoresCardModel: Equatable {
-    struct Cell: Equatable, Identifiable {
-        let id: String             // "P1"; "1" in a group of unknown type
-        let valueText: String      // "63 %", "—" (a core with no elapsed ticks), "" (not yet, or the call failed)
-        let fraction: Double       // 0...1, 0 without a value
-    }
-
     // Pure pieces used by the per-cell views (each view computes only its own text).
-
-    @MainActor static func caption(loadFailed: Bool) -> String { loadFailed ? L.gpuNotAvailable : L.socLoadPerCore }
 
     /// "P1" for the first core of the Performance group; "1" in a group of unknown type. `index` is zero-based.
     static func cellID(groupName: String?, index n: Int) -> String {
         let letter = groupName?.first.map { String($0).uppercased() }
         return (letter ?? "") + String(n + 1)
     }
-
-    @MainActor static func cell(id: String, load: Int?, loadFailed: Bool, hasReading: Bool) -> Cell {
-        if let load {
-            return Cell(id: id, valueText: L.homePercent("\(load)"), fraction: min(1, max(0, Double(load) / 100)))
-        }
-        return Cell(id: id, valueText: (loadFailed || !hasReading) ? "" : "—", fraction: 0)
-    }
-
-    /// "Performance · 4".
-    @MainActor static func heading(_ group: CoreGroup) -> String { typeName(group.name) + " · \(group.count)" }
 
     @MainActor static func frequency(_ f: FrequencyState) -> (text: String, isValue: Bool, help: String?) {
         switch f {
@@ -225,16 +207,6 @@ struct SocCoresCardModel: Equatable {
         default: return name
         }
     }
-
-    /// Design 7.5: with `fit = max(1, floor((A + 12) / 108))`, `n ≤ fit` → one row of `n`; otherwise balanced rows of
-    /// `ceil(n / ceil(n / fit))` columns. `A` is the cells area width in points. No upper limit on `n`.
-    static func columns(count n: Int, cellsArea A: CGFloat) -> Int {
-        guard n > 0 else { return 1 }
-        let fit = max(1, Int(((A + 12) / 108).rounded(.down)))
-        if n <= fit { return n }
-        let rows = Int((Double(n) / Double(fit)).rounded(.up))
-        return Int((Double(n) / Double(rows)).rounded(.up))
-    }
 }
 
 // MARK: - Top GPU processes (design 7.4)
@@ -245,22 +217,15 @@ struct SocGPUListModel: Equatable {
         let name: String
         let valueText: String      // "0.2 %", "0.0 %", "—"
         let muted: Bool            // "0.0 %" and "—"
-        let fraction: Double       // share / 100, 0 for "—"
-    }
-
-    /// "8 GPU cores · top by GPU", or "top by GPU" when the core count is unknown.
-    @MainActor static func caption(coreCount: Int?) -> String {
-        coreCount.flatMap { $0 > 0 ? "\(L.socGPUCores($0)) · \(L.socTopByGPU)" : nil } ?? L.socTopByGPU
     }
 
     @MainActor static func row(_ r: GPUProcessRow) -> Row {
         guard let share = r.sharePct, SocUsageScale.validClientShare(share) else {
-            return Row(id: r.id, name: r.name, valueText: "—", muted: true, fraction: 0)
+            return Row(id: r.id, name: r.name, valueText: "—", muted: true)
         }
         let text = fmtFixed(share, decimals: SocDisplay.shareDecimals)
         let zero = fmtFixed(0, decimals: SocDisplay.shareDecimals)
-        return Row(id: r.id, name: r.name, valueText: L.homePercent(text), muted: text == zero,
-                   fraction: min(1, max(0, share / 100)))
+        return Row(id: r.id, name: r.name, valueText: L.homePercent(text), muted: text == zero)
     }
 }
 

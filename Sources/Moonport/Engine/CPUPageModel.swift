@@ -217,7 +217,6 @@ struct SocRankState: Equatable {
     private(set) var showsAll = false
     private(set) var frozenIdentities: [RowID] = []
     private(set) var inspectedID: RowID?
-    private(set) var focusIntent: Focus?
     private(set) var requestGeneration: UInt64 = 0
     private(set) var inspection: SocProcessInspection?
     private(set) var confirmsForce = false
@@ -232,7 +231,6 @@ struct SocRankState: Equatable {
         var copy = self
         copy.inspection = nil
         copy.request = nil
-        copy.focusIntent = nil
         copy.result = nil
         copy.confirmsForce = false
         copy.requestGeneration = 0
@@ -254,7 +252,6 @@ struct SocRankState: Equatable {
     static func retainedCount(_ previous: Int?, sampled: Int) -> Int? { sampled > 0 ? sampled : previous }
 
     mutating func reduce(_ event: Event) -> [Effect] {
-        focusIntent = nil
         switch event {
         case let .update(cpu, memory, count):
             sample &+= 1
@@ -352,7 +349,6 @@ struct SocRankState: Equatable {
     }
 
     private mutating func focus(_ target: Focus) -> [Effect] {
-        focusIntent = target
         return [.focus(target)]
     }
 

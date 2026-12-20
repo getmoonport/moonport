@@ -65,24 +65,5 @@ extension SerialTests {
             #expect(h.endlessAnimations == 0, "the «All good» line is static (PULSE-COST R1)")
             h.close()
         }
-
-        @MainActor @Test func collapsedProcessRowsMountNoSpinner() throws {
-            VisualFixture.forced = true
-            defer { VisualFixture.forced = false }
-            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("md-endless-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: dir) }
-            let m = AppModel(dataDirectory: dir)
-            m.applyVisualFixture()
-            #expect(!m.topCPU.isEmpty, "control: the fixture has process rows")
-
-            let control = Host(DS3Spinner(role: .track, size: 13))
-            #expect(control.spinners == 1, "control: a mounted spinner is found")
-            control.close()
-
-            let h = Host(ProcessListCard(model: m))
-            #expect(h.spinners == 0, "no row is open, so no row mounts a spinner (PULSE-COST R3)")
-            h.close()
-        }
     }
 }

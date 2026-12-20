@@ -1199,17 +1199,6 @@ final class AppModel {
 
     // MARK: - Process actions (ARCH-ENGINE-GUARD: moved from ProcessCards)
 
-    /// D8/D15/D16 of REDESIGN-CPU: the full signal flow off the main actor (a privileged retry blocks on the
-    /// administrator dialog); the pid-reuse guard compares `expectedPath` with the pid's current executable.
-    func signalProcess(_ sig: Int32, pid: Int32, expectedPath: String?) async -> ProcessInspector.SignalOutcome {
-        await Task.detached { ProcessInspector.signal(sig, pid: pid, expectedPath: expectedPath) }.value
-    }
-
-    /// proc_pidpath and the owner sysctl are cheap syscalls, but nothing here may ever block the UI.
-    func processDetail(pid: Int32) async -> ProcDetail {
-        await Task.detached { ProcessInspector.detail(pid: pid) }.value
-    }
-
     private var socActionMode: SocActionTransport.Mode {
         VisualFixture.isRequested || fixtureNow != nil ? .fixture : .native
     }
