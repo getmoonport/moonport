@@ -286,13 +286,14 @@ tonight_stop() {   # night -> that night's one-night stop HH:MM; empty when none
   [ "${l%% *}" = "$1" ] && [[ "${l#* }" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] && echo "${l#* }"
   return 0
 }
-running_stop() {   # NIGHT-QUIET-CHECK: HH:MM job stop of the night run in progress (state/running-stop, written by a --run
-                   # that runs jobs, removed when it ends); exit 1 when none is alive or its stop has passed
-  local f="$NIGHT/state/running-stop" e hm
+running_stop() {   # NIGHT-QUIET-CHECK: HH:MM job stop of the night run in progress (state/running-stop "epoch HH:MM pid", written
+                   # by a --run that runs jobs); exit 1 when that pid is not a live --run or its stop has passed
+  local f="$NIGHT/state/running-stop" e hm pid pids
   [ -f "$f" ] || return 1
   # A job can queue more work from inside the night run, so its ancestors count here.
-  pgrep -a -f '^[^[:space:]]*bash ([^-].*/)?tools/perf/night\.sh --run([[:space:]]|$)' >/dev/null 2>&1 || return 1
-  read -r e hm < "$f"
+  pids="$(pgrep -a -f '^[^[:space:]]*bash ([^-].*/)?tools/perf/night\.sh --run([[:space:]]|$)' 2>/dev/null)" || return 1
+  read -r e hm pid < "$f"
+  [[ "$pid" =~ ^[0-9]+$ ]] && grep -qx -- "$pid" <<< "$pids" || return 1
   [[ "$e" =~ ^[0-9]+$ ]] && [[ "$hm" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] && [ "$(date +%s)" -lt "$e" ] || return 1
   echo "$hm"
 }
@@ -771,7 +772,7 @@ else o="$(tonight_stop "$DATE")"; [ -z "$o" ] || { STOP_HM="$o"; STOP_NOTE=" (on
 STOP_EPOCH="$(date -j -f '%Y%m%d %H:%M:%S' "$(date +%Y%m%d) $STOP_HM:00" +%s)"
 [ "$STOP_EPOCH" -gt "$START_EPOCH" ] || STOP_EPOCH="$(date -j -v+1d -f '%Y%m%d %H:%M:%S' "$(date +%Y%m%d) $STOP_HM:00" +%s)"
 SOFT_HM="$(date -r $((STOP_EPOCH - 900)) +%H:%M)"        # D7: STOP_AT for self-stopping jobs
-[ "$JOBS" = 1 ] && echo "$STOP_EPOCH $STOP_HM" > "$NIGHT/state/running-stop"   # NIGHT-QUIET-CHECK: the stop a job queued mid-run gets
+[ "$JOBS" = 1 ] && echo "$STOP_EPOCH $STOP_HM $$" > "$NIGHT/state/running-stop"   # NIGHT-QUIET-CHECK: the stop a job queued mid-run gets
 STANDING=0; { [ "$NOW" = 0 ] || [ "$STANDING_FLAG" = 1 ]; } && STANDING=1   # NIGHT-STANDING-JOBS: automatic runs always, hand runs with --standing
 
 capacity_check() {   # mode path unit deadline -> CAPACITY_WHY on refusal
@@ -1208,7 +1209,7 @@ budget_lines() {   # PAGE-BUDGETS: BUDGET_HEAD = "budgets: …" for line 1, BUDG
 finish() {
   local rc=$? first jobs standing hl
   [ "$FINISHED" = 0 ] || return; FINISHED=1
-  rm -f "$NIGHT/state/running-stop"
+  [ "$(awk '{print $3}' "$NIGHT/state/running-stop" 2>/dev/null)" = "$$" ] && rm -f "$NIGHT/state/running-stop"
   if [ -n "$JPID" ]; then
     stop_job interrupted 30
     [ -n "$JSTOPPED" ] || { wait "$JPID" 2>/dev/null; JRC=$?; }
