@@ -832,7 +832,7 @@ extension SerialTests {
                     }
                 }
                 run.storageStates(mode)
-                // BATTERY-PAGE-DESIGN: bar + the three cards at the card width; the window is 56 pt wider.
+                // BATTERY-PAGE-DESIGN: bar + the three cards at card width w; the window is 56 pt wider. Snaps pass w + 40 because renderSnapshotPNG pads 20 pt on each side.
                 @MainActor func batPage(_ m: AppModel, _ w: CGFloat, open: Bool = false, inspect: Int? = nil,
                                         shown: Bool = false, copied: Bool = false) -> some View {
                     let lw = LiveWindowWidth(w + 56)
@@ -845,43 +845,43 @@ extension SerialTests {
                     }
                 }
                 for w in [844, 944, 1094, 1224] as [CGFloat] {
-                    run.snap("content-battery-page-\(Int(w))", mode, width: w) { batPage(batWorn, w) }
+                    run.snap("content-battery-page-\(Int(w))", mode, width: w + 40) { batPage(batWorn, w) }
                 }
-                run.snap("content-battery-details", mode, width: 1094) { batPage(batWorn, 1094, open: true) }
-                run.snap("content-battery-normal", mode, width: 1094) { batPage(batNormal, 1094) }
-                run.snap("content-battery-raw", mode, width: 1094) { batPage(batRaw, 1094) }
-                run.snap("content-battery-above-design", mode, width: 1094) { batPage(batAboveDesign, 1094) }
-                run.snap("content-battery-on-battery", mode, width: 1094) { batPage(batOnBattery, 1094) }
-                run.snap("content-battery-low", mode, width: 1094) { batPage(batLow, 1094) }
-                run.snap("content-battery-critical", mode, width: 1094) { batPage(batCritical, 1094) }
-                run.snap("content-battery-minimal", mode, width: 1094) { batPage(batMinimal, 1094) }
-                run.snap("content-battery-service", mode, width: 1094) { batPage(batService, 1094, open: true) }
-                run.snap("content-battery-plugged", mode, width: 1094) { batPage(batPlugged, 1094) }
-                run.snap("content-battery-full", mode, width: 1094) { batPage(batFull, 1094) }
-                run.snap("content-battery-adapter-wide", mode, width: 844) { batPage(batAdapterWide, 844) }
-                run.snap("content-battery-adapter-unknown", mode, width: 1094) { batPage(batAdapterUnknown, 1094, open: true) }
-                run.snap("content-battery-partial", mode, width: 1094) { batPage(batPartial, 1094) }
-                run.snap("content-battery-reading", mode, width: 1094) { batPage(batReading, 1094) }
-                run.snap("content-battery-failed-saved", mode, width: 1094) { batPage(batFailedSaved, 1094) }
-                run.snap("content-battery-failed-empty", mode, width: 1094) { batPage(batFailedEmpty, 1094) }
-                run.snap("content-battery-lpm-on", mode, width: 1094) { batPage(batLpmOn, 1094) }
-                run.snap("content-battery-inspect", mode, width: 1094) { batPage(batWorn, 1094, inspect: 1) }
+                run.snap("content-battery-details", mode, width: 1094 + 40) { batPage(batWorn, 1094, open: true) }
+                run.snap("content-battery-normal", mode, width: 1094 + 40) { batPage(batNormal, 1094) }
+                run.snap("content-battery-raw", mode, width: 1094 + 40) { batPage(batRaw, 1094) }
+                run.snap("content-battery-above-design", mode, width: 1094 + 40) { batPage(batAboveDesign, 1094) }
+                run.snap("content-battery-on-battery", mode, width: 1094 + 40) { batPage(batOnBattery, 1094) }
+                run.snap("content-battery-low", mode, width: 1094 + 40) { batPage(batLow, 1094) }
+                run.snap("content-battery-critical", mode, width: 1094 + 40) { batPage(batCritical, 1094) }
+                run.snap("content-battery-minimal", mode, width: 1094 + 40) { batPage(batMinimal, 1094) }
+                run.snap("content-battery-service", mode, width: 1094 + 40) { batPage(batService, 1094, open: true) }
+                run.snap("content-battery-plugged", mode, width: 1094 + 40) { batPage(batPlugged, 1094) }
+                run.snap("content-battery-full", mode, width: 1094 + 40) { batPage(batFull, 1094) }
+                run.snap("content-battery-adapter-wide", mode, width: 844 + 40) { batPage(batAdapterWide, 844) }
+                run.snap("content-battery-adapter-unknown", mode, width: 1094 + 40) { batPage(batAdapterUnknown, 1094, open: true) }
+                run.snap("content-battery-partial", mode, width: 1094 + 40) { batPage(batPartial, 1094) }
+                run.snap("content-battery-reading", mode, width: 1094 + 40) { batPage(batReading, 1094) }
+                run.snap("content-battery-failed-saved", mode, width: 1094 + 40) { batPage(batFailedSaved, 1094) }
+                run.snap("content-battery-failed-empty", mode, width: 1094 + 40) { batPage(batFailedEmpty, 1094) }
+                run.snap("content-battery-lpm-on", mode, width: 1094 + 40) { batPage(batLpmOn, 1094) }
+                run.snap("content-battery-inspect", mode, width: 1094 + 40) { batPage(batWorn, 1094, inspect: 1) }
                 // Lower-half point (the tooltip sits above it): the marker must stay on the curve.
-                run.snap("content-battery-inspect-low", mode, width: 1094) { batPage(batWorn, 1094, inspect: 2) }
-                run.snap("content-battery-serial", mode, width: 1094) { batPage(batSerial17, 1094, open: true, shown: true, copied: true) }
-                run.snap("content-battery-contrast", mode, width: 1094) {
+                run.snap("content-battery-inspect-low", mode, width: 1094 + 40) { batPage(batWorn, 1094, inspect: 2) }
+                run.snap("content-battery-serial", mode, width: 1094 + 40) { batPage(batSerial17, 1094, open: true, shown: true, copied: true) }
+                run.snap("content-battery-contrast", mode, width: 1094 + 40) {
                     VStack(spacing: 24) { batPage(batWorn, 1094); batPage(batService, 1094) }
                         .environment(\.ds3ContrastOverride, .increased)
                 }
                 // Technical details open: the Show/Hide and Copy outlines are visible.
-                run.snap("content-battery-contrast-details", mode, width: 1094) {
+                run.snap("content-battery-contrast-details", mode, width: 1094 + 40) {
                     batPage(batSerial17, 1094, open: true, shown: true, copied: false)
                         .environment(\.ds3ContrastOverride, .increased)
                 }
                 do {
                     L10nStore.shared.language = .ru
                     defer { L10nStore.shared.language = .en }
-                    run.snap("content-battery-ru-844", mode, width: 844) { batPage(batWorn, 844, open: true) }
+                    run.snap("content-battery-ru-844", mode, width: 844 + 40) { batPage(batWorn, 844, open: true) }
                 }
                 run.snap("content-battery-bars", mode, width: 1150) {
                     VStack(spacing: 12) {

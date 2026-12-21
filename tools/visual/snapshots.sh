@@ -11,7 +11,7 @@
 # --allow-dirty overrides that, only for a change the block's spec names as intended.
 # --process-name (verification only) runs the test process under that name, so its defaults domain is that isolated
 # domain instead of the shared swiftpm-testing-helper one.
-# --only PATTERN (repeatable) renders only states whose full name, including -dark/-light, matches a shell glob:
+# --only PATTERN (repeatable) renders only states whose full name, including -dark/-light, matches a shell glob of * and ?:
 # 'content-memory-*', '*-light', '*-ru-*'. ORPHAN-REF and MANIFEST-ORPHAN then cover only matching names, the
 # run is marked FILTERED, and --bless of that run never touches other references. The full run stays the
 # visual-baseline and release-prep check.
@@ -71,6 +71,7 @@ if [ ${#ONLY[@]} -gt 0 ]; then
   if [ "$MODE" != run ]; then echo "--only applies only to a run" >&2; usage >&2; exit 64; fi
   for p in "${ONLY[@]}"; do
     case "$p" in ''|*$'\t'*|*$'\n'*) echo "--only pattern must be non-empty, without tab or newline: '$p'" >&2; exit 64 ;; esac
+    case "$p" in *'['*|*']'*|*'\'*) echo "--only pattern may use only * and ? as wildcards (no [ ] or \\): '$p'" >&2; exit 64 ;; esac
   done
 fi
 
