@@ -129,6 +129,12 @@ func renderSnapshotPNG<Content: View>(width: CGFloat, @ViewBuilder content: () -
         hosting.layoutSubtreeIfNeeded()
     }
     place(hosting.fittingSize)
+    if SnapshotReadiness.current?.mode == .candidate {
+        return try SnapshotReadiness.capture(hosting: hosting, window: window, place: place) {
+            removeAllLayerAnimations(window.contentView!.layer!)
+        }
+    }
+    let legacyStart = SnapshotReadiness.current.map { _ in ContinuousClock.now }
     // Same 1.0 s settle as the harness (DSSlidingSegmented thumb, Charts layout).
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.0))
     place(hosting.fittingSize)
@@ -137,6 +143,9 @@ func renderSnapshotPNG<Content: View>(width: CGFloat, @ViewBuilder content: () -
     // System indeterminate bars animate in the presentation tree; the model state is what cacheDisplay drew.
     removeAllLayerAnimations(window.contentView!.layer!)
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+    if let legacyStart {
+        SnapshotReadiness.current?.recordLegacy(elapsed: legacyStart.duration(to: .now))
+    }
     return try captureWindowPNG(windowNumber: window.windowNumber,
                                 pixelWidth: Int((window.frame.width * window.backingScaleFactor).rounded()),
                                 pixelHeight: Int((window.frame.height * window.backingScaleFactor).rounded()))
@@ -248,7 +257,9 @@ final class SnapshotRun {
         let cur = out.appendingPathComponent("current/\(state).png")
         let t0 = Date()
         do {
-            let png = try renderSnapshotPNG(width: width, content: content)
+            let png = try SnapshotReadiness.withState(state) {
+                try renderSnapshotPNG(width: width, content: content)
+            }
             renderSeconds += Date().timeIntervalSince(t0)
             try png.write(to: cur, options: .atomic)
         } catch {
