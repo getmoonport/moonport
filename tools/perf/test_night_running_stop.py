@@ -80,27 +80,36 @@ busy; printf '%s\n' "$?"
 
     def test_ancestor_run(self):
         self.check_stop("10 1 /bin/bash /checkout with spaces/tools/perf/night.sh --run\n",
-                        "2000 07:30", "07:30", 1)
+                        "2000 07:30 10", "07:30", 1)
 
     def test_external_run(self):
         self.check_stop("30 1 bash tools/perf/night.sh --run --now --stop 07:30\n",
-                        "2000 07:30", "07:30", 0)
+                        "2000 07:30 30", "07:30", 0)
 
     def test_stale_record(self):
-        self.check_stop("", "2000 07:30", None, 1)
+        self.check_stop("", "2000 07:30 30", None, 1)
 
     def test_invalid_or_missing_record(self):
-        for record in (None, "invalid 07:30", "2000 24:00"):
+        for record in (None, "invalid 07:30 30", "2000 24:00 30"):
             with self.subTest(record=record):
                 self.check_stop("30 1 bash tools/perf/night.sh --run\n", record, None, 0)
 
     def test_expired_record(self):
-        for record in ("999 07:30", "1000 07:30"):
+        for record in ("999 07:30 30", "1000 07:30 30"):
             with self.subTest(record=record):
                 self.check_stop("30 1 bash tools/perf/night.sh --run\n", record, None, 0)
 
     def test_gate_only(self):
-        self.check_stop("30 1 bash tools/perf/gate.sh --quick\n", "2000 07:30", None, 0)
+        self.check_stop("30 1 bash tools/perf/gate.sh --quick\n", "2000 07:30 30", None, 0)
+
+    def test_dead_writer_with_jobless_run(self):
+        self.check_stop("40 1 bash tools/perf/night.sh --run --now\n", "2000 07:30 30", None, 0)
+
+    def test_old_two_field_record(self):
+        self.check_stop("30 1 bash tools/perf/night.sh --run --now --stop 07:30\n", "2000 07:30", None, 0)
+
+    def test_non_numeric_pid(self):
+        self.check_stop("30 1 bash tools/perf/night.sh --run\n", "2000 07:30 x", None, 0)
 
 
 if __name__ == "__main__":
