@@ -267,9 +267,12 @@ enum SnapshotIPhone {
                          exclusiveOutput: URL? = SnapshotIPhone.guardedOutput) throws {
         let name = entry.name(in: mode)
         let observer = readiness == "candidate" ? Self.observer : nil
-        var candidateArchive: SnapshotIPhoneArchive?
-        var disposal = SnapshotIPhoneArchive.Problems()
-        @MainActor func snap<Body: View>(_ body: (Inputs) -> Body) {
+        @MainActor final class ArchiveState {
+            var archive: SnapshotIPhoneArchive?
+            var disposal = SnapshotIPhoneArchive.Problems()
+        }
+        let state = ArchiveState()
+        @MainActor func snap<Body: View>(_ body: @MainActor @Sendable (Inputs) -> Body) {
             run.snap(entry.base, mode, width: entry.captureWidth, control: { nil }, prepare: { cleanup -> Inputs? in
                 try observer?.willPrepare(name, cleanup: cleanup)
                 let context = Context(entry, name: name, out: run.out, controls: nil)
@@ -282,24 +285,24 @@ enum SnapshotIPhone {
                         archive = SnapshotIPhoneArchive(state: name, alex: context.alex,
                                                        kept: IPhoneModel.fixtureAlexKeptArchive)
                     }
-                    candidateArchive = archive
+                    state.archive = archive
                     cleanup.register {
                         let rollback = archive.closeProblems()
-                        disposal.collect { throw rollback }
+                        state.disposal.collect { throw rollback }
                         observer?.didClose(archive)
                     }
                     do {
                         try archive.acquire(in: run, exclusiveOutput: exclusiveOutput)
                     } catch let batch as SnapshotIPhoneArchive.Problems {
                         guard let first = batch.first else { throw batch }
-                        for error in batch.errors.dropFirst() { disposal.collect { throw error } }
+                        for error in batch.errors.dropFirst() { state.disposal.collect { throw error } }
                         throw first
                     }
                     try verifyResolver(archive, alex: context.alex)
                     observer?.didAcquire(archive)
                     try SnapshotFamilyScope.current?.requireArchiveWitness()
                 }
-                let fixture = try prepare(entry, context: context, archive: candidateArchive, observer: observer)
+                let fixture = try prepare(entry, context: context, archive: state.archive, observer: observer)
                 try observer?.didPrepare(fixture)
                 return Inputs(context: context, fixture: fixture, observer: observer)
             }) { prepared in
@@ -330,7 +333,7 @@ enum SnapshotIPhone {
         case .firmwareConfirm: snap(firmwareConfirm)
         case .dialogs: snap(dialogs)
         }
-        try candidateArchive?.handleCandidateClose(disposal, in: run)
+        try state.archive?.handleCandidateClose(state.disposal, in: run)
     }
 
     private static func prepare(_ entry: Entry, context: Context, archive: SnapshotIPhoneArchive?,
