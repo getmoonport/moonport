@@ -15,7 +15,7 @@ enum SnapshotEnv {
 
     /// SNAPSHOT-FILTER: shell-glob patterns from MACDASH_SNAPSHOTS_ONLY (one per line, set by snapshots.sh --only);
     /// empty = every state. Read once per process.
-    static let onlyPatterns: [String] = (ProcessInfo.processInfo.environment["MACDASH_SNAPSHOTS_ONLY"] ?? "")
+    @TaskLocal static var onlyPatterns: [String] = (ProcessInfo.processInfo.environment["MACDASH_SNAPSHOTS_ONLY"] ?? "")
         .split(separator: "\n").map(String.init).filter { !$0.isEmpty }
 
     /// SNAPSHOT-FILTER: true when `state` (full name incl. -dark/-light) matches one of `patterns` as a whole-name
@@ -108,6 +108,9 @@ struct HarnessSection<Content: View>: View {
 /// `compositingGroup` white and drops `.blur`; the window server composites both as the real window does.
 @MainActor
 func renderSnapshotPNG<Content: View>(width: CGFloat, @ViewBuilder content: () -> Content) throws -> Data {
+    guard SnapshotReadiness.current?.mode == .candidate else {
+        throw WindowCaptureError(description: "snapshot capture requires candidate readiness")
+    }
     let rootView = VStack(alignment: .leading, spacing: 20) { content() }
         .padding(20)
         .frame(width: width)
@@ -119,6 +122,12 @@ func renderSnapshotPNG<Content: View>(width: CGFloat, @ViewBuilder content: () -
     window.hasShadow = false   // a window capture would include the shadow
     window.contentView = NSView(frame: .zero)
     window.contentView?.addSubview(hosting)
+    defer {
+        hosting.removeFromSuperview()
+        window.contentView = nil
+        window.close()
+        BatteryWorkerStage.current?.detached(hosting, window)
+    }
     guard window.backingScaleFactor == 2 else {
         throw WindowCaptureError(description: "offscreen window backing scale is \(window.backingScaleFactor), snapshots need 2")
     }
@@ -129,17 +138,13 @@ func renderSnapshotPNG<Content: View>(width: CGFloat, @ViewBuilder content: () -
         hosting.layoutSubtreeIfNeeded()
     }
     place(hosting.fittingSize)
-    // Same 1.0 s settle as the harness (DSSlidingSegmented thumb, Charts layout).
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.0))
-    place(hosting.fittingSize)
-    // Proven capture recipe (findings C6): frame on the main display, final layout committed before the capture.
-    window.setFrameOrigin(NSPoint(x: 50, y: 50))
-    // System indeterminate bars animate in the presentation tree; the model state is what cacheDisplay drew.
-    removeAllLayerAnimations(window.contentView!.layer!)
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
-    return try captureWindowPNG(windowNumber: window.windowNumber,
-                                pixelWidth: Int((window.frame.width * window.backingScaleFactor).rounded()),
-                                pixelHeight: Int((window.frame.height * window.backingScaleFactor).rounded()))
+    try SnapshotLifetime.probe?.didPlace(hosting, window)
+    try SnapshotD2.current?.bind(hosting, window)
+    return try SnapshotReadiness.capture(hosting: hosting, window: window, place: place, report: { verified in
+        SnapshotFamilyScope.current?.evidence.receive(verified)
+    }) {
+        removeAllLayerAnimations(window.contentView!.layer!)
+    }
 }
 
 /// Removes every CA animation from `layer` and all its descendants (SNAPSHOT-DARK-OFFSCREEN amendment 1).
@@ -159,45 +164,57 @@ struct WindowCaptureError: Error, CustomStringConvertible {
 /// on-screen window and shows nothing on screen. Throws instead of returning a blank, partial or wrong-size image.
 /// Copy in tools/harness/HarnessKit.swift (the harness cannot compile test-target files); keep the two in step.
 /// The harness copy keeps the plain waitUntilExit (harness not rebuilt in INTERNAL-LEFTOVERS).
-func captureWindowPNG(windowNumber: Int, pixelWidth: Int, pixelHeight: Int) throws -> Data {
+func captureWindowPNG(
+    windowNumber: Int, pixelWidth: Int, pixelHeight: Int, previous: SnapshotReadiness.ValidatedSample? = nil
+) throws -> Data {
     guard CGPreflightScreenCaptureAccess() else {
         throw WindowCaptureError(description: "Screen Recording permission is missing for the app that started this run "
             + "(Terminal, iTerm, Xcode, ...). Turn it on in System Settings > Privacy & Security > "
             + "Screen & System Audio Recording, quit and reopen that app, then run again.")
     }
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("md-wincap-\(UUID().uuidString).png")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    proc.arguments = ["-x", "-l", String(windowNumber), tmp.path]
-    let output = Pipe()
-    proc.standardOutput = output
-    proc.standardError = output
-    let done = DispatchSemaphore(value: 0); proc.terminationHandler = { _ in done.signal() }
-    do { try proc.run() } catch {
-        throw WindowCaptureError(description: "cannot launch /usr/sbin/screencapture: \(error)")
+    return try BatteryEnginePaths.withCapture { tmp, read in
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        proc.arguments = ["-x", "-l", String(windowNumber), tmp.path]
+        let request = try SnapshotD2.begin(proc, windowNumber: windowNumber, destination: tmp)
+        let output = Pipe()
+        proc.standardOutput = output
+        proc.standardError = output
+        let done = DispatchSemaphore(value: 0); proc.terminationHandler = { _ in done.signal() }
+        do { try proc.run() } catch {
+            throw WindowCaptureError(description: "cannot launch /usr/sbin/screencapture: \(error)")
+        }
+        if done.wait(timeout: .now() + 20) == .timedOut {
+            proc.terminate(); _ = done.wait(timeout: .now() + 2)
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+            throw WindowCaptureError(description: "screencapture -l \(windowNumber) did not exit within 20 s")
+        }
+        let toolText = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard proc.terminationStatus == 0 else {
+            throw WindowCaptureError(description: "screencapture -l \(windowNumber) exited \(proc.terminationStatus): \(toolText)")
+        }
+        guard let png = try read() else {
+            throw WindowCaptureError(description: "screencapture -l \(windowNumber) wrote no readable image")
+        }
+        try SnapshotD2.end(request, process: proc, bytes: png)
+        // Reuse only the successful decode and blank-image check. Always return the fresh read.
+        if let previous, previous.window == windowNumber, previous.width == pixelWidth,
+           previous.height == pixelHeight, previous.bytes == png {
+            return png
+        }
+        guard let image = NSBitmapImageRep(data: png)?.cgImage else {
+            throw WindowCaptureError(description: "screencapture -l \(windowNumber) wrote no readable image")
+        }
+        guard abs(image.width - pixelWidth) <= 1, abs(image.height - pixelHeight) <= 1 else {
+            throw WindowCaptureError(description: "capture of window \(windowNumber) is \(image.width)x\(image.height) px, "
+                + "the window is \(pixelWidth)x\(pixelHeight) px")
+        }
+        guard !cgImageIsUniform(image) else {
+            throw WindowCaptureError(description: "capture of window \(windowNumber) is one flat colour (blank)")
+        }
+        return png
     }
-    if done.wait(timeout: .now() + 20) == .timedOut {
-        proc.terminate(); _ = done.wait(timeout: .now() + 2)
-        if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
-        throw WindowCaptureError(description: "screencapture -l \(windowNumber) did not exit within 20 s")
-    }
-    let toolText = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-    guard proc.terminationStatus == 0 else {
-        throw WindowCaptureError(description: "screencapture -l \(windowNumber) exited \(proc.terminationStatus): \(toolText)")
-    }
-    guard let png = try? Data(contentsOf: tmp), let image = NSBitmapImageRep(data: png)?.cgImage else {
-        throw WindowCaptureError(description: "screencapture -l \(windowNumber) wrote no readable image")
-    }
-    guard abs(image.width - pixelWidth) <= 1, abs(image.height - pixelHeight) <= 1 else {
-        throw WindowCaptureError(description: "capture of window \(windowNumber) is \(image.width)x\(image.height) px, "
-            + "the window is \(pixelWidth)x\(pixelHeight) px")
-    }
-    guard !cgImageIsUniform(image) else {
-        throw WindowCaptureError(description: "capture of window \(windowNumber) is one flat colour (blank)")
-    }
-    return png
 }
 
 /// True when every pixel of `image` has the same RGBA value, i.e. a blank capture. The whole image is drawn into an
@@ -227,39 +244,134 @@ func cgImageIsUniform(_ image: CGImage) -> Bool {
 @MainActor
 final class SnapshotRun {
     let out: URL
+    var contentInputs: SnapshotContentInputs?
     private var rows: [String] = []
+    let writtenPNGs = SnapshotRunPNGs()
     private var renderSeconds = 0.0
-    /// First render or write failure of this run (D5): later states are skipped and `finish()` throws, so no
+    /// First setup, render or write failure of this run (D5): later states are skipped and `finish()` throws, so no
     /// rendered.tsv is written and snapshots.sh stops with exit 70 instead of comparing a broken run.
     private var stopReason: String?
 
+    private var runReadiness: String? {
+        SnapshotFixtureReadiness.current ?? (SnapshotFamilyScope.current == nil ? nil : contentInputs?.readiness)
+    }
+
+    var familyCandidateStopReason: String? {
+        guard SnapshotFamilyScope.current != nil,
+              runReadiness == "candidate" else { return nil }
+        return stopReason
+    }
+
+    func finishAfterCleanup(_ cleanup: () throws -> Void, report: (String) -> Void = { print($0) }) throws {
+        do {
+            try cleanup()
+        } catch {
+            guard stopReason != nil else { throw error }
+            report("SNAPSHOT-CLEANUP secondary: \(error)")
+        }
+        try finish()
+    }
+
+    func finishIfCandidateStopped() throws {
+        guard stopReason != nil, runReadiness == "candidate" else { return }
+        try finish()
+    }
+
+    func snap<Fixture, Content: View>(_ base: String, _ mode: String, width: CGFloat,
+                                     control: () -> Fixture, prepare: (SnapshotFixtureCleanup) throws -> Fixture,
+                                     @ViewBuilder content: (Fixture) -> Content) {
+        let state = "\(base)-\(mode)"
+        let worker = BatteryWorkerStage.current
+        if let worker {
+            do { try worker.admit(self, state: state) }
+            catch {
+                worker.failed(error)
+                if stopReason == nil { stopReason = "\(state): \(error)" }
+                Issue.record("\(state): snapshot failed, run stopped: \(error)")
+                return
+            }
+        } else {
+            if let scope = SnapshotFamilyScope.current {
+                scope.evidence.selectionTrace?.offer(state)
+                guard SnapshotFamilyScope.selects(state, only: scope.state), stopReason == nil else { return }
+                do {
+                    try scope.admit(self, state: state)
+                    if let trace = scope.evidence.selectionTrace {
+                        trace.admitted(state)
+                        return
+                    }
+                }
+                catch {
+                    stopReason = "\(state): \(error)"
+                    Issue.record("\(state): snapshot failed, run stopped: \(error)")
+                    return
+                }
+            } else {
+                guard SnapshotEnv.selects(state, patterns: SnapshotEnv.onlyPatterns) else { return }   // SNAPSHOT-FILTER: skipped before the view is built
+            }
+        }
+        guard stopReason == nil else { return }
+        let readiness = runReadiness
+        let inputs = readiness == "candidate" ? contentInputs : nil
+        defer { inputs?.leave() }
+        SnapshotLifetime.withAppearance(mode, readiness: readiness) {
+            let cur = out.appendingPathComponent("current/\(state).png")
+            do {
+                try BatteryWorkerBoundary.withFixture(worker) { cleanup in
+                    try inputs?.enter(state)
+                    let fixture: Fixture? = readiness == "candidate" ? .some(try prepare(cleanup)) : nil
+                    defer { withExtendedLifetime(fixture) {} }
+                    let t0 = Date()
+                    let png = try SnapshotReadiness.withState(state, modeValue: readiness) {
+                        if let worker {
+                            return try renderSnapshotPNG(width: width) {
+                                BatteryWorkerBody(stage: worker, content: content(fixture ?? control()))
+                            }
+                        }
+                        if let scope = SnapshotFamilyScope.current {
+                            return try renderSnapshotPNG(width: width) {
+                                SnapshotFamilyBody(scope: scope, content: content(fixture ?? control()))
+                            }
+                        }
+                        return try renderSnapshotPNG(width: width) { content(fixture ?? control()) }
+                    }
+                    renderSeconds += Date().timeIntervalSince(t0)
+                    if readiness == "candidate" { SnapshotLifetime.probe?.willWrite() }
+                    if let worker { try worker.write(png, to: cur) }
+                    else if let scope = SnapshotFamilyScope.current { try scope.publish(self, to: cur, png: png) }
+                    else { try writtenPNGs.write(png, to: cur) }
+                }
+            } catch {
+                stopReason = "\(state): \(error)"
+                Issue.record("\(state): snapshot failed, run stopped: \(error)")
+                return
+            }
+            rows.append("\(state)\tok")
+        }
+    }
+
     init(out: URL) throws {
         self.out = out
-        try FileManager.default.createDirectory(at: out.appendingPathComponent("current"), withIntermediateDirectories: true)
+        if let worker = BatteryWorkerStage.current {
+            try worker.attach(self)
+        } else {
+            try FileManager.default.createDirectory(at: out.appendingPathComponent("current"), withIntermediateDirectories: true)
+        }
     }
 
     func snap<Content: View>(_ base: String, _ mode: String, width: CGFloat, @ViewBuilder content: () -> Content) {
-        let state = "\(base)-\(mode)"
-        guard SnapshotEnv.selects(state, patterns: SnapshotEnv.onlyPatterns) else { return }   // SNAPSHOT-FILTER: skipped before the view is built
-        guard stopReason == nil else { return }
-        let previous = NSApplication.shared.appearance
-        NSApplication.shared.appearance = NSAppearance(named: mode == "dark" ? .darkAqua : .aqua)
-        defer { NSApplication.shared.appearance = previous }
-        let cur = out.appendingPathComponent("current/\(state).png")
-        let t0 = Date()
-        do {
-            let png = try renderSnapshotPNG(width: width, content: content)
-            renderSeconds += Date().timeIntervalSince(t0)
-            try png.write(to: cur, options: .atomic)
-        } catch {
-            stopReason = "\(state): \(error)"
-            Issue.record("\(state): snapshot failed, run stopped: \(error)")
-            return
-        }
-        rows.append("\(state)\tok")
+        snap(base, mode, width: width, control: { () }, prepare: { _ in () }) { _ in content() }
     }
 
     func finish() throws {
+        if let worker = BatteryWorkerStage.current {
+            try worker.finish(self, rows: rows, renderSeconds: renderSeconds, stopReason: stopReason)
+            return
+        }
+        if let scope = SnapshotFamilyScope.current {
+            try scope.finish(self, rows: rows, renderSeconds: renderSeconds, stopReason: stopReason)
+            return
+        }
         if let stopReason {
             try? FileManager.default.removeItem(at: out.appendingPathComponent("current"))   // D11: no half-set of PNGs
             throw WindowCaptureError(description: "snapshot run stopped at \(stopReason); rendered.tsv not written")
@@ -277,6 +389,8 @@ final class SnapshotRun {
 extension SerialTests.SnapshotTests {
     /// Fails loudly if the scroller pin stops working (content-iphone-logs changes with the scroller style).
     @Test @MainActor func scrollerStyleIsOverlay() throws {
+        let restoreScroller = SnapshotContentInputs.saveScroller()
+        defer { restoreScroller() }
         SnapshotEnv.pinOverlayScrollers()
         #expect(NSScroller.preferredScrollerStyle == .overlay, "scroller pin did not take effect in this process")
     }

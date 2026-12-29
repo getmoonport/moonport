@@ -146,6 +146,13 @@ enum DS3Shadow {
     }
 }
 
+struct DS3RailMarker: Shape {
+    func path(in rect: CGRect) -> Path {
+        // Materialize the rounded outline before filling to stabilize antialiasing at the thin edges.
+        Path(RoundedRectangle(cornerRadius: 1).path(in: rect).cgPath)
+    }
+}
+
 enum DS3Motion {
     static let press: Animation = .spring(response: 0.45, dampingFraction: 0.55)
     static let pressScale: CGFloat = 0.94

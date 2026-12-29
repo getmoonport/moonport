@@ -402,7 +402,7 @@ struct SocTemperatureGauge: View {
         }
         .frame(width: width, height: 4, alignment: .leading)
         .overlay(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 1)
+            DS3RailMarker()
                 .fill(DS3.ink)
                 .frame(width: 2, height: 10)
                 .background(RoundedRectangle(cornerRadius: 2).fill(DS3.glassStrong).frame(width: 4, height: 12))

@@ -18,7 +18,7 @@ import SwiftUI
 @MainActor
 @Observable
 final class AdviceActionDispatch {
-    let model: AppModel
+    @ObservationIgnored private(set) weak var model: AppModel?
 
     init(model: AppModel) {
         self.model = model
@@ -69,6 +69,7 @@ final class AdviceActionDispatch {
     }
 
     func handle(_ action: AdviceAction, id: String) {
+        guard let model else { return }
         // A failure message must not outlive the row/capsule it referred to: any new
         // action press clears it.
         trashError = nil
@@ -89,12 +90,13 @@ final class AdviceActionDispatch {
     /// opens the confirm. 0 items: nothing opens (the Trash is already empty; the next count removes the row).
     /// No answer (Automation declined): the confirm opens with the count-free sentence.
     func requestEmptyTrash(id: String) {
+        guard model != nil else { return }
         trashError = nil
         trashErrorPane = nil
         guard !trashCounting, !trashEmptying else { return }
         trashCounting = true
         AdviceActionRunner.countTrashItems { [weak self] n in
-            guard let self else { return }
+            guard let self, self.model != nil else { return }
             self.trashCounting = false
             if n == 0 { return }
             self.trashItemCount = n
@@ -113,14 +115,14 @@ final class AdviceActionDispatch {
     func applyFixtureCounting() { trashCounting = true }
 
     func confirmEmptyTrash() {
-        guard !trashEmptying else { return }
+        guard model != nil, !trashEmptying else { return }
         let id = trashTargetID
         // Take our own dialog down BEFORE the call: it must never sit on screen
         // while Finder puts up its own confirmation (finding A5).
         showTrashConfirm = false
         trashEmptying = true
         AdviceActionRunner.emptyTrash { [weak self] outcome in
-            guard let self else { return }
+            guard let self, let model = self.model else { return }
             self.trashEmptying = false
             self.trashTargetID = nil
             switch outcome {
@@ -128,8 +130,8 @@ final class AdviceActionDispatch {
                 if let id { self.completedAdviceIDs.insert(Self.adviceKey(id)) }
                 self.trashError = nil
                 self.trashErrorPane = nil
-                self.model.storage.trashWasEmptied()
-                self.model.requestDiskRead()   // IDLE-WORK-TRIM R2
+                model.storage.trashWasEmptied()
+                model.requestDiskRead()   // IDLE-WORK-TRIM R2
             case .cancelled:
                 // Backing out is not a failure: leave the plate on its verb, say nothing.
                 self.trashError = nil
@@ -165,6 +167,7 @@ final class AdviceActionDispatch {
     }
 
     func busy(for action: AdviceAction?) -> Bool {
+        guard let model else { return false }
         switch action {
         case .enableFirewall: return model.security.firewallApplying
         case .enableGatekeeper: return model.security.gatekeeperApplying
@@ -193,7 +196,8 @@ private struct AdviceActionDialogs: ViewModifier {
                 get: { dispatch.showFirewallConfirm },
                 set: { dispatch.showFirewallConfirm = $0 }
             )) {
-                Button(L.adviceFirewallConfirmButton) { dispatch.model.security.enableNow(.firewall) }
+                Button(L.adviceFirewallConfirmButton) { dispatch.model?.security.enableNow(.firewall) }
+                    .accessibilityLabel(L.adviceFirewallConfirmButton)
                 Button(L.adviceCancel, role: .cancel) {}
             } message: {
                 Text(L.adviceFirewallConfirmMessage)

@@ -18,7 +18,7 @@ final class NotificationCenterClient: NSObject, UNUserNotificationCenterDelegate
         get { fixtureStatusOverride ?? (VisualFixture.isRequested ? .authorized : nil) }
         set { fixtureStatusOverride = newValue }
     }
-    private static var fixtureStatusOverride: NotificationAuthorization?
+    private(set) static var fixtureStatusOverride: NotificationAuthorization?
 
     /// Set by AppModel.start(): banner allowed iff the app is "paused" (not frontmost with a visible window).
     var shouldPresentBanner: () -> Bool = { true }
