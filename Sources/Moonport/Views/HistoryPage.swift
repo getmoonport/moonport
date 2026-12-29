@@ -96,10 +96,12 @@ struct HistoryCardView: View {
     /// true after the first Chart | Table switch: the entering block then plays its entrance (D16).
     @State private var switched = false
     private let initialHover: Int?
+    private let tooltipSurfaceFrame: HistoryTooltipSurfaceFrame?
 
     init(model: AppModel, router: NavigationRouter, narrow: Bool,
          initialMetric: HistoryMetric = .disk, initialRange: HistoryRange = .month,
-         initialView: HistoryViewMode = .chart, initialShowAll: Bool = false, initialHover: Int? = nil) {
+         initialView: HistoryViewMode = .chart, initialShowAll: Bool = false, initialHover: Int? = nil,
+         tooltipSurfaceFrame: HistoryTooltipSurfaceFrame? = nil) {
         self.model = model
         self.router = router
         self.narrow = narrow
@@ -108,6 +110,7 @@ struct HistoryCardView: View {
         _view = State(initialValue: initialView)
         _showAll = State(initialValue: initialShowAll)
         self.initialHover = initialHover
+        self.tooltipSurfaceFrame = tooltipSurfaceFrame
     }
 
     var body: some View {
@@ -205,7 +208,7 @@ struct HistoryCardView: View {
     @ViewBuilder private func content(_ m: HistoryPageModel) -> some View {
         switch m.block {
         case .chart(let d):
-            HistoryChart(data: d, initialHover: initialHover)
+            HistoryChart(data: d, initialHover: initialHover, tooltipSurfaceFrame: tooltipSurfaceFrame)
                 .modifier(HistoryBlockEnter(animated: switched))
                 .id(view)
         case .table(let t):
@@ -396,13 +399,20 @@ private struct HistoryBlockEnter: ViewModifier {
 
 // MARK: - Chart
 
+extension EnvironmentValues {
+    @Entry var isolateHistoryPlots: Bool = false
+}
+
 /// Time-based x over the plotted window (`HistoryPageModel.plottedWindow`), DS3 axes, hover rule/point/tooltip as CA layers (`HistoryHoverLayer`).
 private struct HistoryChart: View {
     let data: HistoryChartData
     let initialHover: Int?
+    var tooltipSurfaceFrame: HistoryTooltipSurfaceFrame? = nil
+    @Environment(\.isolateHistoryPlots) private var isolateHistoryPlots
 
     var body: some View {
         let scale = data.yScale
+        let lineWidth: CGFloat = 2.5
         Chart {
             ForEach(data.points) { p in
                 // The area ends at the domain floor, never 0 (`chart-tooltip-facts`).
@@ -415,7 +425,18 @@ private struct HistoryChart: View {
                 LineMark(x: .value("day", p.date), y: .value("v", p.value))
                     .interpolationMethod(.monotone)
                     .foregroundStyle(DS3.accent)
-                    .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                    .lineStyle(StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
+            }
+        }
+        .chartPlotStyle { plot in
+            if isolateHistoryPlots {
+                // Make room for round caps in the drawing group and cancel the padding for layout.
+                let inset = (lineWidth / 2).rounded(.up)
+                plot.padding(inset)
+                    .drawingGroup(opaque: false, colorMode: .nonLinear)
+                    .padding(-inset)
+            } else {
+                plot
             }
         }
         .chartXScale(domain: data.xDomain)
@@ -445,7 +466,10 @@ private struct HistoryChart: View {
                 }
             }
         }
-        .chartOverlay { proxy in Hover(proxy: proxy, points: data.points, metric: data.metric, initialHover: initialHover) }
+        .chartOverlay { proxy in
+            Hover(proxy: proxy, points: data.points, metric: data.metric, initialHover: initialHover,
+                  tooltipSurfaceFrame: tooltipSurfaceFrame)
+        }
         .frame(height: 246)    // 220 plot + 26 axis strip (History.dc.html:89)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("history-chart")
@@ -464,6 +488,7 @@ private struct HistoryChart: View {
         let points: [HistoryChartPoint]
         let metric: HistoryMetric
         let initialHover: Int?
+        var tooltipSurfaceFrame: HistoryTooltipSurfaceFrame? = nil
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         /// Tooltip strings, formatted only when the points or the metric change (not on every body evaluation).
         @State private var cache = TextCache()
@@ -472,7 +497,8 @@ private struct HistoryChart: View {
             let texts = cache.texts(points: points, metric: metric, language: L10nStore.shared.language)
             GeometryReader { geo in
                 HistoryHoverLayer(frame: frame(geo), texts: texts,
-                                  reduceMotion: reduceMotion, pinnedIndex: initialHover)
+                                  reduceMotion: reduceMotion, pinnedIndex: initialHover,
+                                  tooltipSurfaceFrame: tooltipSurfaceFrame)
             }
         }
 

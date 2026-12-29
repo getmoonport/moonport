@@ -124,7 +124,8 @@ struct BatteryUseCard: View {
     }
 
     private func plot(_ h: BatteryHistoryModel) -> some View {
-        VStack(spacing: 0) {
+        let inspectingBinding = $inspecting
+        return VStack(spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
                 Text(L.batMonthlyAverages).font(.system(size: 12)).foregroundStyle(DS3.muted)
                 Spacer(minLength: 8)
@@ -135,7 +136,7 @@ struct BatteryUseCard: View {
                         .accessibilityHidden(true)
                 }
             }
-            BatteryHistoryChart(model: h, inspectionOverride: inspectionOverride) { inspecting = $0 }
+            BatteryHistoryChart(model: h, inspectionOverride: inspectionOverride) { inspectingBinding.wrappedValue = $0 }
         }
     }
 }

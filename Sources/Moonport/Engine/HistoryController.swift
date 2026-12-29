@@ -103,8 +103,15 @@ final class HistoryController {
         refreshing = false
     }
 
+    @ObservationIgnored private var displayFileURL: URL?
+
     /// Display path of the history file for the error block («~/Library/Application Support/Moonport/mac_check_state.json»).
-    var filePath: String { (deps.fileURL.path as NSString).abbreviatingWithTildeInPath }
+    var filePath: String { ((displayFileURL ?? deps.fileURL).path as NSString).abbreviatingWithTildeInPath }
+
+    func useFixtureFilePath() {
+        displayFileURL = AppInfo.supportFolderURL.appendingPathComponent(
+            deps.fileURL.lastPathComponent, isDirectory: false)
+    }
 
     // MARK: - History restart notice (HISTORY-UNREADABLE-NOTICE)
 
