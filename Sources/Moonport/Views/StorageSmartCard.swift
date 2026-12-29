@@ -185,10 +185,11 @@ struct StorageSmartCard: View {
                     .frame(width: min(singleColumn ? 370 : 560, width - 8))
                     .id(Self.menuAnchor)
                     .transition(.opacity)
-                    .task {
+                    .task { [weak ui = ui, proxy] in
+                        guard let proxy else { return }
                         await Task.yield()
-                        guard !Task.isCancelled, ui.selection.pickerOpen else { return }
-                        proxy?.scrollTo(Self.menuAnchor)
+                        guard !Task.isCancelled, ui?.selection.pickerOpen == true else { return }
+                        proxy.scrollTo(Self.menuAnchor)
                     }
             }
         }

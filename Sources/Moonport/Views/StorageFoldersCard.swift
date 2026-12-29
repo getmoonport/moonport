@@ -192,6 +192,7 @@ struct StorageFoldersCard: View {
               controller.trashPhase != .refreshing else { return }
         let serial = ui.router.navigationSerial
         focusTask?.cancel()
+        guard panel.focus != nil else { return }
         focusTask = Task { @MainActor in
             await Task.yield()
             guard !Task.isCancelled, disclosure.revision == nil, ui.router.navigationSerial == serial, segment == .home,

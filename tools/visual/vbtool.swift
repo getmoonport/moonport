@@ -609,12 +609,33 @@ func cmdSheet(_ args: [String]) {
         let titleH: CGFloat = 30
         let rowH = tileH + labelH + margin
         let sheetW = margin * 4 + tileW * 3
-        let sheetH = titleH + margin + CGFloat(max(rows.count, 1)) * rowH + margin
+        let rawStrip = opts["strip-start"] != nil || opts["strip-count"] != nil
+        let selected: ArraySlice<[String]>
+        let heading: Bool, bottom: Bool
+        if rawStrip {
+            guard let startText = opts["strip-start"]?.first, let start = Int(startText),
+                  let countText = opts["strip-count"]?.first, let count = Int(countText),
+                  start >= 0, start <= rows.count, (1...16).contains(count), count <= rows.count - start,
+                  rows[start..<start + count].allSatisfy({ $0.count == 9 }) else {
+                throw LoadError.cgError("invalid sheet strip")
+            }
+            selected = rows[start..<start + count]
+            heading = start == 0
+            bottom = start + count == rows.count
+        } else {
+            selected = rows[...]
+            heading = true
+            bottom = true
+        }
+        let top = heading ? titleH + margin : 0
+        let sheetH = top + CGFloat(max(selected.count, 1)) * rowH + (bottom ? margin : 0)
 
         let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue |
+            (rawStrip ? CGBitmapInfo.byteOrder32Big.rawValue : 0)
         guard let ctx = CGContext(
-            data: nil, width: Int(sheetW), height: Int(sheetH), bitsPerComponent: 8, bytesPerRow: 0,
-            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            data: nil, width: Int(sheetW), height: Int(sheetH), bitsPerComponent: 8,
+            bytesPerRow: rawStrip ? Int(sheetW) * 4 : 0, space: cs, bitmapInfo: bitmapInfo
         ) else { throw LoadError.cgError("cannot create sheet context") }
 
         ctx.setFillColor(CGColor(gray: 1, alpha: 1))
@@ -626,11 +647,13 @@ func cmdSheet(_ args: [String]) {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
 
-        NSAttributedString(string: title, attributes: [.font: NSFont.boldSystemFont(ofSize: 16)])
-            .draw(at: CGPoint(x: margin, y: 6))
+        if heading {
+            NSAttributedString(string: title, attributes: [.font: NSFont.boldSystemFont(ofSize: 16)])
+                .draw(at: CGPoint(x: margin, y: 6))
+        }
 
-        var y = titleH + margin
-        for row in rows {
+        var y = top
+        for row in selected {
             guard row.count >= 8 else { continue }
             let state = row[0], alpha = row[1], holePx = row[2], regions = row[4]
             let diffPct = row[5], threshold = row[6], verdict = row[7]
@@ -639,12 +662,29 @@ func cmdSheet(_ args: [String]) {
             NSAttributedString(string: label, attributes: [.font: NSFont.systemFont(ofSize: 12)])
                 .draw(at: CGPoint(x: margin, y: y))
             let tileY = y + labelH
-            drawTile(ctx: ctx, path: "\(refDir)/\(state).png", rect: CGRect(x: margin, y: tileY, width: tileW, height: tileH), missingText: "no reference")
-            drawTile(ctx: ctx, path: "\(normDir)/\(state).png", rect: CGRect(x: margin * 2 + tileW, y: tileY, width: tileW, height: tileH), missingText: "no reference")
-            drawTile(ctx: ctx, path: "\(diffDir)/\(state).png", rect: CGRect(x: margin * 3 + tileW * 2, y: tileY, width: tileW, height: tileH), missingText: "size changed")
+            autoreleasepool {
+                drawTile(ctx: ctx, path: "\(refDir)/\(state).png", rect: CGRect(x: margin, y: tileY, width: tileW, height: tileH), missingText: "no reference")
+            }
+            autoreleasepool {
+                drawTile(ctx: ctx, path: "\(normDir)/\(state).png", rect: CGRect(x: margin * 2 + tileW, y: tileY, width: tileW, height: tileH), missingText: "no reference")
+            }
+            autoreleasepool {
+                drawTile(ctx: ctx, path: "\(diffDir)/\(state).png", rect: CGRect(x: margin * 3 + tileW * 2, y: tileY, width: tileW, height: tileH), missingText: "size changed")
+            }
             y += rowH
         }
         NSGraphicsContext.restoreGraphicsState()
+
+        if rawStrip {
+            guard let bytes = ctx.data, ctx.bytesPerRow == Int(sheetW) * 4 else {
+                throw LoadError.cgError("cannot read sheet strip")
+            }
+            let data = Data(bytesNoCopy: bytes, count: ctx.bytesPerRow * ctx.height, deallocator: .none)
+            try withExtendedLifetime(ctx) {
+                try data.write(to: URL(fileURLWithPath: outPath), options: .withoutOverwriting)
+            }
+            exit(0)
+        }
 
         guard let outImg = ctx.makeImage() else { throw LoadError.cgError("cannot render sheet") }
         try writePNG(outImg, to: URL(fileURLWithPath: outPath))

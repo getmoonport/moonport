@@ -214,7 +214,7 @@ struct StorageRail: View {
             .overlay {
                 if let marker {
                     GeometryReader { g in
-                        RoundedRectangle(cornerRadius: 1).fill(pal.inkSoft)
+                        DS3RailMarker().fill(pal.inkSoft)
                             .frame(width: 2, height: 12)
                             .background(BatteryPalette.solid, in: RoundedRectangle(cornerRadius: 2).inset(by: -1))
                             .position(x: max(1, min(g.size.width - 1, g.size.width * marker)), y: height / 2)

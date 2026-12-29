@@ -274,7 +274,7 @@ final class AppModel {
     private func commitReportText(_ input: ReportSummaryInput) {
         let language = L10nStore.shared.language
         let text = ReportWriter.render(input, language: language)
-        do { try ReportWriter.write(text: text, to: reportURL) }
+        do { try ReportWriter.write(text: text, to: reportFileURL) }
         catch { lastError = L.errorReportWriteFailed(error.localizedDescription) }
         reportText = text
         lastReportRender = (input, language)
@@ -360,7 +360,40 @@ final class AppModel {
     /// last successful collect(). Drives the "updated HH:MM" staleness caption.
     var reportUpdatedAt: Date? = nil
 
-    var reportURL: URL                // fixed file path
+    private(set) var reportFileURL: URL
+    @ObservationIgnored private var reportDisplayURL: URL?
+    var reportURL: URL {
+        get { reportDisplayURL ?? reportFileURL }
+        set { reportFileURL = newValue }
+    }
+
+    func useFixtureReportPath() {
+        let support = AppInfo.supportFolderURL
+        var displayFolder = support
+        if let fixed = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"], fixed.hasPrefix("/") {
+            let fixedHome = URL(fileURLWithPath: fixed, isDirectory: true)
+            let effectiveHome = FileManager.default.homeDirectoryForCurrentUser
+            let canonicalHome = effectiveHome.standardizedFileURL.resolvingSymlinksInPath().path
+            if fixedHome.standardizedFileURL.resolvingSymlinksInPath().path == canonicalHome {
+                // Foundation can spell the same home differently in the support URL.
+                var components = [support.lastPathComponent]
+                var parent = support.deletingLastPathComponent()
+                while parent.path != "/" {
+                    if parent.standardizedFileURL.resolvingSymlinksInPath().path == canonicalHome {
+                        displayFolder = components.reversed().reduce(fixedHome) {
+                            $0.appendingPathComponent($1, isDirectory: true)
+                        }
+                        break
+                    }
+                    components.append(parent.lastPathComponent)
+                    parent.deleteLastPathComponent()
+                }
+            }
+        }
+        reportDisplayURL = displayFolder.appendingPathComponent(
+            reportFileURL.lastPathComponent, isDirectory: false)
+    }
+
     var isCollectingReport: Bool
     var lastError: String?
 
@@ -473,7 +506,7 @@ final class AppModel {
         lastError = nil
 
         let url = dataDirectory.map { $0.appendingPathComponent("mac_report.txt") } ?? Self.defaultReportURL()
-        reportURL = url
+        reportFileURL = url
         // ARCH-MODEL-SPLIT: controllers are built before `self` is usable; `link` is pointed at `self` last.
         let link = self.link
         reportHost = ReportHost(
@@ -870,10 +903,10 @@ final class AppModel {
     /// before the first collect() is kicked off.
     private func loadCachedReportFromDisk() {
         guard reportText == nil else { return }
-        guard let text = try? String(contentsOf: reportURL, encoding: .utf8),
+        guard let text = try? String(contentsOf: reportFileURL, encoding: .utf8),
               !text.isEmpty else { return }
         reportText = text
-        reportUpdatedAt = try? reportURL.resourceValues(
+        reportUpdatedAt = try? reportFileURL.resourceValues(
             forKeys: [.contentModificationDateKey]).contentModificationDate
     }
 

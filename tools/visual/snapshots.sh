@@ -1,7 +1,7 @@
 #!/bin/bash
-# tools/visual/snapshots.sh — offscreen snapshot suite (HARNESS-REDESIGN-RETARGET).
-# Renders every state of Tests/MoonportTests/ContentSnapshotTests.swift (dark + light) in the SwiftPM test process,
-# compares each PNG with Tests/Snapshots/<state>.png (`vbtool snap-compare`, built -O) and writes a run directory.
+# tools/visual/snapshots.sh — offscreen snapshot suite.
+# Renders dark and light states in isolated SwiftPM workers using the frozen order,
+# compares each PNG with Tests/Snapshots/<state>.png and writes a run directory.
 #
 #   tools/visual/snapshots.sh [--out DIR] [--process-name MoonportTests.NAME] [--only PATTERN ...]
 #   tools/visual/snapshots.sh --bless RUN_DIR [STATE ...] [--allow-dirty]
@@ -145,143 +145,47 @@ fi
 # ---------------------------------------------------------------------------
 # run
 # ---------------------------------------------------------------------------
+umask 077
 [ -n "$OUT" ] || OUT="$ROOT/tools/visual/out/snap-$(date +%Y%m%d-%H%M%S)"
-if [ -e "$OUT" ]; then echo "output directory already exists: $OUT" >&2; exit 64; fi
-mkdir -p "$OUT/.bin" || exit 70
-OUT="$(cd "$OUT" && pwd)"
-"$ROOT/tools/keep-latest.sh" --exclude "$OUT" "$ROOT/tools/visual/out" '^snap-[0-9]{8}-[0-9]{6}$' 5 > "$OUT/prune.log" 2>&1 || true   # NIGHT-STANDING-JOBS retention
+case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
+PYTHON=/usr/bin/python3
+DRIVER="$ROOT/tools/visual/snapshot_default.py"
+if [ -e "$OUT" ] || [ -L "$OUT" ]; then echo "output directory already exists: $OUT" >&2; exit 64; fi
+OUT="$(cd "$ROOT" && "$PYTHON" -IB -c 'import runpy, sys; sys.exit(runpy.run_path(sys.argv[1])["prepare_output"](sys.argv[2]))' "$DRIVER" "$OUT")"
+rc=$?
+case "$rc" in 0) ;; 64) exit 64 ;; *) exit 70 ;; esac
+"$ROOT/tools/keep-latest.sh" --exclude "$OUT" "$ROOT/tools/visual/out" '^snap-[0-9]{8}-[0-9]{6}$' 5 > "$OUT/prune.log" 2>&1 || true
 
-VBTOOL="$OUT/.bin/vbtool"
-if ! swiftc -O -o "$VBTOOL" "$ROOT/tools/visual/vbtool.swift" -framework AppKit >"$OUT/vbtool-build.log" 2>&1; then
+VISUAL="$ROOT/tools/visual"
+if ! (cd "$ROOT" && /usr/bin/xcrun swift build --build-tests) > "$OUT/build.log" 2>&1; then
+  echo "ERROR: swift build --build-tests failed" >&2; tail -20 "$OUT/build.log" >&2; exit 70
+fi
+if ! /usr/bin/xcrun swiftc -O -o "$OUT/.bin/vbtool" "$VISUAL/vbtool.swift" -framework AppKit > "$OUT/vbtool-build.log" 2>&1; then
   echo "ERROR: vbtool compile failed" >&2; tail -20 "$OUT/vbtool-build.log" >&2; exit 70
 fi
-
-SCREEN_LINE="$("$VBTOOL" screen)"
-SCALE="$(echo "$SCREEN_LINE" | awk '{print $3}')"
-if [ "$SCALE" != "2.0" ] && [ "$SCALE" != "2" ]; then
-  echo "main display is ${SCALE}x; references are 2x — make a Retina display the main display" >&2; exit 65
+if ! /usr/bin/xcrun swiftc -O -o "$OUT/.bin/preflight" "$VISUAL/OffscreenPreflight.swift" > "$OUT/preflight-build.log" 2>&1; then
+  echo "ERROR: preflight compile failed" >&2; tail -20 "$OUT/preflight-build.log" >&2; exit 70
+fi
+if ! /usr/bin/xcrun swiftc -O -o "$OUT/.bin/check" "$VISUAL/SnapshotBatteryWorkerCheck.swift" \
+  "$VISUAL/SnapshotBatteryWorkerCheckSelfTest.swift" "$VISUAL/SnapshotBatteryWorkerCheckRegression.swift" > "$OUT/check-build.log" 2>&1; then
+  echo "ERROR: snapshot checker compile failed" >&2; tail -20 "$OUT/check-build.log" >&2; exit 70
 fi
 
-GIT_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD)"
-if [ -n "$(git -C "$ROOT" status --porcelain)" ]; then GIT_COMMIT="${GIT_COMMIT}-dirty"; fi
-# SNAPSHOT-DRIFT-HUNT: formatting pins on the test process's command line (argument domain, in place before any code
-# runs; an in-process pin is too late because Foundation resolves the locale first). They override every host Region
-# setting and reproduce the references: en_US, 12-hour, short date dd.MM.y, default week and number symbols.
-# Keep in step with SnapshotEnv.formattingLocaleIsPinned().
-PIN_ARGS=(
-  -AppleLocale en_US
-  -AppleLanguages '(en-US)'
-  -AppleICUDateFormatStrings '{ 1 = "dd.MM.y"; }'
-  -AppleICUTimeFormatStrings '{ }'
-  -AppleICUForce24HourTime NO
-  -AppleICUForce12HourTime NO
-  -AppleFirstWeekday '{ }'
-  -AppleMinDaysInFirstWeek '{ }'
-  -AppleICUNumberSymbols '{ }'
-)
-# `swift test` cannot pass arguments to the test process, so the script starts what it starts: swiftpm-testing-helper
-# of the active toolchain with the test bundle (SwiftPM's current .build layout).
-SWIFT_BIN="$(xcrun --find swift 2>/dev/null || true)"
-HELPER="${SWIFT_BIN%/bin/swift}/libexec/swift/pm/swiftpm-testing-helper"
-BUNDLE="$ROOT/.build/out/Products/Debug/MoonportTests.xctest/Contents/MacOS/MoonportTests"
-PLAT="$(xcrun --show-sdk-platform-path 2>/dev/null || true)/Developer"
-DATEFMT_GLOBAL="$(defaults read -g AppleICUDateFormatStrings 2>/dev/null | tr -s ' \n' ' ' || true)"
-[ -n "$DATEFMT_GLOBAL" ] || DATEFMT_GLOBAL=unset
-SCROLLBARS_GLOBAL="$(defaults read -g AppleShowScrollBars 2>/dev/null || echo unset)"
-LOCALE_GLOBAL="$(defaults read -g AppleLocale 2>/dev/null || echo unset)"
-XCODEBUILD_V="$(xcodebuild -version 2>/dev/null | head -1 || true)"
+GIT_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD)" || exit 70
+GIT_STATUS="$(git -C "$ROOT" status --porcelain)" || exit 70
+if [ -n "$GIT_STATUS" ]; then GIT_COMMIT="${GIT_COMMIT}-dirty"; fi
+XCODEBUILD_V="$(/usr/bin/xcodebuild -version 2>/dev/null | head -1)"
 [ -n "$XCODEBUILD_V" ] || XCODEBUILD_V="none (CLT only)"
 {
   echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "git_commit: $GIT_COMMIT"
   echo "macos: $(sw_vers -productVersion)"
   echo "xcodebuild_version: $XCODEBUILD_V"
-  echo "swift_version: $(swift --version 2>&1 | head -1)"
-  echo "screen_wh_scale_vx_vy_vw_vh: $SCREEN_LINE"
-  echo "reduce_transparency: $(defaults read com.apple.universalaccess reduceTransparency 2>/dev/null || echo 0)"
-  echo "increase_contrast: $(defaults read com.apple.universalaccess increaseContrast 2>/dev/null || echo 0)"
-  echo "accent_color: $(defaults read -g AppleAccentColor 2>/dev/null || echo multicolor)"
-  echo "scrollbars: WhenScrolling (pinned in-process via argument domain; global=$SCROLLBARS_GLOBAL)"
-  echo "locale: pinned on the test command line: ${PIN_ARGS[*]} (global AppleLocale=$LOCALE_GLOBAL; global AppleICUDateFormatStrings=$DATEFMT_GLOBAL)"
+  echo "swift_version: $(/usr/bin/xcrun swift --version 2>&1 | head -1)"
   echo "process_name: ${PROC_NAME:-swiftpm-testing-helper}"
   echo "rule: channel_tolerance=24 max_changed_pixels=0"
   if [ ${#ONLY[@]} -gt 0 ]; then echo "filter: only ${ONLY[*]}"; else echo "filter: none (full suite)"; fi
-} > "$OUT/build-info.txt"
+} > "$OUT/build-info.txt" || exit 70
 
-# Two steps on purpose: a build failure exits 70 with build.log; the test step must compile nothing (--skip-build).
-if ! (cd "$ROOT" && swift build --build-tests) > "$OUT/build.log" 2>&1; then
-  echo "ERROR: swift build --build-tests failed" >&2; tail -20 "$OUT/build.log" >&2; exit 70
-fi
-
-HOME_BENCH="$ROOT/tools/visual/out/snapshot-home"
-case "$HOME_BENCH" in
-  "$HOME"/Library/*) echo "ERROR: bench home is inside ~/Library: $HOME_BENCH" >&2; exit 70 ;;
-esac
-rm -rf "$HOME_BENCH"; mkdir -p "$HOME_BENCH" || exit 70
-for f in "$HELPER" "$BUNDLE"; do
-  [ -x "$f" ] || { echo "ERROR: not found: $f (SwiftPM or Xcode layout changed; update snapshots.sh)" >&2; exit 70; }
-done
-TEST_EXE="$HELPER"
-if [ -n "$PROC_NAME" ]; then
-  TEST_EXE="$OUT/.bin/$PROC_NAME"
-  ln -s "$HELPER" "$TEST_EXE" || { echo "ERROR: cannot link $TEST_EXE" >&2; exit 70; }
-fi
-
-(cd "$ROOT" || exit 70
- export MACDASH_SNAPSHOTS="$OUT" CFFIXED_USER_HOME="$HOME_BENCH"
- if [ ${#ONLY[@]} -gt 0 ]; then export MACDASH_SNAPSHOTS_ONLY="$(printf '%s\n' "${ONLY[@]}")"; else unset MACDASH_SNAPSHOTS_ONLY; fi
- export DYLD_FRAMEWORK_PATH="$PLAT/Library/Frameworks:$PLAT/Library/PrivateFrameworks" DYLD_LIBRARY_PATH="$PLAT/usr/lib"
- exec -a "$(basename "$TEST_EXE")" "$TEST_EXE" --test-bundle-path "$BUNDLE" --skip-build --filter SnapshotTests "$BUNDLE" \
-   --testing-library swift-testing "${PIN_ARGS[@]}") > "$OUT/swift-test.log" 2>&1
-rc=$?
-
-if ! grep -q '^# complete ' "$OUT/rendered.tsv" 2>/dev/null; then
-  echo "ERROR: no complete rendered.tsv (test rc=$rc)" >&2; tail -30 "$OUT/swift-test.log" >&2; exit 70
-fi
-WANT="$(printf '%s\n' ${ONLY[@]+"${ONLY[@]}"})"; GOT="$(only_lines "$OUT/rendered.tsv")"
-if [ "$WANT" != "$GOT" ]; then
-  echo "ERROR: rendered.tsv records filter '$GOT' but --only was '$WANT': the test did not apply the filter" >&2; exit 70
-fi
-if [ ${#ONLY[@]} -gt 0 ] && grep -q '^# complete 0 states' "$OUT/rendered.tsv"; then
-  echo "ERROR: --only matched no state of the suite: ${ONLY[*]}" >&2; exit 64
-fi
-SCOPE=""
-[ ${#ONLY[@]} -eq 0 ] || SCOPE=" FILTERED only='${ONLY[*]}'"
-CMP_START=$(date +%s)
-"$VBTOOL" snap-compare --out "$OUT" --ref "$REF_DIR" || { echo "ERROR: snap-compare failed" >&2; exit 70; }
-echo "compare_seconds: $(( $(date +%s) - CMP_START ))" >> "$OUT/timing.txt"
-if ! grep -q '^# complete ' "$OUT/results.tsv" 2>/dev/null; then
-  echo "ERROR: no complete results.tsv" >&2; exit 70
-fi
-
-count() { awk -F'\t' -v v="$1" 'NR>1 && $1 !~ /^#/ && $8==v{n++} END{print n+0}' "$OUT/results.tsv"; }
-SAME=$(count same); CHANGED=$(count CHANGED); SIZE=$(count SIZE-CHANGED); NOREF=$(count NO-REF); ORPHAN=$(count ORPHAN-REF)
-TOTAL=$(awk -F'\t' 'NR>1 && $1 !~ /^#/{n++} END{print n+0}' "$OUT/results.tsv")
-[ "$TOTAL" -gt 0 ] || { echo "ERROR: results.tsv has no state rows" >&2; exit 70; }
-# manifest rows without a state in this run (a renamed or removed state whose PNG is already gone);
-# in a filtered run only manifest rows matching the filter count
-awk -F'\t' 'NR==FNR { if (FNR>1 && $1 !~ /^#/) seen[$1]=1; next } FNR>1 && $1 !~ /^#/ && !($1 in seen) { print $1 }' \
-  "$OUT/results.tsv" "$MANIFEST" | while IFS= read -r st; do
-  if [ ${#ONLY[@]} -eq 0 ] || matches_any "$st" "${ONLY[@]}"; then echo "$st"; fi
-done > "$OUT/manifest-orphans.txt"
-MORPHAN=$(wc -l < "$OUT/manifest-orphans.txt" | tr -d ' ')
-while IFS= read -r st; do
-  echo "MANIFEST-ORPHAN: $st (in Tests/Snapshots/manifest.txt, not rendered by the suite)"
-done < "$OUT/manifest-orphans.txt"
-[ ${#ONLY[@]} -eq 0 ] || echo "FILTERED RUN: only states matching ${ONLY[*]}; references outside the filter were not checked. Not a full baseline check."
-if [ "$rc" -ne 0 ] && [ "$SAME" -eq "$TOTAL" ]; then
-  echo "ERROR: swift test failed (rc=$rc) although every state is same" >&2; tail -30 "$OUT/swift-test.log" >&2; exit 70
-fi
-if [ "$((TOTAL - SAME + MORPHAN))" -gt 0 ]; then
-  if [ "$((TOTAL - SAME))" -gt 0 ]; then
-    { head -1 "$OUT/results.tsv"; awk -F'\t' 'NR>1 && $1 !~ /^#/ && $8!="same"' "$OUT/results.tsv"; } > "$OUT/sheet-results.tsv"
-    "$VBTOOL" sheet --results "$OUT/sheet-results.tsv" --ref "$REF_DIR" --norm "$OUT/current" --diff "$OUT/diff" \
-      --title "snapshots $(date '+%Y-%m-%d %H:%M') $GIT_COMMIT$SCOPE" --out "$OUT/contact-sheet.png" \
-      || { echo "ERROR: contact sheet failed" >&2; exit 70; }
-    echo "contact sheet: $OUT/contact-sheet.png"
-  fi
-  echo "SNAPSHOTS:$SCOPE same=$SAME changed=$CHANGED size=$SIZE noref=$NOREF orphan=$ORPHAN morphan=$MORPHAN run=$OUT"
-  exit 2
-fi
-echo "SNAPSHOTS:$SCOPE same=$SAME changed=$CHANGED size=$SIZE noref=$NOREF orphan=$ORPHAN morphan=$MORPHAN run=$OUT"
-exit 0
+cd "$ROOT" || exit 70
+exec "$PYTHON" -IB "$DRIVER" "$OUT" "$PROC_NAME" ${ONLY[@]+"${ONLY[@]}"}

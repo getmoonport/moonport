@@ -115,13 +115,14 @@ private struct SettingsPathRow: View {
     private var displayPath: String { (path as NSString).abbreviatingWithTildeInPath }
 
     private var pathField: some View {
-        Text(displayPath)
+        let display = displayPath
+        return Text(SettingsView.observedPath(display, raw: path))
             .font(.system(size: 12.5, weight: .medium, design: .monospaced))
             .tracking(0.25)
             .foregroundStyle(invalid ? DS3.hotInk : DS3.inkSoft)
             .lineLimit(1)
             .truncationMode(.head)
-            .help(displayPath)
+            .help(display)
             .padding(.horizontal, 10)
             .frame(height: 28)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -201,6 +202,31 @@ private struct SettingsGroup<Content: View>: View {
 }
 
 struct SettingsView: View {
+    // The isolated snapshot rig observes values at their existing consumption sites.
+    enum SnapshotAnimation: String { case relaunch, backup, authorization }
+
+    enum SnapshotEvent {
+        case login(ObjectIdentifier, LoginItem.Status)
+        case notificationRequest(ObjectIdentifier)
+        case notificationCompletion(ObjectIdentifier, NotificationAuthorization)
+        case oldApp(ObjectIdentifier, String?)
+        case animation(ObjectIdentifier, SnapshotAnimation)
+        case version(ObjectIdentifier, String)
+        case path(raw: String, display: String)
+    }
+
+    @MainActor static var snapshotObserver: ((SnapshotEvent) -> Void)?
+
+    @MainActor static func observedPath(_ display: String, raw: String) -> String {
+        snapshotObserver?(.path(raw: raw, display: display))
+        return display
+    }
+
+    private func observedVersion(_ version: String) -> String {
+        Self.snapshotObserver?(.version(ObjectIdentifier(model), version))
+        return version
+    }
+
     @MainActor init(model: AppModel, state: SettingsWindowState, iphone: IPhoneModel? = nil,
          launchLanguage: AppLanguage? = nil, oldApp: LegacyApp.Found? = nil) {
         self.model = model
@@ -256,9 +282,11 @@ struct SettingsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ds3Backdrop(orbs: DS3OrbSpec.settings)
         .onChange(of: store.language) { _, l in
+            Self.snapshotObserver?(.animation(ObjectIdentifier(model), .relaunch))
             withAnimation(rowAnim) { relaunchRowShown = l != launchLanguage }
         }
         .onChange(of: model.claudeBackup) { _, s in
+            Self.snapshotObserver?(.animation(ObjectIdentifier(model), .backup))
             withAnimation(rowAnim) { bannerShown = s == .unreadable }
         }
         .onAppear { refreshLoginStatus(); refreshNotifyStatus(); refreshOldApp() }
@@ -268,11 +296,18 @@ struct SettingsView: View {
     }
 
     private func refreshLoginStatus() {
-        loginStatus = LoginItem.status()
+        let status = LoginItem.status()
+        Self.snapshotObserver?(.login(ObjectIdentifier(model), status))
+        loginStatus = status
     }
 
     private func refreshNotifyStatus() {
-        NotificationCenterClient.shared.status { s in withAnimation(rowAnim) { notifyAuth = s } }
+        Self.snapshotObserver?(.notificationRequest(ObjectIdentifier(model)))
+        NotificationCenterClient.shared.status { s in
+            Self.snapshotObserver?(.notificationCompletion(ObjectIdentifier(model), s))
+            Self.snapshotObserver?(.animation(ObjectIdentifier(model), .authorization))
+            withAnimation(rowAnim) { notifyAuth = s }
+        }
     }
 
     // MARK: Sidebar (`Settings.dc.html:33-49`)
@@ -697,7 +732,7 @@ struct SettingsView: View {
     private var aboutGroup: some View {
         SettingsGroup {
             SettingsRow(label: L.settingsVersionLabel, separator: false) {
-                Text(AppInfo.versionText)
+                Text(observedVersion(AppInfo.versionText))
                     .font(.system(size: 13, weight: .medium, design: .monospaced))
                     .tracking(0.26)
                     .monospacedDigit()
@@ -726,7 +761,9 @@ struct SettingsView: View {
 
     private func refreshOldApp() {
         guard oldAppState == .idle || oldAppState == .trashed else { return }
-        oldApp = LegacyAppActions.oldApp(injected: injectedOldApp)
+        let found = LegacyAppActions.oldApp(injected: injectedOldApp)
+        Self.snapshotObserver?(.oldApp(ObjectIdentifier(model), found?.url.path))
+        oldApp = found
     }
 
     /// Quit the old app when it runs (asked, never forced), then Trash it. The row disappears when it is gone.

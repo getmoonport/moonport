@@ -1,5 +1,5 @@
 // Views/HistoryHoverLayer.swift
-// HISTORY-HOVER-COST: the History chart hover (rule, point, tooltip) as Core Animation layers. Surface and marker are rendered once per appearance/scale by ImageRenderer; the date and value are drawn with Core Text into a CALayer once per sample change; motion is layer animation on the render server (gpu-per-frame).
+// HISTORY-HOVER-COST: the History chart hover (rule, point, tooltip) as Core Animation layers. Surface and marker images are cached; the date and value are drawn with Core Text into a CALayer once per sample change; motion is layer animation on the render server (gpu-per-frame).
 
 import SwiftUI
 import AppKit
@@ -62,19 +62,22 @@ struct HistoryHoverLayer: NSViewRepresentable {
     /// Shows this sample without a pointer: the snapshot pin (History) or the keyboard selection (Battery). A change of
     /// value is an input like a pointer move (last input wins); nil hides unless the pointer is over the chart.
     let pinnedIndex: Int?
+    var tooltipSurfaceFrame: HistoryTooltipSurfaceFrame? = nil
     /// Called (on the next run-loop turn) whenever the shown sample changes.
     var onHoverChange: ((Int?) -> Void)?
 
     func makeNSView(context: Context) -> HistoryHoverView {
         let v = HistoryHoverView()
         v.onHoverChange = onHoverChange
-        v.update(frame: frame, texts: texts, reduceMotion: reduceMotion, pinnedIndex: pinnedIndex)
+        v.update(frame: frame, texts: texts, reduceMotion: reduceMotion, pinnedIndex: pinnedIndex,
+                 tooltipSurfaceFrame: tooltipSurfaceFrame)
         return v
     }
 
     func updateNSView(_ nsView: HistoryHoverView, context: Context) {
         nsView.onHoverChange = onHoverChange
-        nsView.update(frame: frame, texts: texts, reduceMotion: reduceMotion, pinnedIndex: pinnedIndex)
+        nsView.update(frame: frame, texts: texts, reduceMotion: reduceMotion, pinnedIndex: pinnedIndex,
+                      tooltipSurfaceFrame: tooltipSurfaceFrame)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: HistoryHoverView, context: Context) -> CGSize? {
@@ -88,17 +91,122 @@ struct HistoryHoverLayer: NSViewRepresentable {
 
 // MARK: - Art
 
-/// The SwiftUI views rendered to images, with appearance-resolved colours (`ImageRenderer` does not resolve dynamic colours, D5).
+/// Backgrounds available to the pinned History cards in one snapshot draw.
+@MainActor
+final class HistoryTooltipSurfaceFrame {
+    struct Key {
+        let appearance: NSAppearance
+        let palette: HistoryHoverArt.ResolvedPalette
+        let shadows: [CGColor]
+        let width, height, pad, scale: CGFloat
+
+        func matches(_ other: Self) -> Bool {
+            appearance.name == other.appearance.name && appearance.isEqual(other.appearance)
+                && width == other.width && height == other.height && pad == other.pad && scale == other.scale
+                && palette.matches(other.palette) && shadows.count == other.shadows.count
+                && zip(shadows, other.shadows).allSatisfy { CFEqual($0.0, $0.1) }
+        }
+    }
+
+    fileprivate final class Generation {
+        let key: Key
+        let image: CGImage
+
+        init(key: Key, image: CGImage) {
+            self.key = key
+            self.image = image
+        }
+    }
+
+    @MainActor
+    final class Owner {
+        fileprivate var sourceGeneration: Generation?
+        fileprivate weak var selectedGeneration: Generation?
+        fileprivate var revision = 0
+
+        func revoke() {
+            selectedGeneration = nil
+            sourceGeneration = nil
+            revision &+= 1
+        }
+    }
+
+    private struct Entry {
+        weak var generation: Generation?
+    }
+
+    private var entries: [Entry] = []
+    private(set) var isOpen = true
+
+    /// A replacement revokes the owner's previous generation before any lookup or draw.
+    func image(for key: Key, owner: Owner, render: () -> CGImage?) -> CGImage? {
+        guard isOpen else { return nil }
+        owner.revoke()
+        let revision = owner.revision
+        entries.removeAll { $0.generation == nil }
+        if let generation = existingGeneration(for: key) {
+            owner.selectedGeneration = generation
+            return generation.image
+        }
+        guard let image = render(), isOpen, owner.revision == revision else { return nil }
+        // A reentrant request may have published the first complete image during this render.
+        if let generation = existingGeneration(for: key) {
+            owner.selectedGeneration = generation
+            return generation.image
+        }
+        let generation = Generation(key: key, image: image)
+        owner.sourceGeneration = generation
+        owner.selectedGeneration = generation
+        entries.append(Entry(generation: generation))
+        return image
+    }
+
+    func isCurrent(_ key: Key, owner: Owner, image: CGImage?) -> Bool {
+        guard isOpen, let generation = owner.selectedGeneration, let image,
+              generation.image === image, generation.key.matches(key) else { return false }
+        return entries.contains { $0.generation === generation }
+    }
+
+    private func existingGeneration(for key: Key) -> Generation? {
+        entries.first { $0.generation?.key.matches(key) == true }?.generation
+    }
+
+    func finish() {
+        isOpen = false
+        entries.removeAll()
+    }
+}
+
+/// The hover art uses appearance-resolved colours (`ImageRenderer` does not resolve dynamic colours, D5).
 @MainActor
 enum HistoryHoverArt {
     struct Palette {
         let accent, overlay, ink, muted, rimMid, lineStrong: Color
     }
 
+    struct ResolvedPalette {
+        let accent, overlay, ink, muted, rimMid, lineStrong: CGColor
+
+        var colors: Palette {
+            Palette(accent: Color(cgColor: accent), overlay: Color(cgColor: overlay), ink: Color(cgColor: ink),
+                    muted: Color(cgColor: muted), rimMid: Color(cgColor: rimMid), lineStrong: Color(cgColor: lineStrong))
+        }
+
+        func matches(_ other: Self) -> Bool {
+            CFEqual(accent, other.accent) && CFEqual(overlay, other.overlay)
+                && CFEqual(ink, other.ink) && CFEqual(muted, other.muted)
+                && CFEqual(rimMid, other.rimMid) && CFEqual(lineStrong, other.lineStrong)
+        }
+    }
+
     static func palette(for appearance: NSAppearance) -> Palette {
-        func c(_ t: Color) -> Color { Color(cgColor: ds3Resolve(t, in: appearance)) }
-        return Palette(accent: c(DS3.accent), overlay: c(DS3.overlaySolid), ink: c(DS3.ink), muted: c(DS3.muted),
-                       rimMid: c(DS3.rimMid), lineStrong: c(DS3.lineStrong))
+        resolvedPalette(for: appearance).colors
+    }
+
+    static func resolvedPalette(for appearance: NSAppearance) -> ResolvedPalette {
+        func c(_ t: Color) -> CGColor { ds3Resolve(t, in: appearance) }
+        return ResolvedPalette(accent: c(DS3.accent), overlay: c(DS3.overlaySolid), ink: c(DS3.ink), muted: c(DS3.muted),
+                               rimMid: c(DS3.rimMid), lineStrong: c(DS3.lineStrong))
     }
 
     /// The box height is fixed; the width is per data set (`HistoryHoverView.boxWidth`), at most `maxBoxWidth`.
@@ -108,6 +216,9 @@ enum HistoryHoverArt {
     /// The `.pop` shadow (inset 12, offset 18, blur 20) reaches <= 66 pt below the box; 72 keeps the whole blur.
     static let surfacePad: CGFloat = 72
     static let markerSize: CGFloat = 21
+    private static let markerRingSize: CGFloat = 13
+    private static let markerPointSize: CGFloat = 9
+    private static let markerHaloOpacity = 0.22
 
     static func surface(p: Palette, appearance: NSAppearance, width: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -122,11 +233,39 @@ enum HistoryHoverArt {
     /// 9 pt point + 2 pt overlay ring + 6 pt accent .22 halo (History.dc.html:97)
     static func marker(p: Palette) -> some View {
         ZStack {
-            Circle().fill(p.accent.opacity(0.22)).frame(width: 21, height: 21)
-            Circle().fill(p.overlay).frame(width: 13, height: 13)
-            Circle().fill(p.accent).frame(width: 9, height: 9)
+            Circle().fill(p.accent.opacity(markerHaloOpacity)).frame(width: markerSize, height: markerSize)
+            Circle().fill(p.overlay).frame(width: markerRingSize, height: markerRingSize)
+            Circle().fill(p.accent).frame(width: markerPointSize, height: markerPointSize)
         }
         .frame(width: markerSize, height: markerSize)
+    }
+
+    static func renderPinnedMarker(p: ResolvedPalette, scale: CGFloat) -> CGImage? {
+        let side = Int((markerSize * scale).rounded(.up))
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: colorSpace, bitmapInfo: bitmapInfo) else { return nil }
+
+        ctx.clear(CGRect(x: 0, y: 0, width: side, height: side))
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        let center = CGFloat(side) / 2
+        ctx.translateBy(x: center, y: center)
+        ctx.scaleBy(x: scale, y: scale)
+
+        func fillCircle(_ diameter: CGFloat, color: CGColor) {
+            let radius = diameter / 2
+            ctx.setFillColor(color)
+            ctx.fillEllipse(in: CGRect(x: -radius, y: -radius, width: diameter, height: diameter))
+        }
+
+        ctx.setAlpha(CGFloat(markerHaloOpacity))
+        fillCircle(markerSize, color: p.accent)
+        ctx.setAlpha(1)
+        fillCircle(markerRingSize, color: p.overlay)
+        fillCircle(markerPointSize, color: p.accent)
+        return ctx.makeImage()
     }
 
     static func render<V: View>(_ v: V, scale: CGFloat) -> CGImage? {
@@ -270,6 +409,7 @@ final class HistoryHoverView: NSView {
     private var texts: [HistoryHoverText] = []
     private var reduceMotion = false
     private var pinnedIndex: Int?
+    private var tooltipSurfaceFrame: HistoryTooltipSurfaceFrame?
     /// Set while `relayout` rebuilds the session: the intermediate values are not reported, only the final one.
     private var reportsHover = true
     /// The last value handed to the callback: a relayout reports its final value whenever it differs from this.
@@ -290,7 +430,15 @@ final class HistoryHoverView: NSView {
     private var textLayer: HistoryHoverTextLayer?
 
     private var surfaceImage: CGImage?
+    private enum SurfaceCache {
+        case ordinary
+        case candidate
+        case invalidated
+    }
+    private var surfaceCache = SurfaceCache.ordinary
+    private lazy var surfaceOwner = HistoryTooltipSurfaceFrame.Owner()
     private var markerImage: CGImage?
+    private var markerUsesBitmap = false
     private var renderedName: NSAppearance.Name?
     private var renderedScale: CGFloat?
     private var renderedWidth: CGFloat?
@@ -330,25 +478,46 @@ final class HistoryHoverView: NSView {
     // MARK: Updates from SwiftUI
 
     func update(frame newFrame: HistoryHoverFrame?, texts newTexts: [HistoryHoverText],
-                reduceMotion newReduce: Bool, pinnedIndex newPinned: Int?) {
+                reduceMotion newReduce: Bool, pinnedIndex newPinned: Int?,
+                tooltipSurfaceFrame newSurfaceFrame: HistoryTooltipSurfaceFrame? = nil) {
         reduceMotion = newReduce
         let layoutChanged = newFrame != frameData || newTexts != texts
         let pinChanged = newPinned != pinnedIndex
+        let surfaceFrameChanged = newSurfaceFrame !== tooltipSurfaceFrame
         frameData = newFrame
         texts = newTexts
         pinnedIndex = newPinned
+        tooltipSurfaceFrame = newSurfaceFrame
+        if surfaceFrameChanged || pinChanged || (newSurfaceFrame != nil && validIndex(newPinned) == nil) {
+            invalidateCandidateSurface()
+        }
         if layoutChanged {
             relayout()
         } else if pinChanged {
             // Last input wins: a new pin shows at once, even under a resting pointer; clearing it hands the view back to the pointer.
             if let n = validIndex(newPinned) {
                 // A pin equal to the month already shown (the pointer's own month fed back) changes nothing.
-                if HistoryHoverMath.pinChangesView(pin: n, shown: hovered) { setHover(n, animated: true) }
+                if HistoryHoverMath.pinChangesView(pin: n, shown: hovered) {
+                    setHover(n, animated: true)
+                } else if newSurfaceFrame?.isOpen == true || surfaceCacheIsInvalidated {
+                    ensureImages()
+                }
             } else if let p = pointerLocation() {
                 hover(at: p, animated: true)
             } else {
                 setHover(nil, animated: true)
             }
+        } else if surfaceFrameChanged, let n = validIndex(newPinned), n == hovered {
+            ensureImages()
+        }
+        if renderedName != nil, markerUsesBitmap != usesBitmapMarker {
+            let s = scale
+            renderMarkerImage(palette: HistoryHoverArt.resolvedPalette(for: effectiveAppearance), scale: s)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            marker.contents = markerImage
+            marker.contentsScale = s
+            CATransaction.commit()
         }
     }
 
@@ -390,26 +559,86 @@ final class HistoryHoverView: NSView {
 
     // MARK: Images
 
+    private var surfaceCacheIsInvalidated: Bool {
+        if case .invalidated = surfaceCache { return true }
+        return false
+    }
+
+    private func invalidateCandidateSurface() {
+        guard case .candidate = surfaceCache else { return }
+        surfaceOwner.revoke()
+        surfaceCache = .invalidated
+    }
+
+    private var usesBitmapMarker: Bool {
+        tooltipSurfaceFrame != nil && validIndex(pinnedIndex) != nil
+    }
+
+    private func renderMarkerImage(palette: HistoryHoverArt.ResolvedPalette, scale: CGFloat) {
+        markerUsesBitmap = usesBitmapMarker
+        if markerUsesBitmap {
+            markerImage = HistoryHoverArt.renderPinnedMarker(p: palette, scale: scale)
+        } else {
+            markerImage = HistoryHoverArt.render(HistoryHoverArt.marker(p: palette.colors), scale: scale)
+        }
+    }
+
     private func ensureImages() {
-        let name = effectiveAppearance.name
+        let appearance = effectiveAppearance
+        let name = appearance.name
         let s = scale
-        guard renderedName != name || renderedScale != s || renderedWidth != boxWidth else { return }
-        renderedName = name
-        renderedScale = s
-        renderedWidth = boxWidth
-        let pal = HistoryHoverArt.palette(for: effectiveAppearance)
-        surfaceImage = HistoryHoverArt.render(HistoryHoverArt.surface(p: pal, appearance: effectiveAppearance, width: boxWidth), scale: s)
-        markerImage = HistoryHoverArt.render(HistoryHoverArt.marker(p: pal), scale: s)
-        textColors = (ds3Resolve(DS3.muted, in: effectiveAppearance), ds3Resolve(DS3.ink, in: effectiveAppearance))
+        let overlaysChanged = renderedName != name || renderedScale != s || renderedWidth != boxWidth
+        let selection: (frame: HistoryTooltipSurfaceFrame, key: HistoryTooltipSurfaceFrame.Key)?
+        if let frame = tooltipSurfaceFrame, frame.isOpen, let pin = validIndex(pinnedIndex), pin == hovered {
+            let palette = HistoryHoverArt.resolvedPalette(for: appearance)
+            let key = HistoryTooltipSurfaceFrame.Key(
+                appearance: appearance, palette: palette,
+                shadows: DS3Shadow.pop.layers.map { ds3Resolve($0.color, in: appearance) },
+                width: boxWidth, height: HistoryHoverArt.boxHeight, pad: HistoryHoverArt.surfacePad, scale: s)
+            if case .candidate = surfaceCache, frame.isCurrent(key, owner: surfaceOwner, image: surfaceImage) { return }
+            selection = (frame, key)
+        } else {
+            invalidateCandidateSurface()
+            guard overlaysChanged || (surfaceCacheIsInvalidated && hovered != nil) else { return }
+            selection = nil
+        }
+        let palette = selection?.key.palette ?? HistoryHoverArt.resolvedPalette(for: appearance)
+        let pal = palette.colors
+        if let (frame, key) = selection {
+            surfaceCache = .candidate
+            surfaceImage = nil
+            var renderRevision: Int?
+            let image = frame.image(for: key, owner: surfaceOwner) {
+                renderRevision = surfaceOwner.revision
+                return HistoryHoverArt.render(HistoryHoverArt.surface(p: pal, appearance: appearance, width: key.width), scale: s)
+            }
+            guard frame.isOpen, renderRevision == nil || renderRevision == surfaceOwner.revision else { return }
+            surfaceImage = image
+        }
+        if overlaysChanged {
+            renderedName = name
+            renderedScale = s
+            renderedWidth = boxWidth
+        }
+        if selection == nil {
+            surfaceCache = .ordinary
+            surfaceImage = HistoryHoverArt.render(HistoryHoverArt.surface(p: pal, appearance: appearance, width: boxWidth), scale: s)
+        }
+        if overlaysChanged {
+            renderMarkerImage(palette: palette, scale: s)
+            textColors = (ds3Resolve(DS3.muted, in: appearance), ds3Resolve(DS3.ink, in: appearance))
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let accent = ds3Resolve(DS3.accent, in: effectiveAppearance)
-        rule.backgroundColor = accent.copy(alpha: accent.alpha * 0.45)
-        marker.contents = markerImage
-        marker.contentsScale = s
+        if overlaysChanged {
+            let accent = ds3Resolve(DS3.accent, in: appearance)
+            rule.backgroundColor = accent.copy(alpha: accent.alpha * 0.45)
+            marker.contents = markerImage
+            marker.contentsScale = s
+        }
         surfaceLayer?.contents = surfaceImage
         surfaceLayer?.contentsScale = s
-        if let i = hovered, let t = textLayer { configure(t, index: i) }
+        if overlaysChanged, let i = hovered, let t = textLayer { configure(t, index: i) }
         CATransaction.commit()
     }
 
@@ -475,6 +704,7 @@ final class HistoryHoverView: NSView {
     private func setHover(_ requested: Int?, animated: Bool) {
         let n = validIndex(requested)
         let old = hovered
+        if n == nil || n != validIndex(pinnedIndex) { invalidateCandidateSurface() }
         hovered = n
         CATransaction.begin()
         CATransaction.setDisableActions(true)

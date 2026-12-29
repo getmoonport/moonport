@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "catalogSHA": "472a44ffc4bd7394baa98a48de695ac7276b945748c514b4f309605e99223eaa",
+  "schedules": {
+    "combined": {
+      "file": "hybrid-trios-and-singles.json",
+      "sha256": "bbd9f3c86540fdee8645ff118b1241dafcc504115f077a933845e7996ce5f39c"
+    },
+    "pairA": {
+      "file": "soc-chart-first.json",
+      "sha256": "bce47d4c2d1daed0926939dc985bc48fc11f939976ffbc6d58832526d36aea5c"
+    }
+  },
+  "launches": [
+    {"name": "trio-1", "schedule": "combined", "first": 1, "count": 1},
+    {"name": "pairA", "schedule": "pairA", "first": 1, "count": 12},
+    {"name": "trio-6", "schedule": "combined", "first": 2, "count": 6},
+    {"name": "trio-10", "schedule": "combined", "first": 8, "count": 6},
+    {"name": "trio-14", "schedule": "combined", "first": 14, "count": 12},
+    {"name": "trio-26", "schedule": "combined", "first": 26, "count": 13},
+    {"name": "trio-39", "schedule": "combined", "first": 39, "count": 17},
+    {"name": "trio-52", "schedule": "combined", "first": 56, "count": 12},
+    {"name": "trio-64", "schedule": "combined", "first": 68, "count": 13},
+    {"name": "trio-77", "schedule": "combined", "first": 81, "count": 13},
+    {"name": "trio-90", "schedule": "combined", "first": 94, "count": 1},
+    {"name": "trio-91", "schedule": "combined", "first": 95, "count": 12},
+    {"name": "trio-103", "schedule": "combined", "first": 107, "count": 12},
+    {"name": "trio-115", "schedule": "combined", "first": 119, "count": 16},
+    {"name": "trio-127", "schedule": "combined", "first": 135, "count": 3},
+    {"name": "trio-128", "schedule": "combined", "first": 138, "count": 20},
+    {"name": "trio-140", "schedule": "combined", "first": 158, "count": 18},
+    {"name": "trio-152", "schedule": "combined", "first": 176, "count": 16},
+    {"name": "trio-164", "schedule": "combined", "first": 192, "count": 1},
+    {"name": "trio-165", "schedule": "combined", "first": 193, "count": 6},
+    {"name": "trio-171", "schedule": "combined", "first": 199, "count": 1},
+    {"name": "trio-176", "schedule": "combined", "first": 200, "count": 6},
+    {"name": "trio-180", "schedule": "combined", "first": 206, "count": 6},
+    {"name": "trio-184", "schedule": "combined", "first": 212, "count": 14},
+    {"name": "trio-198", "schedule": "combined", "first": 226, "count": 18},
+    {"name": "trio-212", "schedule": "combined", "first": 244, "count": 14},
+    {"name": "trio-226", "schedule": "combined", "first": 258, "count": 15},
+    {"name": "trio-241", "schedule": "combined", "first": 273, "count": 14},
+    {"name": "trio-255", "schedule": "combined", "first": 287, "count": 14},
+    {"name": "trio-269", "schedule": "combined", "first": 301, "count": 14},
+    {"name": "trio-283", "schedule": "combined", "first": 315, "count": 21},
+    {"name": "trio-298", "schedule": "combined", "first": 336, "count": 22},
+    {"name": "trio-312", "schedule": "combined", "first": 358, "count": 22},
+    {"name": "trio-326", "schedule": "combined", "first": 380, "count": 17}
+  ]
+}
